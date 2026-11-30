@@ -204,8 +204,9 @@ mod tests {
 
     fn state_with(records: &[MessageRecord]) -> AppState {
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         store.upsert_messages(records).unwrap();
-        let mut state = AppState::new(store, Mode::default());
+        let mut state = AppState::new(store, settings, Mode::default());
         state.sidebar.chats.push(ChatRecord {
             id: "19:chat".to_owned(),
             kind: "chat".to_owned(),

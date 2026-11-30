@@ -199,7 +199,7 @@ impl FunPicker {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(Tab::Emoji.placeholder()));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
-        let recent = emoji::Recent::load(&app.read(cx).store);
+        let recent = emoji::Recent::load(&app.read(cx).settings);
         let skin_tone = teams_core::skin_tone(&app.read(cx).store);
         FunPicker {
             app,
@@ -227,11 +227,12 @@ impl FunPicker {
     }
 
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let store = self.app.read(cx).store.clone();
-        self.recent.reload(&store);
-        self.skin_tone = teams_core::skin_tone(&store);
+        let state = self.app.read(cx);
+        self.recent.reload(&state.settings);
+        self.skin_tone = teams_core::skin_tone(&state.store);
         self.tone_menu = None;
-        self.tab = store
+        self.tab = state
+            .settings
             .meta(TAB_KEY)
             .ok()
             .flatten()
@@ -245,7 +246,7 @@ impl FunPicker {
             return;
         }
         self.tab = tab;
-        let _ = self.app.read(cx).store.set_meta(TAB_KEY, tab.key());
+        let _ = self.app.read(cx).settings.set_meta(TAB_KEY, tab.key());
         self.show_tab(window, cx);
     }
 

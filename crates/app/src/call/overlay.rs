@@ -177,7 +177,7 @@ impl CallWindows {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved_position = |key: &str, cx: &App| {
             app.read(cx)
-                .store
+                .settings
                 .meta(key)
                 .ok()
                 .flatten()
@@ -741,7 +741,7 @@ impl CallWindows {
             let _ = self
                 .app
                 .read(cx)
-                .store
+                .settings
                 .set_meta(key, &format_position(position.0, position.1));
         }
     }

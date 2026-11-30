@@ -62,8 +62,8 @@ pub fn menu_level(zoom: f32) -> String {
 pub fn change_zoom(app: &Entity<AppState>, change: WindowZoom, cx: &mut App) {
     let previous = active_appearance::current(cx).zoom;
     let next = change.next(previous);
-    let store = app.read(cx).store.clone();
-    if !active_appearance::set_zoom(next, &store, cx) {
+    let settings = app.read(cx).settings.clone();
+    if !active_appearance::set_zoom(next, &settings, cx) {
         return;
     }
     let text = toast_text(

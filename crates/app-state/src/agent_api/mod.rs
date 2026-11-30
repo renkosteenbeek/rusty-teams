@@ -64,6 +64,7 @@ pub struct AgentApi {
     hub: Arc<AgentHub>,
     source: Arc<AppSource>,
     store: Arc<Store>,
+    settings: Arc<Store>,
     token: String,
     proposals: HashMap<String, ProposalEntry>,
     reactions: HashMap<(String, String), ReactionProposal>,
@@ -126,20 +127,21 @@ pub fn agent_label(agent: Option<&str>) -> &'static str {
     }
 }
 
-pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
+pub fn init(store: Arc<Store>, settings: Arc<Store>, demo: bool, cx: &mut App) {
     let (ui, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut policy = mcp::load_policy(&store);
+    let mut policy = mcp::load_policy(&settings);
     if demo {
         policy.port = demo_port(std::env::var(DEMO_PORT_ENV).ok());
     }
-    let hub = AgentHub::new(store.clone(), policy, ui);
-    let token = mcp::load_or_create_token(&store).unwrap_or_default();
+    let hub = AgentHub::new(settings.clone(), policy, ui);
+    let token = mcp::load_or_create_token(&settings).unwrap_or_default();
     let source = Arc::new(AppSource::new(store.clone()));
-    let seen_proposals = pending::decode_seen(store.meta(SEEN_PROPOSALS_KEY).ok().flatten());
+    let seen_proposals = pending::decode_seen(settings.meta(SEEN_PROPOSALS_KEY).ok().flatten());
     let api = cx.new(|_| AgentApi {
         hub,
         source,
         store,
+        settings,
         token,
         proposals: HashMap::new(),
         reactions: HashMap::new(),
@@ -496,7 +498,7 @@ impl AgentApi {
     }
 
     pub fn regenerate_token(&mut self, cx: &mut Context<Self>) {
-        if let Ok(token) = mcp::regenerate_token(&self.store) {
+        if let Ok(token) = mcp::regenerate_token(&self.settings) {
             self.token = token;
             self.reinstall_agent_configs(cx);
             if self.hub.policy().enabled {
@@ -523,7 +525,7 @@ impl AgentApi {
             .map(|pending| pending.id)
             .collect();
         self.seen_proposals.retain(|id| pending.contains(id));
-        let _ = self.store.set_meta(
+        let _ = self.settings.set_meta(
             SEEN_PROPOSALS_KEY,
             &pending::encode_seen(&self.seen_proposals),
         );
@@ -563,7 +565,7 @@ impl AgentApi {
         let previous_port = policy.port;
         change(&mut policy);
         let port_changed = policy.port != previous_port;
-        mcp::save_policy(&self.store, &policy);
+        mcp::save_policy(&self.settings, &policy);
         self.hub.set_policy(policy);
         self.reconcile(cx);
         if port_changed {

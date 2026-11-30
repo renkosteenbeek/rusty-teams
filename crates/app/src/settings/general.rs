@@ -230,7 +230,7 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
     {
         use crate::external_browser::{self, ExternalBrowser};
 
-        let selected = external_browser::load(&app.read(cx).store);
+        let selected = external_browser::load(&app.read(cx).settings);
         let current_label = external_browser::available_choices()
             .iter()
             .find(|choice| choice.id == selected.id())
@@ -259,7 +259,7 @@ fn external_browser_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
                         } else {
                             ExternalBrowser::Program(id.clone())
                         };
-                        external_browser::save(&state.store, &browser);
+                        external_browser::save(&state.settings, &browser);
                         cx.notify();
                     });
                 })

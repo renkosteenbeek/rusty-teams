@@ -34,7 +34,7 @@ pub fn start(cx: &mut App) {
     }
     let dont_ask = cx
         .try_global::<AppHandle>()
-        .is_some_and(|handle| linux_desktop::dont_ask_again(&handle.0.read(cx).store));
+        .is_some_and(|handle| linux_desktop::dont_ask_again(&handle.0.read(cx).settings));
     if linux_desktop::should_offer_install(&executable, &layout, dont_ask) {
         // After the shell's first frame, so the dialog sits on top of the splash.
         cx.defer(move |cx| offer_install(executable, layout, cx));
@@ -59,7 +59,7 @@ fn offer_install(executable: PathBuf, layout: Layout, cx: &mut App) {
                             .label(tr("install.dont_ask"))
                             .on_click(|_, window, cx| {
                                 if let Some(handle) = cx.try_global::<AppHandle>() {
-                                    linux_desktop::set_dont_ask_again(&handle.0.read(cx).store);
+                                    linux_desktop::set_dont_ask_again(&handle.0.read(cx).settings);
                                 }
                                 window.close_dialog(cx);
                             }),
@@ -153,7 +153,7 @@ pub fn install_now(cx: &mut App) {
         return;
     };
     if let Some(handle) = cx.try_global::<AppHandle>() {
-        linux_desktop::ask_again(&handle.0.read(cx).store);
+        linux_desktop::ask_again(&handle.0.read(cx).settings);
     }
     install(&executable, &layout, cx);
 }
@@ -172,16 +172,16 @@ pub fn remove(cx: &mut App) {
 
 pub fn asks_on_start(cx: &App) -> bool {
     cx.try_global::<AppHandle>()
-        .is_some_and(|handle| !linux_desktop::dont_ask_again(&handle.0.read(cx).store))
+        .is_some_and(|handle| !linux_desktop::dont_ask_again(&handle.0.read(cx).settings))
 }
 
 pub fn set_asks_on_start(ask: bool, cx: &mut App) {
     if let Some(handle) = cx.try_global::<AppHandle>() {
-        let store = &handle.0.read(cx).store;
+        let settings = &handle.0.read(cx).settings;
         if ask {
-            linux_desktop::ask_again(store);
+            linux_desktop::ask_again(settings);
         } else {
-            linux_desktop::set_dont_ask_again(store);
+            linux_desktop::set_dont_ask_again(settings);
         }
     }
     cx.refresh_windows();

@@ -34,13 +34,13 @@ impl AppState {
     }
 
     pub fn pause_notifications(&mut self, until: DateTime<Utc>, cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(META_KEY, &until.to_rfc3339());
+        let _ = self.settings.set_meta(META_KEY, &until.to_rfc3339());
         self.notifications_paused_until = Some(until);
         cx.notify();
     }
 
     pub fn resume_notifications(&mut self, cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(META_KEY, "");
+        let _ = self.settings.set_meta(META_KEY, "");
         self.notifications_paused_until = None;
         cx.notify();
     }

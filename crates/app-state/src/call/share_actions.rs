@@ -86,14 +86,16 @@ impl AppState {
 
     pub fn set_call_share_motion(&mut self, on: bool, cx: &mut Context<Self>) {
         self.call_share_motion = on;
-        let _ = self.store.set_meta(SHARE_MOTION_META_KEY, flag_text(on));
+        let _ = self.settings.set_meta(SHARE_MOTION_META_KEY, flag_text(on));
         self.send_call_command(CallCommand::SetShareMotion(on));
         cx.notify();
     }
 
     pub fn set_call_share_standout(&mut self, on: bool, cx: &mut Context<Self>) {
         self.call_share_standout = on;
-        let _ = self.store.set_meta(SHARE_STANDOUT_META_KEY, flag_text(on));
+        let _ = self
+            .settings
+            .set_meta(SHARE_STANDOUT_META_KEY, flag_text(on));
         self.send_call_command(CallCommand::SetShareStandout(on));
         cx.notify();
     }

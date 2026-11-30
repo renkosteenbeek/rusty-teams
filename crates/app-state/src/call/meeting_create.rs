@@ -31,7 +31,7 @@ pub async fn create_across_targets(
     launcher: Arc<CallLauncher>,
     draft: MeetingDraft,
     mut accounts: CalendarAccounts,
-    store: Arc<Store>,
+    settings: Arc<Store>,
 ) -> Result<CreatedEvent, String> {
     if !needs_join_first(&accounts) {
         return launcher.create_meeting(draft).await;
@@ -47,7 +47,7 @@ pub async fn create_across_targets(
     for target in targets {
         match write_target(
             launcher.as_ref(),
-            store.as_ref(),
+            settings.as_ref(),
             &mut accounts,
             &target,
             &event,
@@ -64,7 +64,7 @@ pub async fn create_across_targets(
             Err(error) => failed.push(format!("{} ({error})", target.key())),
         }
     }
-    let _ = store::save_calendar_accounts(&store, &accounts);
+    let _ = store::save_calendar_accounts(&settings, &accounts);
     if !failed.is_empty() {
         crate::diagnostics::record(partial_create_notice(&join_url, &failed));
         if first_id.is_empty() {
@@ -83,7 +83,7 @@ pub async fn create_across_targets(
 
 async fn write_target(
     launcher: &CallLauncher,
-    store: &Store,
+    settings: &Store,
     accounts: &mut CalendarAccounts,
     target: &CalendarRef,
     event: &NewEvent,
@@ -104,7 +104,7 @@ async fn write_target(
             let mut draft = GoogleEventDraft::from(event);
             draft.join_url = Some(join_url.to_owned());
             crate::google_calendar_sync::insert_google_event(
-                store,
+                settings,
                 accounts,
                 &target.account_id,
                 calendar_id,

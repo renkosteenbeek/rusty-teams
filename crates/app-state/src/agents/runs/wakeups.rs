@@ -181,6 +181,6 @@ impl AgentRuns {
     }
 
     pub(super) fn save_wakeups(&self, cx: &App) {
-        save(&self.app.read(cx).store, &self.wakeups);
+        save(&self.app.read(cx).settings, &self.wakeups);
     }
 }

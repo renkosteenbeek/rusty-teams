@@ -81,7 +81,8 @@ fn open_card(
 ) {
     cx.update(gpui_kit::init);
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+    let settings = Arc::new(Store::open_in_memory().unwrap());
+    let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
     cx.update(|cx| cx.set_global(AppHandle(app.clone())));
     let scope = CardScope {
         surface,

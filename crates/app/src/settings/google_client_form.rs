@@ -19,7 +19,7 @@ pub struct GoogleClientForm {
 
 impl GoogleClientForm {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved_id = crate::google_oauth_client::load_client_id(&app.read(cx).store);
+        let saved_id = crate::google_oauth_client::load_client_id(&app.read(cx).settings);
         let client_id =
             cx.new(|cx| InputState::new(window, cx).placeholder("….apps.googleusercontent.com"));
         if !saved_id.is_empty() {
@@ -90,7 +90,7 @@ impl GoogleClientForm {
         } else {
             self.secret.read(cx).value().to_string()
         };
-        let store = self.app.read(cx).store.clone();
+        let settings = self.app.read(cx).settings.clone();
         let connected = self.app.read(cx).calendar_accounts().has_google();
         let app = self.app.clone();
         let id_field = self.client_id.clone();
@@ -98,7 +98,7 @@ impl GoogleClientForm {
         let saved_label = client_id.trim().to_owned();
         cx.spawn_in(window, async move |form, cx| {
             let result = crate::runtime::spawn(async move {
-                crate::google_oauth_client::save(&store, &client_id, &secret).await
+                crate::google_oauth_client::save(&settings, &client_id, &secret).await
             })
             .await;
             form.update_in(cx, |form, window, cx| {

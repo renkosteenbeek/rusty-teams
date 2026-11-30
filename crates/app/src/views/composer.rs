@@ -501,7 +501,7 @@ impl Composer {
         let spelling = Spelling::new(input.update(cx, |state, cx| {
             state.create_decorations_collection(Vec::new(), cx)
         }));
-        let recent_emoji = emoji::Recent::load(&app.read(cx).store);
+        let recent_emoji = emoji::Recent::load(&app.read(cx).settings);
         Composer {
             app,
             input,
@@ -1605,10 +1605,10 @@ impl Composer {
     }
 
     fn remember_emoji(&mut self, glyph: &str, cx: &App) {
-        let store = &self.app.read(cx).store;
-        self.recent_emoji.reload(store);
+        let settings = &self.app.read(cx).settings;
+        self.recent_emoji.reload(settings);
         self.recent_emoji.push(glyph);
-        self.recent_emoji.save(store);
+        self.recent_emoji.save(settings);
     }
 
     fn update_emoji(&mut self, cx: &mut Context<Self>) {
@@ -4063,13 +4063,14 @@ mod tests {
         fn ctrl_a_selects_the_whole_draft(cx: &mut TestAppContext) {
             cx.update(gpui_kit::init);
             let store = Arc::new(Store::open_in_memory().unwrap());
+            let settings = Arc::new(Store::open_in_memory().unwrap());
             let mode = Mode {
                 demo: true,
                 read_only: false,
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, mode));
+                let app = cx.new(|_| AppState::new(store, settings, mode));
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5462,13 +5463,14 @@ mod tests {
         fn demo_upload_runs_to_done_and_a_file_alone_can_be_sent(cx: &mut TestAppContext) {
             cx.update(gpui_kit::init);
             let store = Arc::new(Store::open_in_memory().unwrap());
+            let settings = Arc::new(Store::open_in_memory().unwrap());
             let mode = Mode {
                 demo: true,
                 read_only: false,
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, mode));
+                let app = cx.new(|_| AppState::new(store, settings, mode));
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5509,13 +5511,14 @@ mod tests {
         fn attachments_are_dropped_when_the_conversation_changes(cx: &mut TestAppContext) {
             cx.update(gpui_kit::init);
             let store = Arc::new(Store::open_in_memory().unwrap());
+            let settings = Arc::new(Store::open_in_memory().unwrap());
             let mode = Mode {
                 demo: true,
                 read_only: false,
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, mode));
+                let app = cx.new(|_| AppState::new(store, settings, mode));
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5546,13 +5549,14 @@ mod tests {
         ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Composer>) {
             cx.update(gpui_kit::init);
             let store = Arc::new(Store::open_in_memory().unwrap());
+            let settings = Arc::new(Store::open_in_memory().unwrap());
             let mode = Mode {
                 demo: true,
                 read_only: false,
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, mode));
+                let app = cx.new(|_| AppState::new(store, settings, mode));
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })

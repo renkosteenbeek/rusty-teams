@@ -123,11 +123,14 @@ impl ReactionPicker {
     }
 
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let store = self.app.read(cx).store.clone();
+        let (store, settings) = {
+            let state = self.app.read(cx);
+            (state.store.clone(), state.settings.clone())
+        };
         self.skin_tone = teams_core::skin_tone(&store);
         self.tone_menu = None;
         self.recent.update(cx, |recent, cx| {
-            recent.reload(&store);
+            recent.reload(&settings);
             cx.notify();
         });
         self.query.clear();

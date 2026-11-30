@@ -163,6 +163,7 @@ fn link_signal_for(kind: StatusKind) -> Option<LinkSignal> {
 
 pub fn start(
     store: Arc<Store>,
+    settings: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
@@ -171,6 +172,7 @@ pub fn start(
     let (sender, receiver) = mpsc::unbounded_channel();
     crate::runtime::handle().spawn(supervise(
         store,
+        settings,
         transport,
         ringable,
         activity,
@@ -182,6 +184,7 @@ pub fn start(
 
 async fn supervise(
     store: Arc<Store>,
+    settings: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
@@ -243,7 +246,7 @@ async fn supervise(
         live_retry,
     ));
     // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
-    tokio::spawn(calendar_loop(home, store.clone(), events.clone()));
+    tokio::spawn(calendar_loop(home, settings, events.clone()));
     tokio::spawn(pins_loop(session, events.clone()));
     tokio::spawn(presence_resubscribe_loop(engine.clone()));
     refresh_loop(engine, events, nudges).await;
@@ -580,7 +583,7 @@ async fn handle_message_event(
     }
 }
 
-async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender) {
+async fn calendar_loop(session: Session, settings: Arc<Store>, events: EventSender) {
     let calendar = Calendar::new(&session);
     let (nudge, mut nudges) = mpsc::unbounded_channel();
     let _ = events.send(BackendEvent::CalendarNudge(nudge));
@@ -606,7 +609,7 @@ async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender)
         deferred_fetch = None;
         last_fetch = Some(tokio::time::Instant::now());
         let (start, end) = fetch_window(Utc::now(), Local::now().offset().fix());
-        let accounts = store::load_calendar_accounts(&store);
+        let accounts = store::load_calendar_accounts(&settings);
         let mut fetched_accounts = accounts.clone();
         let mut combined = Vec::new();
         let mut outlook_failed = false;
@@ -623,7 +626,7 @@ async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender)
             }
         }
         match crate::google_calendar_sync::fetch_google_events(
-            &store,
+            &settings,
             &mut fetched_accounts,
             start,
             end,
@@ -632,7 +635,7 @@ async fn calendar_loop(session: Session, store: Arc<Store>, events: EventSender)
         {
             Ok((google_events, account_errors)) => {
                 // Only refreshed tokens: a calendar toggle made during the fetch stays.
-                let _ = store::merge_google_tokens(&store, &fetched_accounts);
+                let _ = store::merge_google_tokens(&settings, &fetched_accounts);
                 combined.extend(google_events);
                 for message in account_errors {
                     crate::diagnostics::record(format!(

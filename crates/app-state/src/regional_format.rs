@@ -58,7 +58,7 @@ impl AppState {
             return;
         }
         self.regional_prefs = prefs;
-        regional::save(&self.store, &prefs);
+        regional::save(&self.settings, &prefs);
         self.apply_regional_format();
         self.reanchor_calendar(cx);
         cx.notify();

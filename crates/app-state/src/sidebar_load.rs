@@ -155,7 +155,9 @@ mod tests {
     fn a_synced_sidebar_loads_in_the_background_and_bursts_load_once_more(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app =
+            cx.update(|cx| cx.new(|_| AppState::new(store.clone(), settings, Mode::default())));
         store.upsert_chats(&[chat("first")]).unwrap();
         sidebar_changed(&app, cx);
         assert!(listed(&app, cx).is_empty());
@@ -171,8 +173,10 @@ mod tests {
     fn a_selected_chat_gone_after_sync_moves_the_selection_on(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         store.upsert_chats(&[chat("kept"), chat("gone")]).unwrap();
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let app =
+            cx.update(|cx| cx.new(|_| AppState::new(store.clone(), settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.reload_sidebar(cx);

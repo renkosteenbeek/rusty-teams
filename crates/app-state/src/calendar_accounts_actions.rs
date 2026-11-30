@@ -17,7 +17,7 @@ use crate::runtime;
 
 impl AppState {
     pub fn calendar_accounts(&self) -> CalendarAccounts {
-        load_calendar_accounts(&self.store)
+        load_calendar_accounts(&self.settings)
     }
 
     pub fn google_connect_pending(&self) -> Option<&str> {
@@ -25,9 +25,9 @@ impl AppState {
     }
 
     pub fn disconnect_google_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         accounts.disconnect_google(account_id);
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
@@ -40,12 +40,12 @@ impl AppState {
         password: String,
         cx: &mut Context<Self>,
     ) {
-        let store = self.store.clone();
+        let settings = self.settings.clone();
         let connecting = runtime::spawn(async move {
-            let mut accounts = load_calendar_accounts(&store);
+            let mut accounts = load_calendar_accounts(&settings);
             let id = crate::caldav_sync::connect_caldav(&mut accounts, &url, &username, &password)
                 .await?;
-            save_calendar_accounts(&store, &accounts).map_err(|error| error.to_string())?;
+            save_calendar_accounts(&settings, &accounts).map_err(|error| error.to_string())?;
             Ok::<_, String>(id)
         });
         cx.spawn(async move |this, cx| match connecting.await {
@@ -79,12 +79,12 @@ impl AppState {
     }
 
     pub fn disconnect_caldav_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         if let Err(error) = crate::caldav_sync::disconnect_caldav(&mut accounts, account_id) {
             self.raise_notice(error, None, cx);
             return;
         }
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
@@ -96,7 +96,7 @@ impl AppState {
         calendar_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         if let Some(calendar) = accounts.caldav_account_mut(account_id).and_then(|account| {
             account
                 .calendars
@@ -105,7 +105,7 @@ impl AppState {
         }) {
             calendar.selected = !calendar.selected;
         }
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
@@ -117,11 +117,11 @@ impl AppState {
         summary: String,
         cx: &mut Context<Self>,
     ) {
-        let store = self.store.clone();
+        let settings = self.settings.clone();
         let connecting = runtime::spawn(async move {
-            let mut accounts = load_calendar_accounts(&store);
+            let mut accounts = load_calendar_accounts(&settings);
             let id = crate::ics_sync::add_ics_subscription(&mut accounts, &url, &summary).await?;
-            save_calendar_accounts(&store, &accounts).map_err(|error| error.to_string())?;
+            save_calendar_accounts(&settings, &accounts).map_err(|error| error.to_string())?;
             Ok::<_, String>(id)
         });
         cx.spawn(async move |this, cx| match connecting.await {
@@ -149,9 +149,9 @@ impl AppState {
     }
 
     pub fn disconnect_ics_subscription(&mut self, subscription_id: &str, cx: &mut Context<Self>) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         accounts.disconnect_ics(subscription_id);
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
@@ -162,7 +162,7 @@ impl AppState {
         subscription_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         if let Some(subscription) = accounts
             .ics_subscriptions
             .iter_mut()
@@ -170,21 +170,21 @@ impl AppState {
         {
             subscription.selected = !subscription.selected;
         }
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
     }
 
     pub fn set_home_calendar(&mut self, home: CalendarRef, cx: &mut Context<Self>) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         accounts.home = home;
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         cx.notify();
     }
 
     pub fn toggle_write_target(&mut self, target: CalendarRef, cx: &mut Context<Self>) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         if let Some(index) = accounts
             .write_targets
             .iter()
@@ -194,7 +194,7 @@ impl AppState {
         } else if accounts.home.key() != target.key() {
             accounts.write_targets.push(target);
         }
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         cx.notify();
     }
 
@@ -204,7 +204,7 @@ impl AppState {
         calendar_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         if let Some(calendar) = accounts.google_account_mut(account_id).and_then(|account| {
             account
                 .calendars
@@ -213,7 +213,7 @@ impl AppState {
         }) {
             calendar.selected = !calendar.selected;
         }
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
@@ -226,21 +226,21 @@ impl AppState {
         on: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         if let Some(account) = accounts.google_account_mut(account_id) {
             for calendar in &mut account.calendars {
                 calendar.selected = on;
             }
         }
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         cx.notify();
     }
 
     pub fn toggle_outlook_calendar_selected(&mut self, cx: &mut Context<Self>) {
-        let mut accounts = load_calendar_accounts(&self.store);
+        let mut accounts = load_calendar_accounts(&self.settings);
         accounts.outlook_selected = !accounts.outlook_selected;
-        let _ = save_calendar_accounts(&self.store, &accounts);
+        let _ = save_calendar_accounts(&self.settings, &accounts);
         self.refresh_calendar(cx);
         self.load_calendar_week(cx);
         cx.notify();
@@ -248,7 +248,7 @@ impl AppState {
 
     pub fn reopen_google_connect(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = self.google_connect_pending.clone() {
-            crate::external_browser::open_url(cx, &self.store, &url);
+            crate::external_browser::open_url(cx, &self.settings, &url);
         }
     }
 
@@ -264,14 +264,14 @@ impl AppState {
             self.reopen_google_connect(cx);
             return;
         }
-        let store = self.store.clone();
+        let settings = self.settings.clone();
         self.google_connect_generation = self.google_connect_generation.wrapping_add(1);
         let generation = self.google_connect_generation;
         cx.spawn(async move |this, cx| {
             let prepared = runtime::spawn({
-                let store = store.clone();
+                let settings = settings.clone();
                 async move {
-                    let oauth = crate::google_oauth_client::resolve(&store)
+                    let oauth = crate::google_oauth_client::resolve(&settings)
                         .await
                         .ok_or_else(|| tr("settings.calendar.not_in_build"))?;
                     let (redirect_uri, listener) = allocate_redirect_uri()
@@ -307,7 +307,7 @@ impl AppState {
                         return false;
                     }
                     state.google_connect_pending = Some(authorize_url.clone());
-                    crate::external_browser::open_url(cx, &state.store, &authorize_url);
+                    crate::external_browser::open_url(cx, &state.settings, &authorize_url);
                     cx.notify();
                     true
                 })
@@ -316,7 +316,7 @@ impl AppState {
                 return;
             }
             let finished = runtime::spawn(async move {
-                finish_google_connect(oauth, pending, listener, store).await
+                finish_google_connect(oauth, pending, listener, settings).await
             });
             match finished.await {
                 Ok(Ok(email)) => {
@@ -371,7 +371,7 @@ async fn finish_google_connect(
     oauth: GoogleOAuth,
     pending: chatsvc::AuthPending,
     listener: tokio::net::TcpListener,
-    store: std::sync::Arc<store::Store>,
+    settings: std::sync::Arc<store::Store>,
 ) -> Result<String, String> {
     let code = wait_for_code(&pending, listener)
         .await
@@ -416,8 +416,8 @@ async fn finish_google_connect(
             expires_at: Utc::now().timestamp() + bundle.expires_in.max(60),
         },
     };
-    let mut accounts = load_calendar_accounts(&store);
+    let mut accounts = load_calendar_accounts(&settings);
     accounts.connect_google(account);
-    save_calendar_accounts(&store, &accounts).map_err(|error| error.to_string())?;
+    save_calendar_accounts(&settings, &accounts).map_err(|error| error.to_string())?;
     Ok(email)
 }

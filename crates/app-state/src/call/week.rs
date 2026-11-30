@@ -189,7 +189,7 @@ impl AppState {
         self.calendar_mini_month = None;
         if self.calendar_prefs.last_span != span {
             self.calendar_prefs.last_span = span;
-            save_calendar_prefs(&self.store, &self.calendar_prefs);
+            save_calendar_prefs(&self.settings, &self.calendar_prefs);
         }
         if crate::call::calendar_now::shows_hour_grid(span) {
             self.request_calendar_scroll_to_now(cx);
@@ -238,10 +238,10 @@ impl AppState {
         let request = self.calendar_week.request;
         self.calendar_week.loading = true;
         cx.notify();
-        let store = self.store.clone();
+        let settings = self.settings.clone();
         let receiver = crate::runtime::spawn(async move {
             let started = Instant::now();
-            let accounts = store::load_calendar_accounts(&store);
+            let accounts = store::load_calendar_accounts(&settings);
             let mut fetched_accounts = accounts.clone();
             let mut combined = Vec::new();
             let mut failures = Vec::new();
@@ -265,7 +265,7 @@ impl AppState {
             let mut google_count = None;
             if accounts.has_google() {
                 match crate::google_calendar_sync::fetch_google_events(
-                    &store,
+                    &settings,
                     &mut fetched_accounts,
                     from,
                     to,
@@ -274,7 +274,7 @@ impl AppState {
                 {
                     Ok((events, account_errors)) => {
                         // Keep only refreshed tokens: a toggle made meanwhile must survive.
-                        let _ = store::merge_google_tokens(&store, &fetched_accounts);
+                        let _ = store::merge_google_tokens(&settings, &fetched_accounts);
                         google_count = Some(events.len());
                         combined.extend(events);
                         for message in account_errors {
@@ -297,7 +297,7 @@ impl AppState {
                 match crate::caldav_sync::fetch_caldav_events(&mut fetched_accounts, from, to).await
                 {
                     Ok((events, partial)) => {
-                        let _ = store::merge_caldav_metadata(&store, &fetched_accounts);
+                        let _ = store::merge_caldav_metadata(&settings, &fetched_accounts);
                         caldav_count = Some(events.len());
                         combined.extend(events);
                         for message in partial {
@@ -619,7 +619,8 @@ mod tests {
     fn a_load_before_the_session_runs_once_the_session_is_there(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);
@@ -634,7 +635,8 @@ mod tests {
     fn a_guest_org_neither_opens_nor_loads_the_calendar(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 let guest = "11111111-2222-3333-4444-555555555555";
@@ -656,7 +658,8 @@ mod tests {
     fn a_poll_reloads_the_grid_only_while_the_calendar_is_shown(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);
@@ -676,7 +679,8 @@ mod tests {
     fn navigating_asks_the_grid_to_align_again(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);
@@ -694,11 +698,12 @@ mod tests {
     fn demo_week_fills_the_visible_work_week(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         let mode = Mode {
             demo: true,
             ..Mode::default()
         };
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, mode)));
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, mode)));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);

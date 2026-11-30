@@ -61,22 +61,22 @@ fn set_stage(stage: Stage, cx: &mut App) {
     cx.refresh_windows();
 }
 
-fn with_store<R>(cx: &App, read: impl FnOnce(&store::Store) -> R) -> Option<R> {
+fn with_settings<R>(cx: &App, read: impl FnOnce(&store::Store) -> R) -> Option<R> {
     cx.try_global::<AppHandle>()
-        .map(|handle| read(&handle.0.read(cx).store))
+        .map(|handle| read(&handle.0.read(cx).settings))
 }
 
 /// The periodic check; on by default.
 pub fn enabled(cx: &App) -> bool {
-    with_store(cx, |store| {
-        store.meta(ENABLED_META_KEY).ok().flatten().as_deref() != Some("0")
+    with_settings(cx, |settings| {
+        settings.meta(ENABLED_META_KEY).ok().flatten().as_deref() != Some("0")
     })
     .unwrap_or(true)
 }
 
 pub fn set_enabled(enabled: bool, cx: &mut App) {
-    with_store(cx, |store| {
-        let _ = store.set_meta(ENABLED_META_KEY, if enabled { "1" } else { "0" });
+    with_settings(cx, |settings| {
+        let _ = settings.set_meta(ENABLED_META_KEY, if enabled { "1" } else { "0" });
     });
     cx.refresh_windows();
 }

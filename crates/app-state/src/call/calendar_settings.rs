@@ -15,7 +15,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         change(&mut self.calendar_prefs);
-        save_calendar_prefs(&self.store, &self.calendar_prefs);
+        save_calendar_prefs(&self.settings, &self.calendar_prefs);
         // The mailbox language can move the first day of week.
         self.apply_regional_format();
         self.reanchor_calendar(cx);
@@ -138,7 +138,8 @@ mod tests {
     fn the_week_start_follows_the_mailbox_language(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state
@@ -161,7 +162,10 @@ mod tests {
     fn the_chosen_span_survives_a_restart(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let first = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let first = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         cx.update(|cx| {
             first.update(cx, |state, cx| {
                 assert_eq!(state.calendar_week.span, CalendarSpan::WorkWeek);
@@ -171,7 +175,9 @@ mod tests {
                 state.show_calendar_day(today, cx);
             })
         });
-        let second = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let second = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         cx.update(|cx| {
             second.update(cx, |state, cx| {
                 assert_eq!(state.calendar_week.span, CalendarSpan::Month);
@@ -179,7 +185,7 @@ mod tests {
                 state.set_calendar_span(CalendarSpan::Day, cx);
             })
         });
-        let third = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let third = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             third.update(cx, |state, _| {
                 assert_eq!(state.calendar_week.span, CalendarSpan::Week)
@@ -191,7 +197,9 @@ mod tests {
     fn work_hours_fall_back_when_the_mailbox_cannot_be_written(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app =
+            cx.update(|cx| cx.new(|_| AppState::new(store, settings.clone(), Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 let mut hours = WorkHours::default();
@@ -201,6 +209,9 @@ mod tests {
                 assert!(state.notice.is_some());
             })
         });
-        assert_eq!(load_calendar_prefs(&store).work_hours, WorkHours::default());
+        assert_eq!(
+            load_calendar_prefs(&settings).work_hours,
+            WorkHours::default()
+        );
     }
 }

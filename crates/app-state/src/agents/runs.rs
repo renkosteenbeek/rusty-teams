@@ -294,7 +294,7 @@ impl EventEmitter<AgentRunsEvent> for AgentRuns {}
 
 impl AgentRuns {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let store = app.read(cx).store.clone();
+        let store = app.read(cx).settings.clone();
         let settings = run_store::load_settings(&store);
         let mut runs = run_store::load_runs(&store);
         let wakeups = wakeups::load(&store);
@@ -502,7 +502,7 @@ impl AgentRuns {
         cx: &mut Context<Self>,
     ) {
         change(&mut self.settings);
-        run_store::save_settings(&self.app.read(cx).store, &self.settings);
+        run_store::save_settings(&self.app.read(cx).settings, &self.settings);
         cx.notify();
     }
 
@@ -556,7 +556,7 @@ impl AgentRuns {
     }
 
     fn persist(&mut self, cx: &App) {
-        run_store::save_runs(&self.app.read(cx).store, &self.runs);
+        run_store::save_runs(&self.app.read(cx).settings, &self.runs);
         mcp_bridge::set_app_sessions(self.app_session_ids(), cx);
         self.progress_saved_at = Some(Instant::now());
         self.progress_unsaved = false;
@@ -1354,9 +1354,10 @@ pub(super) mod tests {
                 ..MessageRecord::default()
             }])
             .unwrap();
-        run_store::save_settings(&store, &fake_settings(command));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        run_store::save_settings(&settings, &fake_settings(command));
         cx.update(|cx| {
-            let app = cx.new(|_| AppState::new(store, Mode::default()));
+            let app = cx.new(|_| AppState::new(store, settings, Mode::default()));
             let runs = cx.new(|cx| AgentRuns::new(app.clone(), cx));
             (app, runs)
         })
@@ -1581,7 +1582,7 @@ pub(super) mod tests {
             });
             assert_eq!(lane_of(cx, &runs, &session_id), None);
             cx.update(|cx| {
-                let stored = run_store::load_runs(&app.read(cx).store);
+                let stored = run_store::load_runs(&app.read(cx).settings);
                 let notice = stored.iter().find(|run| run.id == second).unwrap();
                 assert_eq!(
                     notice.current_step,
@@ -1890,7 +1891,7 @@ pub(super) mod tests {
             stored: Vec<AgentRun>,
         ) -> Entity<AgentRuns> {
             cx.update(|cx| {
-                run_store::save_runs(&app.read(cx).store, &stored);
+                run_store::save_runs(&app.read(cx).settings, &stored);
                 cx.new(|cx| AgentRuns::new(app.clone(), cx))
             })
         }
@@ -2017,7 +2018,7 @@ pub(super) mod tests {
                 assert_eq!(run.steps[1].1, "Reading hostname");
                 assert_eq!(run.chat_title, "Chat");
                 assert_eq!(run.sender_name, "Ada");
-                let stored = run_store::load_runs(&app.read(cx).store);
+                let stored = run_store::load_runs(&app.read(cx).settings);
                 assert_eq!(stored.len(), 1);
                 assert_eq!(stored[0].state, RunState::Done);
                 assert_eq!(stored[0].session_id, run.session_id);
@@ -2144,7 +2145,7 @@ pub(super) mod tests {
                     }
                 );
                 assert_eq!(run.current_step, "boom");
-                let stored = run_store::load_runs(&app.read(cx).store);
+                let stored = run_store::load_runs(&app.read(cx).settings);
                 assert_eq!(stored[0].state, run.state);
             });
         }
@@ -2209,7 +2210,7 @@ pub(super) mod tests {
         cx.update(|cx| {
             let mut settings = fake_settings(command);
             change_settings(&mut settings);
-            run_store::save_settings(&app.read(cx).store, &settings);
+            run_store::save_settings(&app.read(cx).settings, &settings);
             let run_id = run.id;
             runs.update(cx, |runs, cx| {
                 runs.runs.push(run);
@@ -2254,7 +2255,7 @@ pub(super) mod tests {
         let reloaded_run = cx.update(|cx| {
             let mut settings = fake_settings(RESUMABLE_COMMAND);
             settings.resume_interrupted_runs = true;
-            run_store::save_settings(&app.read(cx).store, &settings);
+            run_store::save_settings(&app.read(cx).settings, &settings);
             let mut run = running_run(5);
             run.steps.clear();
             runs.update(cx, |runs, cx| {

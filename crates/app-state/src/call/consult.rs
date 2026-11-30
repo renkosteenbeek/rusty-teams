@@ -205,7 +205,8 @@ mod tests {
     fn consulting(cx: &mut TestAppContext) -> (Entity<AppState>, CallControl, CallControl) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         let (held_handle, held_control) = call_channel();
         let (consult_handle, consult_control) = call_channel();
         cx.update(|cx| {
@@ -253,7 +254,8 @@ mod tests {
     fn consulting_holds_the_first_call_and_shows_the_consult_call(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         let (held_handle, mut held_control) = call_channel();
         let (consult_handle, _consult_control) = call_channel();
         let target = TransferCandidate {

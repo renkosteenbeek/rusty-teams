@@ -125,7 +125,7 @@ impl AppState {
         let Some(pending) = self.prejoin.take() else {
             return;
         };
-        let _ = self.store.set_meta(OPTIONS_META_KEY, &options.to_meta());
+        let _ = self.settings.set_meta(OPTIONS_META_KEY, &options.to_meta());
         self.join_options = options.clone();
         self.start_meeting(pending.join, Some(&options), cx);
     }

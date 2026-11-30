@@ -214,11 +214,12 @@ mod tests {
     fn meet_now_opens_the_prejoin_like_teams(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         let mode = Mode {
             demo: true,
             ..Mode::default()
         };
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, mode)));
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, mode)));
         app.update(cx, |state, cx| state.start_meet_now(cx));
         app.read_with(cx, |state, _| {
             assert!(state.prejoin.is_some());

@@ -146,7 +146,7 @@ impl NotificationCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut settings = settings::load(&app.read(cx).store);
+        let mut settings = settings::load(&app.read(cx).settings);
         settings.account = app.read(cx).account_chat_settings().notifications;
         let app_icon = active_appearance::current(cx).app_icon;
         let initial_presence = tray_presence_from(&app.read(cx), false);
@@ -188,7 +188,7 @@ impl NotificationCenter {
             main_window: window.window_handle(),
             main_native: platform::native_handle(window),
             settings,
-            startup: StartupSettings::load(&app.read(cx).store, !app.read(cx).mode.demo),
+            startup: StartupSettings::load(&app.read(cx).settings, !app.read(cx).mode.demo),
             stack: ToastStack::default(),
             tracker: IncomingTracker::new(Utc::now()),
             throttle: SoundThrottle::default(),
@@ -345,7 +345,7 @@ impl NotificationCenter {
 
     pub fn set_open_in_background(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.startup.open_in_background = enabled;
-        self.startup.save_background(&self.app.read(cx).store);
+        self.startup.save_background(&self.app.read(cx).settings);
         cx.notify();
     }
 
@@ -389,7 +389,7 @@ impl NotificationCenter {
     pub fn update_settings(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
         let previous = self.settings.sounds.clone();
         change(&mut self.settings);
-        settings::save(&self.app.read(cx).store, &self.settings);
+        settings::save(&self.app.read(cx).settings, &self.settings);
         self.show_in_tray(self.settings.show_in_tray, cx);
         self.sync_tray(cx);
         if self.settings.sounds != previous {
@@ -415,7 +415,7 @@ impl NotificationCenter {
             return;
         }
         self.settings.sounds = account;
-        settings::save(&self.app.read(cx).store, &self.settings);
+        settings::save(&self.app.read(cx).settings, &self.settings);
         self.sync_tray(cx);
         if !self.demo_mode {
             self.prefetch_sounds(cx);

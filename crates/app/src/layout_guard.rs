@@ -749,15 +749,18 @@ mod frames {
             let store = Store::open_in_memory().expect("in-memory store");
             demo::seed(&store);
             let store = Arc::new(store);
+            let settings = Store::open_in_memory().expect("in-memory settings store");
+            demo::seed_settings(&settings);
+            let settings = Arc::new(settings);
             if agent_api {
-                crate::agent_api::init(store.clone(), true, cx);
+                crate::agent_api::init(store.clone(), settings.clone(), true, cx);
             }
             let mode = Mode {
                 demo: true,
                 read_only: false,
                 demo_sync: None,
             };
-            let state = cx.new(|_| AppState::new(store, mode));
+            let state = cx.new(|_| AppState::new(store, settings, mode));
             install_globals(&state, UserInput::new(), cx);
             crate::agents::install(state.clone(), cx);
             demo::start_session(&state, cx);

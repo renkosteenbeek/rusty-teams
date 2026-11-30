@@ -181,10 +181,10 @@ impl AppState {
             let _ = sender.send(Err(NOT_CONNECTED_NOTICE.to_owned()));
             return receiver;
         };
-        let accounts = store::load_calendar_accounts(&self.store);
-        let store = self.store.clone();
+        let accounts = store::load_calendar_accounts(&self.settings);
+        let settings = self.settings.clone();
         let created = runtime::spawn(async move {
-            super::meeting_create::create_across_targets(launcher, draft, accounts, store).await
+            super::meeting_create::create_across_targets(launcher, draft, accounts, settings).await
         });
         cx.spawn(async move |this, cx| {
             let outcome = created
@@ -293,7 +293,7 @@ impl AppState {
             return;
         };
         let send_updates = self.rsvp_send_response;
-        let store = self.store.clone();
+        let settings = self.settings.clone();
         let deleted = runtime::spawn({
             let event_id = event_id.clone();
             async move {
@@ -304,12 +304,12 @@ impl AppState {
                             .await
                     }
                     chatsvc::CalendarSource::Google => {
-                        let mut accounts = store::load_calendar_accounts(&store);
+                        let mut accounts = store::load_calendar_accounts(&settings);
                         let account =
                             account_id.ok_or_else(|| "Google account missing".to_owned())?;
                         let calendar = calendar_id.unwrap_or_else(|| "primary".to_owned());
                         let result = crate::google_calendar_sync::delete_google_event(
-                            &store,
+                            &settings,
                             &mut accounts,
                             &account,
                             &calendar,
@@ -317,11 +317,11 @@ impl AppState {
                             send_updates,
                         )
                         .await;
-                        let _ = store::save_calendar_accounts(&store, &accounts);
+                        let _ = store::save_calendar_accounts(&settings, &accounts);
                         result
                     }
                     chatsvc::CalendarSource::CalDav => {
-                        let mut accounts = store::load_calendar_accounts(&store);
+                        let mut accounts = store::load_calendar_accounts(&settings);
                         let account =
                             account_id.ok_or_else(|| "CalDAV account missing".to_owned())?;
                         let result = crate::caldav_sync::delete_caldav_event(
@@ -332,7 +332,7 @@ impl AppState {
                             occurrence_start,
                         )
                         .await;
-                        let _ = store::save_calendar_accounts(&store, &accounts);
+                        let _ = store::save_calendar_accounts(&settings, &accounts);
                         result
                     }
                     chatsvc::CalendarSource::Ics => {
@@ -533,7 +533,7 @@ impl AppState {
         };
         let send_response = self.rsvp_send_response;
         let comment = comment.to_owned();
-        let store = self.store.clone();
+        let settings = self.settings.clone();
         let answered = runtime::spawn({
             let event_id = event_id.clone();
             async move {
@@ -550,12 +550,12 @@ impl AppState {
                             .await
                     }
                     chatsvc::CalendarSource::Google => {
-                        let mut accounts = store::load_calendar_accounts(&store);
+                        let mut accounts = store::load_calendar_accounts(&settings);
                         let account =
                             account_id.ok_or_else(|| "Google account missing".to_owned())?;
                         let calendar = calendar_id.unwrap_or_else(|| "primary".to_owned());
                         let result = crate::google_calendar_sync::respond_google_event(
-                            &store,
+                            &settings,
                             &mut accounts,
                             &account,
                             &calendar,
@@ -564,11 +564,11 @@ impl AppState {
                             send_response,
                         )
                         .await;
-                        let _ = store::save_calendar_accounts(&store, &accounts);
+                        let _ = store::save_calendar_accounts(&settings, &accounts);
                         result
                     }
                     chatsvc::CalendarSource::CalDav => {
-                        let mut accounts = store::load_calendar_accounts(&store);
+                        let mut accounts = store::load_calendar_accounts(&settings);
                         let account =
                             account_id.ok_or_else(|| "CalDAV account missing".to_owned())?;
                         let href = chatsvc::href_from_object_id(&event_id).to_owned();
@@ -580,7 +580,7 @@ impl AppState {
                         )
                         .await
                         .map(|_| ());
-                        let _ = store::save_calendar_accounts(&store, &accounts);
+                        let _ = store::save_calendar_accounts(&settings, &accounts);
                         result
                     }
                     chatsvc::CalendarSource::Ics => {

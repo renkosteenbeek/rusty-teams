@@ -28,7 +28,7 @@ impl AppState {
     fn change_call_view(&mut self, change: impl FnOnce(&mut ViewSettings), cx: &mut Context<Self>) {
         change(&mut self.call_view);
         self.call_view.hide_me = false;
-        self.call_view.save(&self.store);
+        self.call_view.save(&self.settings);
         if let Some(call) = self.call.as_mut() {
             let hide_me = call.model.view.hide_me;
             call.model.view = self.call_view;

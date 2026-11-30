@@ -471,7 +471,8 @@ mod tests {
 
     fn finish(cx: &mut TestAppContext, answer: CardAnswer) -> (UrlDialogNext, Option<String>) {
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         let scope = CardScope::message("19:chat@thread.v2", "m1", 0);
         cx.update(|cx| {
             app.update(cx, |state, cx| {

@@ -184,7 +184,7 @@ fn open_run_session(run: &AgentRun, cx: &mut App) {
     let Some(handle) = cx.try_global::<AppHandle>() else {
         return;
     };
-    let settings = store::load_settings(&handle.0.read(cx).store);
+    let settings = store::load_settings(&handle.0.read(cx).settings);
     let Some(profile) = settings
         .agents
         .iter()

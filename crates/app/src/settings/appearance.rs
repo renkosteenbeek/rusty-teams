@@ -50,8 +50,8 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
         .map(|pref| {
             let app = app.clone();
             Choice::new(language_label(pref), pref == locale_pref, move |cx| {
-                let store = app.read(cx).store.clone();
-                active_locale::set_preference(pref, &store, cx);
+                let settings = app.read(cx).settings.clone();
+                active_locale::set_preference(pref, &settings, cx);
             })
         })
         .collect();
@@ -64,8 +64,8 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             scheme_preview(scheme.palette(theme::shade())),
         )
         .on_click(move |_, _, cx| {
-            let store = app.read(cx).store.clone();
-            active_appearance::set_color_scheme(scheme, &store, cx);
+            let settings = app.read(cx).settings.clone();
+            active_appearance::set_color_scheme(scheme, &settings, cx);
         })
     });
     let icon_tiles = AppIcon::ALL.into_iter().map(|icon| {
@@ -77,8 +77,8 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             icon_preview(icon),
         )
         .on_click(move |_, _, cx| {
-            let store = app.read(cx).store.clone();
-            active_appearance::set_app_icon(icon, &store, cx);
+            let settings = app.read(cx).settings.clone();
+            active_appearance::set_app_icon(icon, &settings, cx);
         })
     });
     let theme_choices = ThemeChoice::ALL
@@ -86,8 +86,8 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
         .map(|choice| {
             let app = app.clone();
             Choice::new(choice.label(), choice == current.theme, move |cx| {
-                let store = app.read(cx).store.clone();
-                active_appearance::set_theme(choice, &store, cx);
+                let settings = app.read(cx).settings.clone();
+                active_appearance::set_theme(choice, &settings, cx);
             })
         })
         .collect();

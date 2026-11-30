@@ -1076,6 +1076,7 @@ mod tests {
         fn open(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<NewChatDraft>) {
             cx.update(gpui_kit::init);
             let store = Arc::new(Store::open_in_memory().unwrap());
+            let settings = Arc::new(Store::open_in_memory().unwrap());
             crate::demo::seed(&store);
             let mode = Mode {
                 demo: true,
@@ -1084,7 +1085,7 @@ mod tests {
             };
             cx.update(|cx| {
                 let app = cx.new(|_| {
-                    let mut state = AppState::new(store, mode);
+                    let mut state = AppState::new(store, settings, mode);
                     crate::demo::seed_directory(&mut state);
                     state
                 });

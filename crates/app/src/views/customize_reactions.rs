@@ -50,15 +50,15 @@ struct CustomizeForm {
 
 impl CustomizeForm {
     fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (saved_ids, saved_tone, store) = {
+        let (saved_ids, saved_tone, settings) = {
             let app = state.read(cx);
             (
                 app.default_reactions(),
                 teams_core::skin_tone(&app.store),
-                app.store.clone(),
+                app.settings.clone(),
             )
         };
-        let recent = cx.new(|_| emoji::Recent::load(&store));
+        let recent = cx.new(|_| emoji::Recent::load(&settings));
         let picker_state = state.clone();
         let picker =
             cx.new(|cx| ReactionPicker::new(picker_state, recent, window, cx).for_customizing());

@@ -71,14 +71,14 @@ impl AppState {
         let Some(next) = with_added(&self.speed_dial, added) else {
             return;
         };
-        save(&self.store, &next);
+        save(&self.settings, &next);
         self.speed_dial = next;
         cx.notify();
     }
 
     pub fn remove_from_speed_dial(&mut self, user_id: &str, cx: &mut Context<Self>) {
         self.speed_dial.retain(|entry| entry.user_id != user_id);
-        save(&self.store, &self.speed_dial);
+        save(&self.settings, &self.speed_dial);
         cx.notify();
     }
 }

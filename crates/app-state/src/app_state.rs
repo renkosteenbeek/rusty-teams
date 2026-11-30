@@ -121,6 +121,7 @@ pub struct Mode {
 
 pub struct AppState {
     pub store: Arc<Store>,
+    pub settings: Arc<Store>,
     pub engine: Option<Arc<Engine>>,
     pub sidebar: Sidebar,
     pub favorite_ids: Vec<String>,
@@ -288,18 +289,19 @@ pub fn selection_title(sidebar: &Sidebar, selection: &Selection) -> String {
 }
 
 impl AppState {
-    pub fn new(store: Arc<Store>, mode: Mode) -> Self {
+    pub fn new(store: Arc<Store>, settings: Arc<Store>, mode: Mode) -> Self {
         let sidebar = store.sidebar().unwrap_or_default();
-        let speed_dial = crate::call::speed_dial::load(&store);
-        let notifications_paused_until = crate::notify::pause::load(&store);
+        let speed_dial = crate::call::speed_dial::load(&settings);
+        let notifications_paused_until = crate::notify::pause::load(&settings);
         let chat_settings = teams_core::stored_chat_settings(&store);
         let markdown_mode = crate::chat_settings_actions::stored_markdown_mode(&store);
         let actions_on_right_click =
             crate::chat_settings_actions::stored_actions_on_right_click(&store);
-        let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&store);
-        let regional_prefs = crate::regional_format::load_regional_prefs(&store);
+        let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&settings);
+        let regional_prefs = crate::regional_format::load_regional_prefs(&settings);
         let mut state = AppState {
             store,
+            settings,
             engine: None,
             sidebar,
             favorite_ids: Vec::new(),
@@ -427,23 +429,23 @@ impl AppState {
         state.local_previews = load_local_previews(&state.store);
         state.followed_presence = crate::presence_follow::load_followed(&state.store);
         state.collapsed = state.load_collapsed();
-        state.call_share_sound = crate::call::load_share_sound(&state.store);
+        state.call_share_sound = crate::call::load_share_sound(&state.settings);
         state.call_share_motion =
-            crate::call::load_flag(&state.store, crate::call::SHARE_MOTION_META_KEY);
+            crate::call::load_flag(&state.settings, crate::call::SHARE_MOTION_META_KEY);
         state.call_share_standout =
-            crate::call::load_flag(&state.store, crate::call::SHARE_STANDOUT_META_KEY);
-        state.call_report_enabled = crate::call::load_report_enabled(&state.store);
-        state.call_view = crate::call::ViewSettings::load(&state.store);
-        state.call_background = crate::call::load_background(&state.store);
-        state.call_camera = crate::call::load_camera(&state.store);
-        state.call_input = crate::call::load_input(&state.store);
-        state.call_output = crate::call::load_output(&state.store);
+            crate::call::load_flag(&state.settings, crate::call::SHARE_STANDOUT_META_KEY);
+        state.call_report_enabled = crate::call::load_report_enabled(&state.settings);
+        state.call_view = crate::call::ViewSettings::load(&state.settings);
+        state.call_background = crate::call::load_background(&state.settings);
+        state.call_camera = crate::call::load_camera(&state.settings);
+        state.call_input = crate::call::load_input(&state.settings);
+        state.call_output = crate::call::load_output(&state.settings);
         crate::call::apply_sound_output(&state.call_output);
-        state.call_mic = crate::call::load_mic(&state.store);
-        state.call_video_quality = crate::call::load_video_quality(&state.store);
-        state.call_effects = crate::call::load_camera_effects(&state.store);
-        state.join_options = crate::call::load_join_options(&state.store);
-        state.call_backgrounds.customs = crate::call::load_custom_backgrounds(&state.store);
+        state.call_mic = crate::call::load_mic(&state.settings);
+        state.call_video_quality = crate::call::load_video_quality(&state.settings);
+        state.call_effects = crate::call::load_camera_effects(&state.settings);
+        state.join_options = crate::call::load_join_options(&state.settings);
+        state.call_backgrounds.customs = crate::call::load_custom_backgrounds(&state.settings);
         state.load_cached_translation_settings();
         if !mode.demo {
             state.directory.load_cached_presence(&state.store);
@@ -1420,7 +1422,9 @@ mod tests {
     fn toggle_collapsed_ignores_pending_sections(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app =
+            cx.update(|cx| cx.new(|_| AppState::new(store.clone(), settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.toggle_collapsed("pending-section:1", cx);
@@ -1433,9 +1437,10 @@ mod tests {
     fn typing_events_track_other_users_and_ignore_me(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         let app = cx.update(|cx| {
             cx.new(|_| {
-                let mut state = AppState::new(store.clone(), Mode::default());
+                let mut state = AppState::new(store.clone(), settings, Mode::default());
                 state.directory.me = Some(Person {
                     user_id: "me".into(),
                     display_name: "Me".into(),
@@ -1485,9 +1490,10 @@ mod tests {
     fn typing_without_a_display_name_uses_the_chat_member_name(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         let app = cx.update(|cx| {
             cx.new(|_| {
-                let mut state = AppState::new(store.clone(), Mode::default());
+                let mut state = AppState::new(store.clone(), settings, Mode::default());
                 let mut member_chat = chat("c1", "First", false);
                 member_chat.members = vec![MemberRecord {
                     user_id: Some("ada".into()),

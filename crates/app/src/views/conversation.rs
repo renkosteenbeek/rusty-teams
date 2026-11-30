@@ -698,7 +698,7 @@ impl ConversationView {
         let composer = cx.new(|cx| Composer::new(app.clone(), window, cx));
         let subject = subject_input(window, cx);
         let recap_search = recap::search_input(window, cx);
-        let recent = cx.new(|cx| emoji::Recent::load(&app.read(cx).store));
+        let recent = cx.new(|cx| emoji::Recent::load(&app.read(cx).settings));
         let picker = cx.new(|cx| ReactionPicker::new(app.clone(), recent.clone(), window, cx));
         let draft = cx.new(|cx| NewChatDraft::new(app.clone(), window, cx));
         let mut subscriptions = vec![
@@ -3388,11 +3388,11 @@ impl ConversationView {
         if chatsvc::custom_emoji(glyph).is_some() {
             return;
         }
-        let store = self.app.read(cx).store.clone();
+        let settings = self.app.read(cx).settings.clone();
         self.recent.update(cx, |recent, cx| {
-            recent.reload(&store);
+            recent.reload(&settings);
             recent.record_use(&emoticons::without_tone(glyph));
-            recent.save(&store);
+            recent.save(&settings);
             cx.notify();
         });
     }
@@ -4837,9 +4837,10 @@ mod tests {
     fn the_toolbar_outlives_a_short_leave_and_moves_at_once(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         crate::demo::seed(&store);
         let view = cx.update(|cx| {
-            let app = cx.new(|_| AppState::new(store, Mode::default()));
+            let app = cx.new(|_| AppState::new(store, settings, Mode::default()));
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ConversationView::new(app, window, cx))
             })
@@ -4881,6 +4882,7 @@ mod tests {
     fn demo_draft_creates_a_chat_and_selects_it(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         crate::demo::seed(&store);
         let mode = Mode {
             demo: true,
@@ -4889,7 +4891,7 @@ mod tests {
         };
         let (handle, app, _view) = cx.update(|cx| {
             let app = cx.new(|_| {
-                let mut state = AppState::new(store, mode);
+                let mut state = AppState::new(store, settings, mode);
                 crate::demo::seed_directory(&mut state);
                 state.selection = Some(crate::demo::first_selection());
                 state
@@ -4937,6 +4939,7 @@ mod tests {
     fn escape_closes_the_draft_and_keeps_the_selection(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         crate::demo::seed(&store);
         let mode = Mode {
             demo: true,
@@ -4945,7 +4948,7 @@ mod tests {
         };
         let (handle, app) = cx.update(|cx| {
             let app = cx.new(|_| {
-                let mut state = AppState::new(store, mode);
+                let mut state = AppState::new(store, settings, mode);
                 crate::demo::seed_directory(&mut state);
                 state.selection = Some(crate::demo::first_selection());
                 state

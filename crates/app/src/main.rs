@@ -173,6 +173,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
     options
 }
 
+const SETTINGS_DATABASE_FILE: &str = "app.sqlite3";
 const STORE_OPEN_ATTEMPTS: u32 = 20;
 const STORE_OPEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -248,6 +249,18 @@ fn main() {
             .map(|path| app_base::orgs::Orgs::load(&path))
             .unwrap_or_default()
     };
+    let settings = if arguments.demo {
+        let settings = Store::open_in_memory().expect("in-memory settings store");
+        demo::seed_settings(&settings);
+        settings
+    } else {
+        let path = match &arguments.database {
+            Some(database) => database.with_file_name(SETTINGS_DATABASE_FILE),
+            None => data_path(SETTINGS_DATABASE_FILE),
+        };
+        open_store(&path)
+    };
+    let settings = Arc::new(settings);
     let store = if arguments.demo {
         let store = Store::open_in_memory().expect("in-memory store");
         demo::seed(&store);
@@ -260,14 +273,14 @@ fn main() {
         open_store(&path)
     };
     let store = Arc::new(store);
-    let stored_diag = store
+    let stored_diag = settings
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
         .flatten();
     diagnostics::load_enabled_from_store(stored_diag.as_deref());
-    let ui_locale = app_base::ui_locale::effective_locale(app_base::ui_locale::load(&store));
+    let ui_locale = app_base::ui_locale::effective_locale(app_base::ui_locale::load(&settings));
     app_base::ui_locale::apply_locale(ui_locale);
-    let call_reports = app_call_model::report::load_enabled(&store);
+    let call_reports = app_call_model::report::load_enabled(&settings);
     app_base::support::record_startup_client_line(
         env!("CARGO_PKG_VERSION"),
         ui_locale,
@@ -299,6 +312,7 @@ fn main() {
         linux_browser::set_sign_in_tenant(guest_tenant.clone());
         let mut backend_events = backend::start(
             store.clone(),
+            settings.clone(),
             transport,
             !arguments.read_only,
             activity,
@@ -314,7 +328,7 @@ fn main() {
         ui_receiver
     });
 
-    let startup_zoom = appearance::load(&store).zoom;
+    let startup_zoom = appearance::load(&settings).zoom;
     let platform = zoom::wrap(gpui_kit::platform::current_platform(false), startup_zoom);
     let mut application = Application::with_platform(platform);
     if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(HTTP_USER_AGENT) {
@@ -331,18 +345,18 @@ fn main() {
             })
             .detach();
             theme::load_fonts(cx);
-            active_appearance::install(&store, cx);
-            active_locale::install(&store, cx);
+            active_appearance::install(&settings, cx);
+            active_locale::install(&settings, cx);
             theme::apply(cx);
             bind_keys(cx);
             let state = cx.new(|_| {
-                let mut state = AppState::new(store, mode);
+                let mut state = AppState::new(store.clone(), settings.clone(), mode);
                 state.start_on_channels = arguments.channels_tab;
                 state.orgs = orgs;
                 state
             });
             views::shell::install_globals(&state, user_input, cx);
-            agent_api::init(state.read(cx).store.clone(), arguments.demo, cx);
+            agent_api::init(store, settings, arguments.demo, cx);
             agents::install(state.clone(), cx);
             agent_direct::install(state.clone(), cx);
             if arguments.demo {

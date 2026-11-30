@@ -403,7 +403,7 @@ impl AppState {
     pub fn set_call_report_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         self.call_report_enabled = on;
         let _ = self
-            .store
+            .settings
             .set_meta(SETTING_META_KEY, if on { "1" } else { "0" });
         cx.notify();
     }
@@ -714,7 +714,7 @@ impl AppState {
 
     pub fn set_call_mic(&mut self, settings: MicSettings, cx: &mut Context<Self>) {
         self.call_mic = settings;
-        save_mic(&self.store, settings);
+        save_mic(&self.settings, settings);
         if let Some(launcher) = &self.call_launcher {
             launcher.set_default_mic(settings);
         }
@@ -728,7 +728,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.call_video_quality = quality;
-        save_video_quality(&self.store, quality);
+        save_video_quality(&self.settings, quality);
         self.send_call_command(CallCommand::SetVideoQuality(quality));
         cx.notify();
     }
@@ -756,7 +756,9 @@ impl AppState {
     }
 
     pub fn select_call_camera(&mut self, choice: DeviceChoice, _cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(CAMERA_META_KEY, device_meta(&choice));
+        let _ = self
+            .settings
+            .set_meta(CAMERA_META_KEY, device_meta(&choice));
         self.call_camera = choice.clone();
         if let Some(launcher) = &self.call_launcher {
             launcher.set_default_camera(choice.clone());
@@ -804,13 +806,15 @@ impl AppState {
     }
 
     pub fn select_call_input(&mut self, choice: DeviceChoice, _cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(INPUT_META_KEY, device_meta(&choice));
+        let _ = self.settings.set_meta(INPUT_META_KEY, device_meta(&choice));
         self.call_input = choice.clone();
         self.send_call_command(CallCommand::SelectInput(choice));
     }
 
     pub fn select_call_output(&mut self, choice: DeviceChoice, _cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(OUTPUT_META_KEY, device_meta(&choice));
+        let _ = self
+            .settings
+            .set_meta(OUTPUT_META_KEY, device_meta(&choice));
         self.call_output = choice.clone();
         apply_sound_output(&choice);
         self.send_call_command(CallCommand::SelectOutput(choice));
@@ -931,7 +935,7 @@ impl AppState {
     pub fn set_call_share_sound(&mut self, on: bool, cx: &mut Context<Self>) {
         self.call_share_sound = on;
         let _ = self
-            .store
+            .settings
             .set_meta(SHARE_SOUND_META_KEY, if on { "1" } else { "0" });
         self.send_call_command(CallCommand::SetShareSound(on));
         cx.notify();
@@ -1040,14 +1044,14 @@ impl AppState {
     }
 
     pub fn set_call_effects(&mut self, effects: CameraEffects, cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(EFFECTS_META_KEY, &effects.to_meta());
+        let _ = self.settings.set_meta(EFFECTS_META_KEY, &effects.to_meta());
         self.call_effects = effects;
         self.send_call_command(CallCommand::SetCameraEffects(effects));
         cx.notify();
     }
 
     pub fn set_call_background(&mut self, pick: BackgroundPick, cx: &mut Context<Self>) {
-        let _ = self.store.set_meta(BACKGROUND_META_KEY, &pick.to_meta());
+        let _ = self.settings.set_meta(BACKGROUND_META_KEY, &pick.to_meta());
         self.call_background = pick.clone();
         if let Some(call) = self.call.as_mut() {
             call.model.background = pick;
@@ -1159,7 +1163,7 @@ impl AppState {
                     return;
                 }
                 state.call_backgrounds.add_custom(path.clone());
-                save_custom_backgrounds(&state.store, &state.call_backgrounds.customs);
+                save_custom_backgrounds(&state.settings, &state.call_backgrounds.customs);
                 state.set_call_background(BackgroundPick::Custom(path), cx);
             })
             .ok();
@@ -1529,7 +1533,8 @@ mod tests {
     fn app_with_call(cx: &mut TestAppContext) -> Entity<AppState> {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         let (handle, _control) = call_channel();
         cx.update(|cx| {
             app.update(cx, |state, _| {
@@ -1552,7 +1557,8 @@ mod tests {
     ) -> (Entity<AppState>, CallControl) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         let (handle, control) = call_channel();
         let conversation_id = conversation_id.map(str::to_owned);
         cx.update(|cx| {
@@ -1657,16 +1663,21 @@ mod tests {
     fn the_computer_sound_switch_is_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
         let store = cx.update(|cx| app.read(cx).store.clone());
+        let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert!(!cx.update(|cx| app.read(cx).call_share_sound));
         cx.update(|cx| app.update(cx, |state, cx| state.set_call_share_sound(true, cx)));
         assert_eq!(
             control.try_recv_command(),
             Some(CallCommand::SetShareSound(true))
         );
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert!(cx.update(|cx| reopened.read(cx).call_share_sound));
         cx.update(|cx| app.update(cx, |state, cx| state.set_call_share_sound(false, cx)));
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert!(!cx.update(|cx| reopened.read(cx).call_share_sound));
     }
 
@@ -1674,7 +1685,8 @@ mod tests {
     fn in_call_device_picks_are_saved_including_system_default(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
         let store = cx.update(|cx| app.read(cx).store.clone());
-        assert_eq!(load_input(&store), DeviceChoice::SystemDefault);
+        let settings = cx.update(|cx| app.read(cx).settings.clone());
+        assert_eq!(load_input(&settings), DeviceChoice::SystemDefault);
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.select_call_input(DeviceChoice::Device("headset-mic".into()), cx);
@@ -1682,10 +1694,13 @@ mod tests {
             })
         });
         assert_eq!(
-            load_input(&store),
+            load_input(&settings),
             DeviceChoice::Device("headset-mic".into())
         );
-        assert_eq!(load_output(&store), DeviceChoice::Device("headset".into()));
+        assert_eq!(
+            load_output(&settings),
+            DeviceChoice::Device("headset".into())
+        );
         assert_eq!(
             control.try_recv_command(),
             Some(CallCommand::SelectInput(DeviceChoice::Device(
@@ -1697,8 +1712,10 @@ mod tests {
                 state.select_call_input(DeviceChoice::SystemDefault, cx)
             })
         });
-        assert_eq!(load_input(&store), DeviceChoice::SystemDefault);
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        assert_eq!(load_input(&settings), DeviceChoice::SystemDefault);
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_output.clone()),
             DeviceChoice::Device("headset".into())
@@ -1711,7 +1728,9 @@ mod tests {
     ) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app =
+            cx.update(|cx| cx.new(|_| AppState::new(store, settings.clone(), Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.select_call_input(DeviceChoice::Device("unplugged-mic".into()), cx);
@@ -1740,7 +1759,7 @@ mod tests {
         );
         assert!(commands.contains(&CallCommand::SetVideoQuality(VideoQuality::Auto)));
         assert_eq!(
-            load_input(&store),
+            load_input(&settings),
             DeviceChoice::Device("unplugged-mic".into())
         );
     }
@@ -1749,14 +1768,17 @@ mod tests {
     fn the_camera_pick_is_remembered_and_the_next_call_starts_with_it(cx: &mut TestAppContext) {
         let (app, _control) = app_with_commands(cx, live_meeting(false), None);
         let store = cx.update(|cx| app.read(cx).store.clone());
-        assert_eq!(load_camera(&store), DeviceChoice::SystemDefault);
+        let settings = cx.update(|cx| app.read(cx).settings.clone());
+        assert_eq!(load_camera(&settings), DeviceChoice::SystemDefault);
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.select_call_camera(DeviceChoice::Device("cam-2".into()), cx)
             })
         });
-        assert_eq!(load_camera(&store), DeviceChoice::Device("cam-2".into()));
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        assert_eq!(load_camera(&settings), DeviceChoice::Device("cam-2".into()));
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_camera.clone()),
             DeviceChoice::Device("cam-2".into())
@@ -1766,14 +1788,15 @@ mod tests {
                 state.select_call_camera(DeviceChoice::SystemDefault, cx)
             })
         });
-        assert_eq!(load_camera(&store), DeviceChoice::SystemDefault);
+        assert_eq!(load_camera(&settings), DeviceChoice::SystemDefault);
     }
 
     #[gpui_kit::test]
     fn the_camera_effects_are_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
         let store = cx.update(|cx| app.read(cx).store.clone());
-        assert_eq!(load_camera_effects(&store), CameraEffects::default());
+        let settings = cx.update(|cx| app.read(cx).settings.clone());
+        assert_eq!(load_camera_effects(&settings), CameraEffects::default());
         let effects = CameraEffects {
             mirror: false,
             auto_framing: true,
@@ -1786,8 +1809,10 @@ mod tests {
             control.try_recv_command(),
             Some(CallCommand::SetCameraEffects(effects))
         );
-        assert_eq!(load_camera_effects(&store), effects);
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        assert_eq!(load_camera_effects(&settings), effects);
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert_eq!(cx.update(|cx| reopened.read(cx).call_effects), effects);
     }
 
@@ -1795,7 +1820,8 @@ mod tests {
     fn the_video_quality_is_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
         let store = cx.update(|cx| app.read(cx).store.clone());
-        assert_eq!(load_video_quality(&store), VideoQuality::Auto);
+        let settings = cx.update(|cx| app.read(cx).settings.clone());
+        assert_eq!(load_video_quality(&settings), VideoQuality::Auto);
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.set_call_video_quality(VideoQuality::P1080, cx)
@@ -1805,8 +1831,10 @@ mod tests {
             control.try_recv_command(),
             Some(CallCommand::SetVideoQuality(VideoQuality::P1080))
         );
-        assert_eq!(load_video_quality(&store), VideoQuality::P1080);
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        assert_eq!(load_video_quality(&settings), VideoQuality::P1080);
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_video_quality),
             VideoQuality::P1080
@@ -2014,6 +2042,7 @@ mod tests {
     fn the_background_choice_is_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
         let store = cx.update(|cx| app.read(cx).store.clone());
+        let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert_eq!(
             cx.update(|cx| app.read(cx).call_background.clone()),
             BackgroundPick::None
@@ -2031,7 +2060,9 @@ mod tests {
             cx.update(|cx| app.read(cx).call.as_ref().unwrap().model.background.clone()),
             BackgroundPick::Blur
         );
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_background.clone()),
             BackgroundPick::Blur
@@ -2048,7 +2079,9 @@ mod tests {
                 picture.clone()
             )))
         );
-        let reopened = cx.update(|cx| cx.new(|_| AppState::new(store.clone(), Mode::default())));
+        let reopened = cx.update(|cx| {
+            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+        });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_background.clone()),
             BackgroundPick::Custom(picture)
@@ -2250,7 +2283,7 @@ mod tests {
             let state = app.read(cx);
             (
                 state.call.as_ref().unwrap().model.view,
-                ViewSettings::load(&state.store),
+                ViewSettings::load(&state.settings),
             )
         });
         assert_eq!(
@@ -2532,7 +2565,8 @@ mod tests {
     fn app_with_chats(cx: &mut TestAppContext) -> Entity<AppState> {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, _| {
                 state.directory.me = Some(Person {
@@ -2728,7 +2762,8 @@ mod tests {
     fn a_ring_that_times_out_becomes_a_missed_call_event(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.on_engine_event(EngineEvent::Incoming(demo_ring()), cx);

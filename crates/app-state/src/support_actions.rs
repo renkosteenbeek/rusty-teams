@@ -8,7 +8,8 @@ use calling::DeviceChoice;
 
 impl AppState {
     pub fn client_info(&self) -> ClientInfo {
-        let locale = app_base::ui_locale::effective_locale(app_base::ui_locale::load(&self.store));
+        let locale =
+            app_base::ui_locale::effective_locale(app_base::ui_locale::load(&self.settings));
         ClientInfo::capture(
             env!("CARGO_PKG_VERSION"),
             locale,
@@ -52,7 +53,7 @@ impl AppState {
         let bundle = self.create_support_bundle()?;
         let url = self.github_issue_url_for_bundle(&bundle);
         let folder = bundle.directory.clone();
-        crate::external_browser::open_url(cx, &self.store, &url);
+        crate::external_browser::open_url(cx, &self.settings, &url);
         let action = NoticeAction::new("Open folder", move |_, _| {
             crate::downloads::reveal_in_file_manager(&folder);
         });
@@ -73,14 +74,14 @@ impl AppState {
 
     pub fn set_diagnostics_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         app_base::diagnostics::set_enabled(on);
-        let _ = self.store.set_meta(
+        let _ = self.settings.set_meta(
             app_base::diagnostics::DIAGNOSTICS_SETTING_KEY,
             if on { "1" } else { "0" },
         );
         if on {
             app_base::support::record_startup_client_line(
                 env!("CARGO_PKG_VERSION"),
-                app_base::ui_locale::effective_locale(app_base::ui_locale::load(&self.store)),
+                app_base::ui_locale::effective_locale(app_base::ui_locale::load(&self.settings)),
                 self.directory.me.is_some(),
                 self.call_report_enabled,
             );

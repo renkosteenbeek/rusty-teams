@@ -921,7 +921,6 @@ pub fn seed(store: &Store) {
     let _ = store.upsert_messages(&call_messages());
     let _ = store.upsert_messages(&crate::demo_meetings::meeting_messages());
     let _ = store.upsert_messages(&bot_messages());
-    seed_agent_access(store);
 }
 
 pub fn agent_meeting_draft() -> mcp::MeetingDraft {
@@ -942,11 +941,11 @@ pub fn agent_meeting_draft() -> mcp::MeetingDraft {
 
 const AGENT_DEMO_PROPOSAL: &str = "I ran the regression suite on staging: 412 passed, 0 failed. The release candidate is good to ship, @Mara Lindqvist.";
 
-fn seed_agent_access(store: &Store) {
+pub fn seed_settings(settings: &Store) {
     let selected =
         |ids: &[&str]| mcp::Access::Selected(ids.iter().map(|id| (*id).to_owned()).collect());
     mcp::save_policy(
-        store,
+        settings,
         &mcp::AgentPolicy {
             enabled: true,
             chats: selected(&[RELEASE_CHAT, "demo-chat-mara", "demo-chat-meeting-standup"]),
@@ -958,7 +957,7 @@ fn seed_agent_access(store: &Store) {
             ..mcp::AgentPolicy::default()
         },
     );
-    let _ = store.insert_agent_proposal(&store::AgentProposalRecord {
+    let _ = settings.insert_agent_proposal(&store::AgentProposalRecord {
         id: "demo-proposal".to_owned(),
         conversation_id: RELEASE_CHAT.to_owned(),
         reply_to_message_id: Some("m1".to_owned()),
@@ -980,7 +979,7 @@ fn seed_agent_access(store: &Store) {
         state: "pending".to_owned(),
         resolved_at: None,
     });
-    let _ = store.insert_agent_reaction(&store::AgentReactionRecord {
+    let _ = settings.insert_agent_reaction(&store::AgentReactionRecord {
         id: "demo-reaction".to_owned(),
         conversation_id: "demo-chat-mara".to_owned(),
         message_id: "ml1".to_owned(),

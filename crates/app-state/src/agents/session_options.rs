@@ -257,6 +257,7 @@ mod tests {
     fn runs_that_never_created_a_session_are_left_out() {
         let state = AppState::new(
             std::sync::Arc::new(store::Store::open_in_memory().unwrap()),
+            std::sync::Arc::new(store::Store::open_in_memory().unwrap()),
             crate::app_state::Mode::default(),
         );
         let mut created = crate::agents::fixtures::finished_run(1);

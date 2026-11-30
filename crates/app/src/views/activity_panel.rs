@@ -83,7 +83,7 @@ impl ActivityPanel {
         ];
         let filter = app
             .read(cx)
-            .store
+            .settings
             .meta(FILTER_KEY)
             .ok()
             .flatten()
@@ -147,7 +147,11 @@ impl ActivityPanel {
             .child(filter.label())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.filter = filter;
-                let _ = this.app.read(cx).store.set_meta(FILTER_KEY, filter.key());
+                let _ = this
+                    .app
+                    .read(cx)
+                    .settings
+                    .set_meta(FILTER_KEY, filter.key());
                 cx.notify();
             }))
     }
@@ -1155,6 +1159,7 @@ mod tests {
     fn row_sliding_under_a_resting_mouse_draws(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
+        let settings = Arc::new(Store::open_in_memory().unwrap());
         crate::demo::seed(&store);
         let mode = Mode {
             demo: true,
@@ -1163,7 +1168,7 @@ mod tests {
         };
         let app = cx.update(|cx| {
             cx.new(|_| {
-                let mut state = AppState::new(store, mode);
+                let mut state = AppState::new(store, settings, mode);
                 crate::demo::seed_directory(&mut state);
                 state
             })

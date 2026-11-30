@@ -266,7 +266,8 @@ mod tests {
     ) -> (Entity<AppState>, CallControl) {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, Mode::default())));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
         let (handle, control) = call_channel();
         let mut model = CallModel::meeting("Standup", organizer);
         model.apply(CallUpdate::State(CallState::Connected {
