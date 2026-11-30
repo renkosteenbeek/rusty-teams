@@ -889,12 +889,8 @@ impl ConversationView {
                     }
                 }
             }
-            AppEvent::Messages(conversation_id) => {
-                let is_current = self
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.selection.conversation_id() == conversation_id);
-                if is_current {
+            AppEvent::Messages(scope, conversation_id) => {
+                if self.shows(scope, conversation_id) {
                     if self.shared_active() || self.recap_active() || self.channel_details_open {
                         self.refresh_shared_items(cx);
                     }
@@ -904,7 +900,11 @@ impl ConversationView {
                 }
             }
             AppEvent::Images(keys) => self.remeasure_images(keys, cx),
-            AppEvent::Cards(conversation_id) => self.refresh_cards(conversation_id, cx),
+            AppEvent::Cards(scope, conversation_id) => {
+                if self.shows(scope, conversation_id) {
+                    self.refresh_cards(cx)
+                }
+            }
             AppEvent::Jump => self.apply_pending_jump(cx),
             AppEvent::Status => {
                 if let Some(current) = self.current.as_mut()
@@ -936,20 +936,19 @@ impl ConversationView {
             | AppEvent::CallTone(_)
             | AppEvent::SoundSettings
             | AppEvent::FollowedStatus { .. }
-            | AppEvent::OrgMessage(_)
             | AppEvent::Call => {}
             AppEvent::LiveMeeting => cx.notify(),
             AppEvent::Saved => cx.notify(),
             AppEvent::Translation | AppEvent::ChatSettings => self.rebuild(false, cx),
-            AppEvent::Pins(conversation_id) => self.on_pins_changed(conversation_id, cx),
+            AppEvent::Pins(scope, conversation_id) => {
+                if self.shows(scope, conversation_id) {
+                    self.on_pins_changed(conversation_id, cx)
+                }
+            }
             AppEvent::Typing => cx.notify(),
             AppEvent::Scheduled => self.rebuild(false, cx),
-            AppEvent::Outbox(conversation_id) => {
-                let is_current = self
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.selection.conversation_id() == conversation_id);
-                if is_current {
+            AppEvent::Outbox(scope, conversation_id) => {
+                if self.shows(scope, conversation_id) {
                     self.reload_pending(cx);
                     self.rebuild(false, cx);
                 }
@@ -1378,14 +1377,15 @@ impl ConversationView {
         cx.notify();
     }
 
-    fn refresh_cards(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        let is_current = self
-            .current
-            .as_ref()
-            .is_some_and(|current| current.selection.conversation_id() == conversation_id);
-        if !is_current {
-            return;
-        }
+    /// True when this view shows `conversation_id` of `scope`.
+    fn shows(&self, scope: &ScopeKey, conversation_id: &str) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            current.selection.scope == *scope
+                && current.selection.conversation_id() == conversation_id
+        })
+    }
+
+    fn refresh_cards(&mut self, cx: &mut Context<Self>) {
         self.rebuild(false, cx);
         let indices: Vec<usize> = self
             .rows

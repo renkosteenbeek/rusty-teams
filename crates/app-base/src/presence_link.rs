@@ -42,20 +42,43 @@ pub fn is_permanent_failure(status: Option<u16>) -> bool {
     matches!(status, Some(400..=499)) && !matches!(status, Some(401 | 404 | 408 | 429))
 }
 
+/// A running link: signals from its realtime socket go in, `stop` unregisters its endpoint and ends it.
+pub struct PresenceLink {
+    signals: mpsc::UnboundedSender<LinkSignal>,
+    unregister: mpsc::UnboundedSender<oneshot::Sender<()>>,
+}
+
+impl PresenceLink {
+    pub fn send(&self, signal: LinkSignal) {
+        let _ = self.signals.send(signal);
+    }
+
+    pub fn stop(self) {
+        let (done, _) = oneshot::channel();
+        let _ = self.unregister.send(done);
+    }
+}
+
 pub fn start(
     session: &Session,
     activity: watch::Receiver<bool>,
     resend: Arc<Notify>,
-) -> mpsc::UnboundedSender<LinkSignal> {
+) -> PresenceLink {
     let (signals, receiver) = mpsc::unbounded_channel();
     let (unregister, unregisters) = mpsc::unbounded_channel();
-    UNREGISTER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(unregister);
+    {
+        let mut running = UNREGISTER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        running.retain(|sender| !sender.is_closed());
+        running.push(unregister.clone());
+    }
     let link = Link::new(PresenceService::new(session), activity, resend);
     tokio::spawn(link.run(receiver, unregisters));
-    signals
+    PresenceLink {
+        signals,
+        unregister,
+    }
 }
 
 /// Unregisters every link at once and gives up after `timeout` so quitting is never held back.
@@ -151,6 +174,14 @@ impl<T: CardTransport> Link<T> {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
+                Some(done) = unregisters.recv() => {
+                    if let Some(endpoint_id) = &self.endpoint_id {
+                        let _ = self.service.unregister_endpoint(endpoint_id).await;
+                    }
+                    let _ = done.send(());
+                    return;
+                }
                 signal = signals.recv() => {
                     let Some(signal) = signal else { return };
                     self.apply(signal).await;
@@ -160,12 +191,6 @@ impl<T: CardTransport> Link<T> {
                     self.reconcile(true).await;
                 }
                 _ = check.tick() => self.reconcile(false).await,
-                Some(done) = unregisters.recv() => {
-                    if let Some(endpoint_id) = &self.endpoint_id {
-                        let _ = self.service.unregister_endpoint(endpoint_id).await;
-                    }
-                    let _ = done.send(());
-                }
             }
         }
     }
@@ -401,6 +426,31 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(500), resend.notified())
             .await
             .expect("resend");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_link_unregisters_its_endpoint_and_ends() {
+        let (link, sent, resend) = link(vec![]);
+        let (signals, receiver) = mpsc::unbounded_channel();
+        let (unregister, unregisters) = mpsc::unbounded_channel();
+        let running = tokio::spawn(link.run(receiver, unregisters));
+        let handle = PresenceLink {
+            signals,
+            unregister,
+        };
+        handle.send(LinkSignal::Endpoint("a".into()));
+        tokio::time::timeout(Duration::from_millis(500), resend.notified())
+            .await
+            .expect("registered");
+        handle.stop();
+        tokio::time::timeout(Duration::from_millis(500), running)
+            .await
+            .expect("ended")
+            .unwrap();
+        assert_eq!(
+            calls(&sent),
+            ["PUT /endpoints/ Transport", "DELETE /endpoints/a -"]
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::rules::{ChatKind, Incoming, Preview};
+use crate::scope::ScopeKey;
 
 pub const MAX_VISIBLE: usize = 3;
 pub const MESSAGE_DURATION: Duration = Duration::from_secs(6);
@@ -176,6 +177,7 @@ impl AgentToast {
 #[derive(Debug, Clone)]
 pub struct ToastModel {
     pub id: u64,
+    pub scope: ScopeKey,
     pub conversation_id: String,
     pub message_id: String,
     pub kind: ChatKind,
@@ -196,8 +198,8 @@ pub struct ToastModel {
     pub agent: Option<AgentToast>,
     pub status_change: bool,
     pub urgent: bool,
-    /// Set for a message in an org that is not open; clicking switches to that org.
-    pub org: Option<app_base::orgs::Org>,
+    /// The org of a toast from a scope the window did not show when it arrived.
+    pub org_name: Option<String>,
 }
 
 impl ToastModel {
@@ -234,13 +236,20 @@ pub struct ToastStack {
 }
 
 impl ToastStack {
-    pub fn push(&mut self, incoming: &Incoming, now: Instant) -> PushOutcome {
+    /// Bundles into the open toast of the same chat; `org_name` names the org of a scope the
+    /// window does not show.
+    pub fn push(
+        &mut self,
+        incoming: &Incoming,
+        org_name: Option<String>,
+        now: Instant,
+    ) -> PushOutcome {
         if let Some(existing) = self.toasts.iter_mut().find(|toast| {
             toast.agent.is_none()
                 && !toast.status_change
-                && toast.org.is_none()
                 && !toast.dismissed
                 && !toast.is_leaving()
+                && toast.scope == incoming.scope
                 && toast.conversation_id == incoming.conversation_id
         }) {
             let became_mention = incoming.mentions_me && !existing.mentions_me;
@@ -263,6 +272,7 @@ impl ToastStack {
         let queued = self.toasts.len() >= MAX_VISIBLE;
         self.toasts.push(ToastModel {
             id: self.next_id,
+            scope: incoming.scope.clone(),
             conversation_id: incoming.conversation_id.clone(),
             message_id: incoming.message_id.clone(),
             kind: incoming.kind.clone(),
@@ -283,7 +293,7 @@ impl ToastStack {
             agent: None,
             status_change: false,
             urgent: incoming.is_urgent(),
-            org: None,
+            org_name,
         });
         PushOutcome {
             id: self.next_id,
@@ -295,6 +305,7 @@ impl ToastStack {
     pub fn push_agent(
         &mut self,
         agent: AgentToast,
+        scope: ScopeKey,
         conversation_id: &str,
         message_id: &str,
         now: Instant,
@@ -303,6 +314,7 @@ impl ToastStack {
         let queued = self.toasts.len() >= MAX_VISIBLE;
         self.toasts.push(ToastModel {
             id: self.next_id,
+            scope,
             conversation_id: conversation_id.to_owned(),
             message_id: message_id.to_owned(),
             kind: ChatKind::Direct,
@@ -323,13 +335,14 @@ impl ToastStack {
             agent: Some(agent),
             status_change: false,
             urgent: false,
-            org: None,
+            org_name: None,
         });
         self.next_id
     }
 
     pub fn push_status_change(
         &mut self,
+        scope: ScopeKey,
         user_id: &str,
         name: &str,
         text: &str,
@@ -340,6 +353,7 @@ impl ToastStack {
         let queued = self.toasts.len() >= MAX_VISIBLE;
         self.toasts.push(ToastModel {
             id: self.next_id,
+            scope,
             conversation_id: conversation_id.to_owned(),
             message_id: String::new(),
             kind: ChatKind::Direct,
@@ -360,46 +374,7 @@ impl ToastStack {
             agent: None,
             status_change: true,
             urgent: false,
-            org: None,
-        });
-        self.next_id
-    }
-
-    /// A chat message from an org that is not open. No quick reply: the open org's engine cannot send there.
-    pub fn push_org_message(
-        &mut self,
-        message: &crate::org_watch::OrgMessage,
-        now: Instant,
-    ) -> u64 {
-        self.next_id += 1;
-        let queued = self.toasts.len() >= MAX_VISIBLE;
-        self.toasts.push(ToastModel {
-            id: self.next_id,
-            conversation_id: message.conversation_id.clone(),
-            message_id: message.message_id.clone(),
-            kind: if message.direct {
-                ChatKind::Direct
-            } else {
-                ChatKind::Group { member_count: 0 }
-            },
-            chat_title: message.chat_title.clone(),
-            sender_id: None,
-            sender_name: message.sender_name.clone(),
-            preview: Preview::Text(message.preview.clone()),
-            mentions_me: false,
-            count: 1,
-            timer: ToastTimer::new(now, false),
-            reply: ReplyState::Closed,
-            reply_text: String::new(),
-            hovered: false,
-            time: String::new(),
-            queued,
-            dismissed: false,
-            fade: Fade::new(0., 1., now, FADE_IN, Curve::Linear),
-            agent: None,
-            status_change: false,
-            urgent: false,
-            org: Some(message.org.clone()),
+            org_name: None,
         });
         self.next_id
     }
@@ -417,9 +392,12 @@ impl ToastStack {
         Some(self.toasts.remove(index))
     }
 
-    pub fn remove_conversation(&mut self, conversation_id: &str) -> Vec<u64> {
-        let matches =
-            |toast: &ToastModel| toast.agent.is_none() && toast.conversation_id == conversation_id;
+    pub fn remove_conversation(&mut self, scope: &ScopeKey, conversation_id: &str) -> Vec<u64> {
+        let matches = |toast: &ToastModel| {
+            toast.agent.is_none()
+                && toast.scope == *scope
+                && toast.conversation_id == conversation_id
+        };
         let ids: Vec<u64> = self
             .toasts
             .iter()
@@ -525,8 +503,13 @@ impl ToastStack {
 mod tests {
     use super::*;
 
+    fn home() -> ScopeKey {
+        ScopeKey::home(crate::scope::AccountId::PRIMARY)
+    }
+
     fn incoming(conversation: &str, mention: bool) -> Incoming {
         Incoming {
+            scope: home(),
             conversation_id: conversation.into(),
             message_id: "m".into(),
             kind: ChatKind::Direct,
@@ -547,8 +530,8 @@ mod tests {
     fn same_chat_bundles_into_one_toast_with_counter() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let first = stack.push(&incoming("a", false), now);
-        let second = stack.push(&incoming("a", false), now + Duration::from_secs(2));
+        let first = stack.push(&incoming("a", false), None, now);
+        let second = stack.push(&incoming("a", false), None, now + Duration::from_secs(2));
         assert!(!first.bundled);
         assert!(second.bundled);
         assert_eq!(first.id, second.id);
@@ -560,9 +543,9 @@ mod tests {
     fn a_message_never_bundles_into_a_dismissed_toast() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let first = stack.push(&incoming("a", false), now);
+        let first = stack.push(&incoming("a", false), None, now);
         stack.dismiss(first.id, now, Duration::from_millis(150));
-        let second = stack.push(&incoming("a", false), now);
+        let second = stack.push(&incoming("a", false), None, now);
         assert!(!second.bundled);
         assert_ne!(first.id, second.id);
     }
@@ -571,8 +554,8 @@ mod tests {
     fn bundling_restarts_timer() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let id = stack.push(&incoming("a", false), now).id;
-        stack.push(&incoming("a", false), now + Duration::from_secs(5));
+        let id = stack.push(&incoming("a", false), None, now).id;
+        stack.push(&incoming("a", false), None, now + Duration::from_secs(5));
         assert!(stack.expired(now + Duration::from_secs(7)).is_empty());
         assert_eq!(stack.expired(now + Duration::from_secs(11)), vec![id]);
     }
@@ -581,12 +564,12 @@ mod tests {
     fn mention_in_burst_upgrades_and_plays_sound() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        stack.push(&incoming("a", false), now);
-        let outcome = stack.push(&incoming("a", true), now);
+        stack.push(&incoming("a", false), None, now);
+        let outcome = stack.push(&incoming("a", true), None, now);
         assert!(outcome.became_mention);
         assert!(outcome.plays_sound(false));
         assert!(stack.get(outcome.id).unwrap().mentions_me);
-        let again = stack.push(&incoming("a", true), now);
+        let again = stack.push(&incoming("a", true), None, now);
         assert!(!again.plays_sound(true));
     }
 
@@ -594,9 +577,21 @@ mod tests {
     fn only_first_of_burst_plays_sound() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        assert!(stack.push(&incoming("a", false), now).plays_sound(true));
-        assert!(!stack.push(&incoming("a", false), now).plays_sound(true));
-        assert!(!stack.push(&incoming("b", false), now).plays_sound(false));
+        assert!(
+            stack
+                .push(&incoming("a", false), None, now)
+                .plays_sound(true)
+        );
+        assert!(
+            !stack
+                .push(&incoming("a", false), None, now)
+                .plays_sound(true)
+        );
+        assert!(
+            !stack
+                .push(&incoming("b", false), None, now)
+                .plays_sound(false)
+        );
     }
 
     fn visible_chats(stack: &ToastStack) -> Vec<&str> {
@@ -612,7 +607,7 @@ mod tests {
         let mut stack = ToastStack::default();
         let now = Instant::now();
         for chat in ["a", "b", "c", "d", "e"] {
-            stack.push(&incoming(chat, false), now);
+            stack.push(&incoming(chat, false), None, now);
         }
         assert_eq!(visible_chats(&stack), ["a", "b", "c"]);
         assert_eq!(stack.queued_count(), 2);
@@ -624,7 +619,7 @@ mod tests {
         let start = Instant::now();
         let ids: Vec<u64> = ["a", "b", "c", "d"]
             .into_iter()
-            .map(|chat| stack.push(&incoming(chat, false), start).id)
+            .map(|chat| stack.push(&incoming(chat, false), None, start).id)
             .collect();
         let later = start + Duration::from_secs(30);
         assert!(!stack.expired(later).contains(&ids[3]));
@@ -647,7 +642,7 @@ mod tests {
     fn slow_fade_stays_visible_then_drops_and_is_gone() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let id = stack.push(&incoming("a", false), now).id;
+        let id = stack.push(&incoming("a", false), None, now).id;
         let hide_at = now + Duration::from_secs(6);
         stack.fade_out(id, hide_at, SLOW_FADE);
         let toast = stack.get(id).unwrap();
@@ -660,7 +655,7 @@ mod tests {
     fn restore_brings_a_fading_toast_back() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let id = stack.push(&incoming("a", false), now).id;
+        let id = stack.push(&incoming("a", false), None, now).id;
         stack.fade_out(id, now, SLOW_FADE);
         stack.restore(now + Duration::from_secs(3), FAST_FADE);
         let toast = stack.get(id).unwrap();
@@ -675,7 +670,7 @@ mod tests {
         let now = Instant::now();
         let ids: Vec<u64> = ["a", "b", "c", "d"]
             .into_iter()
-            .map(|chat| stack.push(&incoming(chat, false), now).id)
+            .map(|chat| stack.push(&incoming(chat, false), None, now).id)
             .collect();
         stack.dismiss(ids[3], now, FAST_FADE);
         assert!(stack.get(ids[3]).is_none());
@@ -686,7 +681,7 @@ mod tests {
     fn dismiss_cuts_a_slow_fade_short_and_hover_does_not_undo_it() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let id = stack.push(&incoming("a", false), now).id;
+        let id = stack.push(&incoming("a", false), None, now).id;
         stack.fade_out(id, now, SLOW_FADE);
         stack.dismiss(id, now + Duration::from_secs(1), FAST_FADE);
         stack.restore(now + Duration::from_millis(1050), FAST_FADE);
@@ -705,9 +700,13 @@ mod tests {
     fn hard_cap_beats_restarts() {
         let mut stack = ToastStack::default();
         let start = Instant::now();
-        let id = stack.push(&incoming("a", false), start).id;
+        let id = stack.push(&incoming("a", false), None, start).id;
         for second in [5, 10, 15, 19] {
-            stack.push(&incoming("a", false), start + Duration::from_secs(second));
+            stack.push(
+                &incoming("a", false),
+                None,
+                start + Duration::from_secs(second),
+            );
         }
         assert!(stack.expired(start + Duration::from_secs(19)).is_empty());
         assert_eq!(stack.expired(start + Duration::from_secs(20)), vec![id]);
@@ -729,7 +728,7 @@ mod tests {
     fn open_reply_field_holds_toast() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let id = stack.push(&incoming("a", false), now).id;
+        let id = stack.push(&incoming("a", false), None, now).id;
         stack.get_mut(id).unwrap().reply = ReplyState::Open;
         assert!(stack.expired(now + Duration::from_secs(60)).is_empty());
     }
@@ -738,10 +737,33 @@ mod tests {
     fn remove_conversation_returns_ids() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let id = stack.push(&incoming("a", false), now).id;
-        stack.push(&incoming("b", false), now);
-        assert_eq!(stack.remove_conversation("a"), vec![id]);
+        let id = stack.push(&incoming("a", false), None, now).id;
+        stack.push(&incoming("b", false), None, now);
+        assert_eq!(stack.remove_conversation(&home(), "a"), vec![id]);
         assert_eq!(stack.visible().len(), 1);
+    }
+
+    #[test]
+    fn the_same_chat_id_in_two_scopes_makes_two_toasts() {
+        let mut stack = ToastStack::default();
+        let now = Instant::now();
+        let guest = ScopeKey::guest(crate::scope::AccountId::PRIMARY, "ab-12");
+        let home_toast = stack.push(&incoming("48:notes", false), None, now).id;
+        let guest_incoming = Incoming {
+            scope: guest.clone(),
+            ..incoming("48:notes", false)
+        };
+        let guest_toast = stack.push(&guest_incoming, Some("Northwind".into()), now);
+        assert!(!guest_toast.bundled);
+        assert_eq!(
+            stack.get(guest_toast.id).unwrap().org_name.as_deref(),
+            Some("Northwind")
+        );
+        assert_eq!(
+            stack.remove_conversation(&guest, "48:notes"),
+            vec![guest_toast.id]
+        );
+        assert!(stack.get(home_toast).is_some());
     }
 
     fn agent_toast() -> AgentToast {
@@ -761,8 +783,8 @@ mod tests {
     fn agent_toasts_never_bundle_with_messages() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let agent_id = stack.push_agent(agent_toast(), "a", "m", now);
-        let outcome = stack.push(&incoming("a", false), now);
+        let agent_id = stack.push_agent(agent_toast(), home(), "a", "m", now);
+        let outcome = stack.push(&incoming("a", false), None, now);
         assert!(!outcome.bundled);
         assert_ne!(outcome.id, agent_id);
         assert_eq!(stack.visible().len(), 2);
@@ -772,9 +794,9 @@ mod tests {
     fn opening_the_chat_keeps_the_agent_toast() {
         let mut stack = ToastStack::default();
         let now = Instant::now();
-        let agent_id = stack.push_agent(agent_toast(), "a", "m", now);
-        let message_id = stack.push(&incoming("a", false), now).id;
-        assert_eq!(stack.remove_conversation("a"), vec![message_id]);
+        let agent_id = stack.push_agent(agent_toast(), home(), "a", "m", now);
+        let message_id = stack.push(&incoming("a", false), None, now).id;
+        assert_eq!(stack.remove_conversation(&home(), "a"), vec![message_id]);
         assert!(stack.get(agent_id).is_some());
     }
 }

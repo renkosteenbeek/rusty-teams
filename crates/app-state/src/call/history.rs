@@ -7,7 +7,6 @@ use store::ChatRecord;
 use teams_core::{CallDirection, CallLogEntry, CallOutcome};
 
 use crate::app_state::{AppEvent, AppState, Selection, chat_title};
-use crate::data::is_one_on_one;
 use crate::format;
 use crate::notice::short_error;
 use crate::runtime;
@@ -262,18 +261,7 @@ impl AppState {
     }
 
     pub fn one_on_one_chat_with(&self, user_id: &str) -> Option<String> {
-        self.shown()
-            .sidebar
-            .chats
-            .iter()
-            .find(|chat| {
-                is_one_on_one(chat)
-                    && chat
-                        .members
-                        .iter()
-                        .any(|member| member.user_id.as_deref() == Some(user_id))
-            })
-            .map(|chat| chat.id.clone())
+        self.shown().one_on_one_chat_with(user_id)
     }
 
     fn chat_of_call_row(&self, row: &CallRow) -> Option<String> {

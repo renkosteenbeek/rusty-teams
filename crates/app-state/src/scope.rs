@@ -7,7 +7,7 @@ use teams_core::{ChatApp, PinnedMessage, PresenceStatus, ScheduledDraft};
 
 pub use app_base::scope::{AccountId, ScopeKey, Tenant};
 
-use crate::app_state::Mode;
+use crate::app_state::{Mode, Target};
 use crate::backend::{ConnectionState, Engine, LiveState};
 use crate::card_state::CardState;
 use crate::data::{self, Directory, Presence, PresenceKind};
@@ -74,6 +74,8 @@ pub struct Scope {
     pub section_changes: crate::section_actions::SectionChanges,
     pub live_meetings: HashMap<String, LiveMeeting>,
     pub live_refreshing: HashSet<String>,
+    /// The chat or channel last open in this scope, shown again when the window comes back to it.
+    pub last_target: Option<Target>,
 }
 
 impl Scope {
@@ -141,6 +143,7 @@ impl Scope {
             section_changes: Default::default(),
             live_meetings: HashMap::new(),
             live_refreshing: HashSet::new(),
+            last_target: None,
         };
         scope.load_cached_translation_settings();
         if !mode.demo {
@@ -263,6 +266,21 @@ impl Scope {
             .flat_map(|team| &team.channels)
             .find(|channel| channel.id == channel_id)
             .map(|channel| channel.name.clone())
+    }
+
+    /// The one-on-one chat with `user_id` in this scope's chat list.
+    pub fn one_on_one_chat_with(&self, user_id: &str) -> Option<String> {
+        self.sidebar
+            .chats
+            .iter()
+            .find(|chat| {
+                data::is_one_on_one(chat)
+                    && chat
+                        .members
+                        .iter()
+                        .any(|member| member.user_id.as_deref() == Some(user_id))
+            })
+            .map(|chat| chat.id.clone())
     }
 
     pub fn is_presence_followed(&self, user_id: &str) -> bool {

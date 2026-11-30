@@ -230,47 +230,50 @@ fn status_menu(
         )
 }
 
-/// One row per organization of the account, the open one checked and the others with their
-/// count of chats with new messages; picking another org restarts on it.
+/// One row per organization of the account, the shown one checked, the others with their count
+/// of chats with unread messages or the sign-in they wait for; picking one shows it in place.
 fn org_items(popup: PopupMenu, app: &Entity<AppState>, cx: &mut Context<PopupMenu>) -> PopupMenu {
-    let state = app.read(cx);
-    let rows: Vec<_> = state
-        .switchable_orgs()
-        .iter()
-        .map(|org| {
-            let label = if org.guest {
-                tr("status_menu.guest_org").replace("%{name}", &org.name)
-            } else {
-                org.name.clone()
-            };
-            (
-                org.clone(),
-                label,
-                state.orgs.is_active(org),
-                state.org_unread_count(org),
-            )
-        })
-        .collect();
+    let rows = app.read(cx).org_rows();
     if rows.is_empty() {
         return popup;
     }
     rows.into_iter()
-        .fold(popup, |popup, (org, label, active, unread)| {
+        .fold(popup, |popup, row| {
             let app = app.clone();
+            let label = if row.guest {
+                tr("status_menu.guest_org").replace("%{name}", &row.name)
+            } else {
+                row.name.clone()
+            };
+            let (unread, needs_sign_in, shown) = (row.unread, row.needs_sign_in, row.shown);
             popup.item(
                 PopupMenuItem::element(move |_, _| {
                     h_flex()
                         .w_full()
                         .gap(px(8.))
                         .items_center()
-                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(label.clone()))
+                                .when(needs_sign_in, |column| {
+                                    column.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(tr("status_menu.org_needs_sign_in")),
+                                    )
+                                }),
+                        )
                         .when(unread > 0, |row| {
                             row.child(count_badge(unread.min(u32::MAX as usize) as u32, false))
                         })
                 })
-                .checked(active)
+                .checked(shown)
                 .on_click(move |_, _, cx| {
-                    app.update(cx, |state, cx| state.switch_org(&org, None, cx));
+                    app.update(cx, |state, cx| state.show_scope(&row.key, cx));
                 }),
             )
         })

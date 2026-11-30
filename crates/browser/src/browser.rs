@@ -84,8 +84,9 @@ struct Inner {
     bidi: Option<Bidi>,
     /// How long the Teams page has fresh tokens but none for IC3, for the sign-in fallback.
     other_wait: std::sync::Mutex<Option<crate::sign_in_ready::OtherWait>>,
-    /// The guest tenant the sign-in window opens on, so its own sign-in (MFA) can run.
-    sign_in_tenant: std::sync::Mutex<Option<String>>,
+    /// The guest tenant the open sign-in window was opened in; sign-in is ready once that
+    /// tenant has tokens.
+    window_tenant: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -174,7 +175,7 @@ impl Browser {
                 wanted: AtomicBool::new(false),
                 mcas,
                 other_wait: std::sync::Mutex::new(None),
-                sign_in_tenant: std::sync::Mutex::new(None),
+                window_tenant: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -203,16 +204,9 @@ impl Browser {
         Ok(())
     }
 
-    /// Opens later sign-in windows in `tenant`, the guest org the app shows.
-    pub fn set_sign_in_tenant(&self, tenant: Option<String>) {
-        if let Ok(mut slot) = self.inner.sign_in_tenant.lock() {
-            *slot = tenant;
-        }
-    }
-
-    fn sign_in_tenant(&self) -> Option<String> {
+    fn window_tenant(&self) -> Option<String> {
         self.inner
-            .sign_in_tenant
+            .window_tenant
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
@@ -464,7 +458,7 @@ impl Browser {
     async fn page_tokens_of(&self, tab: &Tab) -> crate::sign_in_ready::PageTokens {
         use crate::sign_in_ready::{PageTokens, page_tokens_in};
         let expression = crate::sign_in_ready::PAGE_EXPRESSION.as_str();
-        let tenant = self.sign_in_tenant();
+        let tenant = self.window_tenant();
         if let Some(bidi) = &self.inner.bidi {
             let evaluate = tokio::time::timeout(
                 self.inner.timeouts.probe,
@@ -493,17 +487,22 @@ impl Browser {
             })
     }
 
-    pub async fn login_window(&self) -> Result<(), BrowserError> {
+    /// Shows the browser for sign-in, in the guest `tenant` when one is given so the sign-in
+    /// (MFA) of that org can run.
+    pub async fn login_window_in(&self, tenant: Option<&str>) -> Result<(), BrowserError> {
         let _guard = self.inner.operation.lock().await;
         if self.is_visible_managed() && self.is_running().await {
             return Ok(());
         }
         self.inner.wanted.store(true, Ordering::SeqCst);
         self.stop_locked(false).await?;
+        if let Ok(mut slot) = self.inner.window_tenant.lock() {
+            *slot = tenant.map(str::to_owned);
+        }
         // the window starts on the plain host, behind MCAS the sign-in redirects to the proxy
         // by itself. So a user who is not behind MCAS anymore gets the plain origin back.
-        let urls = sign_in_urls(self.sign_in_tenant().as_deref());
-        self.launch_with_urls_locked(false, urls).await
+        self.launch_with_urls_locked(false, sign_in_urls(tenant))
+            .await
     }
 
     pub async fn headless(&self) -> Result<(), BrowserError> {

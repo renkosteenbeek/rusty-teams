@@ -645,10 +645,11 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
+        let guest = ScopeKey::guest(AccountId::PRIMARY, "11111111-2222-3333-4444-555555555555");
         let app = cx.update(|cx| {
             cx.new(|_| {
                 AppState::new(
-                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    Scope::open(guest, store, Mode::default()),
                     settings,
                     Mode::default(),
                 )
@@ -656,13 +657,6 @@ mod tests {
         });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                let guest = "11111111-2222-3333-4444-555555555555";
-                state.orgs.active = Some(guest.into());
-                state.orgs.list.push(app_base::orgs::Org {
-                    id: guest.into(),
-                    name: "Contoso".into(),
-                    guest: true,
-                });
                 state.open_calendar(cx);
                 state.retry_calendar_week(cx);
                 assert!(!state.calendar_week.visible);

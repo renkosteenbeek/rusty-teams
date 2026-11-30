@@ -182,6 +182,7 @@ mod tests {
         use super::super::stack::{ReplyState, ToastTimer};
         let model = |text: &str| ToastModel {
             id: 1,
+            scope: crate::scope::ScopeKey::home(crate::scope::AccountId::PRIMARY),
             conversation_id: "a".into(),
             message_id: "m".into(),
             kind: ChatKind::Direct,
@@ -202,7 +203,7 @@ mod tests {
             agent: None,
             status_change: false,
             urgent: false,
-            org: None,
+            org_name: None,
         };
         assert_eq!(toast_height(&model("Hi"), 1), 112.);
         assert_eq!(toast_height(&model("Hi"), 2), 130.);

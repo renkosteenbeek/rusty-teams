@@ -5,6 +5,7 @@ use store::{ChannelNotifications, MessageRecord, Sidebar, Store};
 
 use super::rules::{ChannelSignals, ChatKind, ChatSignals, Incoming, Preview};
 use crate::app_state::chat_title;
+use crate::scope::ScopeKey;
 
 const RECENT_WINDOW: usize = 20;
 const FILE_FALLBACK: &str = "File";
@@ -39,7 +40,7 @@ impl LateArrivals {
 
 pub struct IncomingTracker {
     started: DateTime<Utc>,
-    watermarks: HashMap<String, DateTime<Utc>>,
+    watermarks: HashMap<(ScopeKey, String), DateTime<Utc>>,
 }
 
 impl IncomingTracker {
@@ -52,6 +53,7 @@ impl IncomingTracker {
 
     pub fn collect(
         &mut self,
+        key: &ScopeKey,
         store: &Store,
         sidebar: &Sidebar,
         my_user_id: Option<&str>,
@@ -65,11 +67,12 @@ impl IncomingTracker {
             .into_iter()
             .filter(|record| !late_arrivals.contains(&record.conversation_id, &record.message_id))
             .collect();
-        self.fresh(records, store, sidebar, my_user_id)
+        self.fresh(key, records, store, sidebar, my_user_id)
     }
 
     fn fresh(
         &mut self,
+        key: &ScopeKey,
         records: Vec<MessageRecord>,
         store: &Store,
         sidebar: &Sidebar,
@@ -78,17 +81,17 @@ impl IncomingTracker {
         let mut incoming = Vec::new();
         let newest_own = newest_own_message(&records, my_user_id);
         for record in records {
+            let watermark_key = (key.clone(), record.conversation_id.clone());
             let watermark = self
                 .watermarks
-                .get(&record.conversation_id)
+                .get(&watermark_key)
                 .copied()
                 .unwrap_or(self.started)
                 .max(self.started);
             if record.created_at <= watermark {
                 continue;
             }
-            self.watermarks
-                .insert(record.conversation_id.clone(), record.created_at);
+            self.watermarks.insert(watermark_key, record.created_at);
             if record.deleted
                 || record.call_event_json.is_some()
                 || is_own(&record, my_user_id)
@@ -96,7 +99,7 @@ impl IncomingTracker {
             {
                 continue;
             }
-            if let Some(entry) = build_incoming(&record, store, sidebar, my_user_id) {
+            if let Some(entry) = build_incoming(key, &record, store, sidebar, my_user_id) {
                 incoming.push(entry);
             }
         }
@@ -150,6 +153,7 @@ fn reacted_by_me(record: &MessageRecord, my_user_id: Option<&str>) -> bool {
 }
 
 pub fn build_incoming(
+    key: &ScopeKey,
     record: &MessageRecord,
     store: &Store,
     sidebar: &Sidebar,
@@ -164,6 +168,7 @@ pub fn build_incoming(
     let mentions_me = mentions_me(record, my_user_id)
         || (!matches!(kind, ChatKind::Channel { .. }) && teams_core::mentions_whole_chat(record));
     Some(Incoming {
+        scope: key.clone(),
         conversation_id: record.conversation_id.clone(),
         message_id: record.message_id.clone(),
         kind,
@@ -315,6 +320,10 @@ mod tests {
 
     use super::*;
 
+    fn home() -> ScopeKey {
+        ScopeKey::home(crate::scope::AccountId::PRIMARY)
+    }
+
     fn sidebar() -> Sidebar {
         Sidebar {
             chats: vec![
@@ -379,7 +388,7 @@ mod tests {
     }
 
     fn collect_one(message: MessageRecord, store: &Store) -> Incoming {
-        build_incoming(&message, store, &sidebar(), Some("me")).unwrap()
+        build_incoming(&home(), &message, store, &sidebar(), Some("me")).unwrap()
     }
 
     fn record(conversation: &str, sender: &str, at: DateTime<Utc>, html: &str) -> MessageRecord {
@@ -410,8 +419,9 @@ mod tests {
         quiet.chats[1].muted = true;
         let message = record("group", "u1", Utc::now(), "hi");
         let store = Store::open_in_memory().unwrap();
-        let build =
-            |sidebar: &Sidebar| build_incoming(&message, &store, sidebar, Some("me")).unwrap();
+        let build = |sidebar: &Sidebar| {
+            build_incoming(&home(), &message, &store, sidebar, Some("me")).unwrap()
+        };
         assert!(build(&quiet).muted);
         assert!(!build(&sidebar()).muted);
     }
@@ -422,15 +432,15 @@ mod tests {
         with_meeting.chats[1].kind = "meeting".into();
         let store = Store::open_in_memory().unwrap();
         let message = record("group", "u1", Utc::now(), "hi");
-        let first = build_incoming(&message, &store, &with_meeting, Some("me")).unwrap();
+        let first = build_incoming(&home(), &message, &store, &with_meeting, Some("me")).unwrap();
         assert!(first.chat.meeting);
         assert!(!first.chat.participated);
         let own = record("group", "me", Utc::now() - Duration::minutes(1), "hello");
         store.upsert_messages(&[own]).unwrap();
-        let later = build_incoming(&message, &store, &with_meeting, Some("me")).unwrap();
+        let later = build_incoming(&home(), &message, &store, &with_meeting, Some("me")).unwrap();
         assert!(later.chat.participated);
         assert!(
-            !build_incoming(&message, &store, &sidebar(), Some("me"))
+            !build_incoming(&home(), &message, &store, &sidebar(), Some("me"))
                 .unwrap()
                 .chat
                 .meeting
@@ -444,6 +454,7 @@ mod tests {
         let old = record("direct", "u1", start - Duration::minutes(5), "alt");
         let new = record("direct", "u1", start + Duration::seconds(5), "neu");
         let found = tracker.fresh(
+            &home(),
             vec![old, new],
             &Store::open_in_memory().unwrap(),
             &sidebar(),
@@ -460,11 +471,11 @@ mod tests {
         let message = record("direct", "u1", start + Duration::seconds(5), "neu");
         let store = Store::open_in_memory().unwrap();
         let sidebar = sidebar();
-        let first = tracker.fresh(vec![message.clone()], &store, &sidebar, None);
+        let first = tracker.fresh(&home(), vec![message.clone()], &store, &sidebar, None);
         assert_eq!(first.len(), 1);
         assert!(
             tracker
-                .fresh(vec![message], &store, &sidebar, None)
+                .fresh(&home(), vec![message], &store, &sidebar, None)
                 .is_empty()
         );
     }
@@ -475,7 +486,7 @@ mod tests {
         let mut tracker = IncomingTracker::new(start);
         let own = record("direct", "me", start + Duration::seconds(5), "ich");
         let store = Store::open_in_memory().unwrap();
-        let found = tracker.fresh(vec![own], &store, &sidebar(), Some("me"));
+        let found = tracker.fresh(&home(), vec![own], &store, &sidebar(), Some("me"));
         assert!(found.is_empty());
     }
 
@@ -491,6 +502,7 @@ mod tests {
             r#"[{"reaction_type":"👍","user_id":"u2","user_name":null,"created_at":null}]"#.into();
         let store = Store::open_in_memory().unwrap();
         let found = tracker.fresh(
+            &home(),
             vec![reacted, liked_by_other],
             &store,
             &sidebar(),
@@ -510,6 +522,7 @@ mod tests {
         let mut late_arrivals = LateArrivals::default();
         late_arrivals.insert("direct", vec![late.message_id.clone()]);
         let found = IncomingTracker::new(start).collect(
+            &home(),
             &store,
             &sidebar(),
             Some("me"),
@@ -518,6 +531,48 @@ mod tests {
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].preview, Preview::Text("neu".into()));
+    }
+
+    #[test]
+    fn the_same_chat_in_two_scopes_keeps_its_own_watermark() {
+        let start = Utc::now();
+        let guest = ScopeKey::guest(crate::scope::AccountId::PRIMARY, "ab-12");
+        let home_store = Store::open_in_memory().unwrap();
+        let guest_store = Store::open_in_memory().unwrap();
+        home_store
+            .upsert_messages(&[record("direct", "u1", start + Duration::seconds(9), "home")])
+            .unwrap();
+        guest_store
+            .upsert_messages(&[record(
+                "direct",
+                "u2",
+                start + Duration::seconds(5),
+                "guest",
+            )])
+            .unwrap();
+        let mut tracker = IncomingTracker::new(start);
+        let none = LateArrivals::default();
+        let home_found = tracker.collect(
+            &home(),
+            &home_store,
+            &sidebar(),
+            Some("me"),
+            &none,
+            "direct",
+        );
+        let guest_found = tracker.collect(
+            &guest,
+            &guest_store,
+            &sidebar(),
+            Some("me"),
+            &none,
+            "direct",
+        );
+        assert_eq!(home_found.len(), 1);
+        assert_eq!(home_found[0].scope, home());
+        assert_eq!(guest_found.len(), 1);
+        assert_eq!(guest_found[0].scope, guest);
+        assert_eq!(guest_found[0].preview, Preview::Text("guest".into()));
     }
 
     #[test]
@@ -541,6 +596,7 @@ mod tests {
         let mut read = sidebar();
         read.chats[0].last_read_at = Some(at);
         let found = IncomingTracker::new(start).fresh(
+            &home(),
             vec![record("direct", "u1", at, "x")],
             &store,
             &read,
@@ -549,6 +605,7 @@ mod tests {
         assert!(found.is_empty());
         read.chats[0].last_read_at = Some(at - Duration::milliseconds(1));
         let found = IncomingTracker::new(start).fresh(
+            &home(),
             vec![record("direct", "u1", at, "x")],
             &store,
             &read,
@@ -564,13 +621,20 @@ mod tests {
         let mine = record("direct", "me", start + Duration::seconds(9), "antwort");
         let store = Store::open_in_memory().unwrap();
         let found = IncomingTracker::new(start).fresh(
+            &home(),
             vec![theirs.clone(), mine],
             &store,
             &sidebar(),
             Some("me"),
         );
         assert!(found.is_empty());
-        let found = IncomingTracker::new(start).fresh(vec![theirs], &store, &sidebar(), Some("me"));
+        let found = IncomingTracker::new(start).fresh(
+            &home(),
+            vec![theirs],
+            &store,
+            &sidebar(),
+            Some("me"),
+        );
         assert_eq!(found.len(), 1);
     }
 
@@ -588,6 +652,7 @@ mod tests {
         assert!(found.mentions_me);
         assert_eq!(found.kind, ChatKind::Group { member_count: 5 });
         let other = build_incoming(
+            &home(),
             &message,
             &Store::open_in_memory().unwrap(),
             &sidebar(),
@@ -614,6 +679,7 @@ mod tests {
         let message = record("nowhere", "u1", Utc::now(), "x");
         assert!(
             build_incoming(
+                &home(),
                 &message,
                 &Store::open_in_memory().unwrap(),
                 &sidebar(),
@@ -627,6 +693,7 @@ mod tests {
     fn empty_body_without_image_falls_back_to_file_label() {
         let message = record("direct", "u1", Utc::now(), "");
         let found = build_incoming(
+            &home(),
             &message,
             &Store::open_in_memory().unwrap(),
             &sidebar(),
@@ -691,7 +758,7 @@ mod tests {
             .insert("channel-open".into(), banner);
         let mut reply = record("channel-open", "u1", Utc::now(), "x");
         let build = |message: &MessageRecord| {
-            build_incoming(message, &store, &configured, Some("me"))
+            build_incoming(&home(), message, &store, &configured, Some("me"))
                 .unwrap()
                 .signals
         };

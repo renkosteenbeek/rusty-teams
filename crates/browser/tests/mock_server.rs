@@ -113,7 +113,7 @@ async fn launch_failure_is_reported() {
 async fn login_window_restarts_visible_and_headless_goes_back() {
     let harness = harness().await;
     harness.browser.ensure_running().await.unwrap();
-    harness.browser.login_window().await.unwrap();
+    harness.browser.login_window_in(None).await.unwrap();
     assert_eq!(harness.mock.urls(), [TEAMS]);
     let status = harness.browser.status().await.unwrap();
     assert_eq!(status.mode, Mode::Visible);
@@ -128,8 +128,8 @@ async fn login_window_restarts_visible_and_headless_goes_back() {
             .headless
     );
 
-    // Calling login_window() again while already visible must not restart Chrome.
-    harness.browser.login_window().await.unwrap();
+    // Calling login_window_in() again while already visible must not restart Chrome.
+    harness.browser.login_window_in(None).await.unwrap();
     assert_eq!(harness.launcher.requests.lock().unwrap().len(), 2);
 
     harness.browser.headless().await.unwrap();
@@ -143,14 +143,22 @@ async fn login_window_restarts_visible_and_headless_goes_back() {
 #[tokio::test]
 async fn login_window_without_teams_tab_opens_only_teams() {
     let harness = harness().await;
-    harness.browser.login_window().await.unwrap();
+    harness.browser.login_window_in(None).await.unwrap();
     assert_eq!(harness.mock.urls(), [TEAMS]);
 
     // Also when restarting from a headless browser stuck on the login page.
     harness.mock.set_urls(&[LOGIN]);
     std::fs::write(&harness.mode_file, "headless").unwrap();
-    harness.browser.login_window().await.unwrap();
+    harness.browser.login_window_in(None).await.unwrap();
     assert_eq!(harness.mock.urls(), [TEAMS]);
+}
+
+#[tokio::test]
+async fn login_window_in_a_guest_tenant_opens_teams_in_that_tenant() {
+    let harness = harness().await;
+    let tenant = "e42312e3-8858-4461-b314-24825bcbd5aa";
+    harness.browser.login_window_in(Some(tenant)).await.unwrap();
+    assert_eq!(harness.mock.urls(), [format!("{TEAMS}?tenantId={tenant}")]);
 }
 
 #[tokio::test]
@@ -309,7 +317,7 @@ async fn watchdog_ignores_the_gap_during_a_login_window_restart() {
         BrowserEvent::Started
     );
 
-    harness.browser.login_window().await.unwrap();
+    harness.browser.login_window_in(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     while let Ok(event) = watchdog.events.try_recv() {
         assert_ne!(event, BrowserEvent::Died);

@@ -18,11 +18,13 @@ use teams_core::{
 };
 
 use crate::app_state::{AppState, Selection};
+use crate::backend::BackendEvent;
 use crate::card_actions::{CardAnswer, CardTask};
 use crate::data::{AvatarState, FolderInfo, FolderKind, Person, PresenceKind};
 use crate::demo_gifs;
 use crate::message_actions::ForwardSource;
-use crate::scope::Scope;
+use crate::scope::{AccountId, Scope, ScopeKey};
+use crate::store_set::StoreSet;
 
 static SEARCHABLE_GIFS: OnceLock<Vec<Gif>> = OnceLock::new();
 
@@ -702,9 +704,165 @@ pub fn start_session(state: &Entity<AppState>, cx: &mut App) {
     state.update(cx, |state, cx| {
         seed_directory(state);
         state.demo_live_meetings();
+        state.apply(BackendEvent::Orgs(AccountId::PRIMARY, orgs()), cx);
+        if let Some(guest) = state.scope_mut(&guest_key()) {
+            seed_guest_directory(guest);
+        }
         let selection = first_selection(state.shown());
         state.select(selection, cx);
     });
+}
+
+const HOME_ORG_NAME: &str = "Contoso";
+const GUEST_ORG_NAME: &str = "Northwind";
+pub const DEMO_GUEST_TENANT_ID: &str = "6f1e2d3c-4b5a-4987-8a6b-5c4d3e2f1a0b";
+const SVEN_ID: &str = "demo-northwind-sven";
+const AIKO_ID: &str = "demo-northwind-aiko";
+const GUEST_WELCOME_CHAT: &str = "demo-northwind-chat-sven";
+const GUEST_KICKOFF_CHAT: &str = "demo-northwind-chat-kickoff";
+
+/// The demo account: home in Contoso and a guest in Northwind.
+pub fn orgs() -> Vec<app_base::orgs::Org> {
+    vec![
+        app_base::orgs::Org {
+            id: DEMO_TENANT_ID.to_owned(),
+            name: HOME_ORG_NAME.to_owned(),
+            guest: false,
+        },
+        app_base::orgs::Org {
+            id: DEMO_GUEST_TENANT_ID.to_owned(),
+            name: GUEST_ORG_NAME.to_owned(),
+            guest: true,
+        },
+    ]
+}
+
+pub fn guest_key() -> ScopeKey {
+    ScopeKey::guest(AccountId::PRIMARY, DEMO_GUEST_TENANT_ID)
+}
+
+/// Seeds the home cache and the cache of the guest org; both have their own `48:notes`.
+pub fn seed_stores(stores: &StoreSet) -> store::Result<()> {
+    seed(&*stores.open(&ScopeKey::home(AccountId::PRIMARY))?);
+    seed_guest(&*stores.open(&guest_key())?);
+    Ok(())
+}
+
+fn seed_guest(store: &Store) {
+    let me = (DEMO_USER_ID, DEMO_USER_NAME);
+    let sven = (SVEN_ID, "Sven Berg");
+    let aiko = (AIKO_ID, "Aiko Tanaka");
+    let chat = |id: &str,
+                kind: &str,
+                title: &str,
+                members: Vec<MemberRecord>,
+                time: DateTime<Utc>,
+                unread: bool,
+                last: (&str, &str, &str)| ChatRecord {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        title: if kind == "oneOnOne" {
+            String::new()
+        } else {
+            title.to_owned()
+        },
+        member_summary: title.to_owned(),
+        last_message_at: Some(time),
+        unread,
+        members,
+        last_message_preview: Some(last.2.to_owned()),
+        last_message_sender_id: Some(last.0.to_owned()),
+        last_message_sender_name: Some(last.1.to_owned()),
+        ..Default::default()
+    };
+    let _ = store.upsert_chats(&[
+        chat(
+            GUEST_WELCOME_CHAT,
+            "oneOnOne",
+            sven.1,
+            people(&[sven]),
+            at(0, 10, 5),
+            true,
+            (sven.0, sven.1, "Welcome to the Northwind project space!"),
+        ),
+        chat(
+            GUEST_KICKOFF_CHAT,
+            "group",
+            "Northwind kickoff",
+            people(&[sven, aiko]),
+            at(0, 9, 40),
+            true,
+            (aiko.0, aiko.1, "The agenda for Monday is in the channel."),
+        ),
+        chat(
+            NOTES_CHAT_ID,
+            "oneOnOne",
+            "Dana Demo (You)",
+            people(&[]),
+            at(1, 17, 15),
+            false,
+            (me.0, me.1, "Northwind onboarding checklist"),
+        ),
+    ]);
+    let _ = store.set_meta("me_user_id", DEMO_USER_ID);
+    let _ = store.set_meta("me_display_name", DEMO_USER_NAME);
+    let _ = store.upsert_messages(&[
+        message(
+            GUEST_WELCOME_CHAT,
+            "nw1",
+            None,
+            sven,
+            at(0, 10, 5),
+            "<p>Welcome to the Northwind project space!</p>",
+            "[]",
+            false,
+        ),
+        message(
+            GUEST_KICKOFF_CHAT,
+            "nw2",
+            None,
+            sven,
+            at(0, 9, 30),
+            "<p>Hi all, kickoff is on Monday at 10.</p>",
+            "[]",
+            false,
+        ),
+        message(
+            GUEST_KICKOFF_CHAT,
+            "nw3",
+            None,
+            aiko,
+            at(0, 9, 40),
+            "<p>The agenda for Monday is in the channel.</p>",
+            "[]",
+            false,
+        ),
+        message(
+            NOTES_CHAT_ID,
+            "nw4",
+            None,
+            me,
+            at(1, 17, 15),
+            "<p>Northwind onboarding checklist</p>",
+            "[]",
+            false,
+        ),
+    ]);
+}
+
+fn seed_guest_directory(scope: &mut Scope) {
+    scope.own_status = crate::own_status::demo_status();
+    scope.own_email = DEMO_USER_EMAIL.to_owned();
+    scope.directory.me = Some(Person {
+        user_id: DEMO_USER_ID.to_owned(),
+        display_name: DEMO_USER_NAME.to_owned(),
+    });
+    for (user_id, kind) in [
+        (SVEN_ID, PresenceKind::Available),
+        (AIKO_ID, PresenceKind::Away),
+    ] {
+        scope.directory.set_presence(user_id, kind);
+    }
 }
 
 pub fn first_selection(scope: &Scope) -> Selection {

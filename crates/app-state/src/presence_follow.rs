@@ -130,7 +130,11 @@ impl AppState {
             return;
         };
         for (user_id, text) in std::mem::take(&mut scope.followed_changes) {
-            cx.emit(AppEvent::FollowedStatus { user_id, text });
+            cx.emit(AppEvent::FollowedStatus {
+                scope: key.clone(),
+                user_id,
+                text,
+            });
         }
     }
 }

@@ -35,10 +35,12 @@ use gpui_kit::*;
 use store::Store;
 
 use crate::app_state::{AppState, Mode};
+use crate::backend::AccountStart;
 use crate::call::remote_command::{
     ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
 };
 use crate::scope::{AccountId, Scope, ScopeKey};
+use crate::store_set::{HOME_DATABASE, StoreSet};
 use views::shell::{AppShell, OpenTarget, Startup, bind_keys};
 
 const LINUX_APP_ID: &str = "rusty-teams";
@@ -103,13 +105,7 @@ fn parse_arguments() -> Arguments {
             "--database" => arguments.database = input.next().map(PathBuf::from),
             "--endpoint" => arguments.endpoint = input.next(),
             "--open" => {
-                arguments.open_target = input
-                    .next()
-                    .and_then(|value| value.parse().ok())
-                    .map(OpenTarget::Chat)
-            }
-            app_base::orgs::OPEN_CONVERSATION_FLAG => {
-                arguments.open_target = input.next().map(OpenTarget::Conversation)
+                arguments.open_target = input.next().and_then(|value| OpenTarget::parse(&value))
             }
             "--open-channel" => {
                 arguments.open_target = input
@@ -262,22 +258,22 @@ fn main() {
         open_store(&path)
     };
     let settings = Arc::new(settings);
-    let store = if arguments.demo {
-        let store = Store::open_in_memory().expect("in-memory store");
-        demo::seed(&store);
-        store
+    let stores = if arguments.demo {
+        let stores = StoreSet::in_memory();
+        demo::seed_stores(&stores).expect("in-memory demo stores");
+        stores
     } else {
-        let path = arguments
-            .database
-            .clone()
-            .unwrap_or_else(|| data_path(&orgs.database_file()));
-        open_store(&path)
+        StoreSet::on_disk(
+            arguments
+                .database
+                .clone()
+                .unwrap_or_else(|| data_path(HOME_DATABASE)),
+        )
     };
-    let store = Arc::new(store);
-    let scope_key = match orgs.active_guest() {
-        Some(org) => ScopeKey::guest(AccountId::PRIMARY, &org.id),
-        None => ScopeKey::home(AccountId::PRIMARY),
-    };
+    let stores = Arc::new(stores);
+    let home_key = ScopeKey::home(AccountId::PRIMARY);
+    let store = stores.open(&home_key).expect("cache database");
+    let (shown_to_backend, shown) = tokio::sync::watch::channel(orgs.shown(AccountId::PRIMARY));
     let stored_diag = settings
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
@@ -312,23 +308,18 @@ fn main() {
         #[cfg(not(windows))]
         let transport = transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
         let activity = user_activity::track(user_input.clone());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        linux_browser::set_sign_in_tenant(scope_key.tenant_id().map(str::to_owned));
-        let mut backend_events = backend::start(
-            scope_key.clone(),
-            store.clone(),
-            settings.clone(),
-            transport,
-            !arguments.read_only,
-            activity,
+        backend::start_account(
+            AccountStart {
+                account: AccountId::PRIMARY,
+                stores: stores.clone(),
+                settings: settings.clone(),
+                transport,
+                ringable: !arguments.read_only,
+                activity,
+                shown,
+            },
+            ui_events,
         );
-        app_base::runtime::handle().spawn(async move {
-            while let Some(event) = backend_events.recv().await {
-                if ui_events.send(event).is_err() {
-                    break;
-                }
-            }
-        });
         ui_receiver
     });
 
@@ -354,10 +345,13 @@ fn main() {
             theme::apply(cx);
             bind_keys(cx);
             let state = cx.new(|_| {
-                let scope = Scope::open(scope_key, store.clone(), mode);
+                let scope = Scope::open(home_key, store.clone(), mode);
                 let mut state = AppState::new(scope, settings.clone(), mode);
+                state.stores = stores;
+                state.shown_to_backend = Some(shown_to_backend);
+                state.orgs_file = (!arguments.demo).then(app_base::orgs::Orgs::path).flatten();
                 state.start_on_channels = arguments.channels_tab;
-                state.orgs = orgs;
+                state.adopt_orgs(orgs);
                 state
             });
             views::shell::install_globals(&state, user_input, cx);
@@ -373,9 +367,11 @@ fn main() {
                     while let Some(event) = receiver.recv().await {
                         let kind = event.kind();
                         let started = std::time::Instant::now();
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        linux_browser::note_backend_event(&event);
-                        state.update(cx, |state, cx| state.apply(event, cx));
+                        state.update(cx, |state, cx| {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            linux_browser::note_backend_event(&event, &state.shown);
+                            state.apply(event, cx)
+                        });
                         app_base::diagnostics::record_if_slow(&kind, started.elapsed());
                     }
                 })

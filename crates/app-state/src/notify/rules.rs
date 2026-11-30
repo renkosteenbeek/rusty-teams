@@ -11,6 +11,7 @@ use teams_core::{
 use super::sound_settings::SoundSettings;
 use super::sounds::Ringtone;
 use crate::call::{CallKind, CallModel};
+use crate::scope::ScopeKey;
 
 pub const SOUND_THROTTLE: Duration = Duration::from_secs(10);
 
@@ -126,6 +127,7 @@ pub struct ChatSignals {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incoming {
+    pub scope: ScopeKey,
     pub conversation_id: String,
     pub message_id: String,
     pub kind: ChatKind,
@@ -346,6 +348,7 @@ mod tests {
 
     fn incoming(kind: ChatKind) -> Incoming {
         Incoming {
+            scope: ScopeKey::home(crate::scope::AccountId::PRIMARY),
             conversation_id: "chat".into(),
             message_id: "1".into(),
             kind,

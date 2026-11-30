@@ -232,7 +232,10 @@ impl AppState {
     }
 
     pub fn announce_cards(&mut self, scope: &CardScope, cx: &mut Context<Self>) {
-        cx.emit(AppEvent::Cards(scope.conversation_id.clone()));
+        cx.emit(AppEvent::Cards(
+            scope.key.clone(),
+            scope.conversation_id.clone(),
+        ));
         cx.notify();
     }
 

@@ -32,8 +32,8 @@ pub fn describe(model: &ToastModel, preview_on: bool) -> ToastText {
         ChatKind::Group { .. } => model.chat_title.clone(),
         ChatKind::Direct | ChatKind::Channel { .. } => sender.to_owned(),
     };
-    let subtitle = match &model.org {
-        Some(org) => org.name.clone(),
+    let subtitle = match &model.org_name {
+        Some(org_name) => org_name.clone(),
         None => subtitle_of(&model.kind),
     };
     let body = match (&model.preview, preview_on) {
@@ -92,6 +92,7 @@ mod tests {
     fn model(kind: ChatKind, preview: Preview) -> ToastModel {
         ToastModel {
             id: 1,
+            scope: crate::scope::ScopeKey::home(crate::scope::AccountId::PRIMARY),
             conversation_id: "c".into(),
             message_id: "m".into(),
             kind,
@@ -112,7 +113,7 @@ mod tests {
             agent: None,
             status_change: false,
             urgent: false,
-            org: None,
+            org_name: None,
         }
     }
 
@@ -125,6 +126,13 @@ mod tests {
         assert_eq!(text.title, "Priya Nair");
         assert_eq!(text.subtitle, "Direct");
         assert_eq!(text.preview, "Hello");
+    }
+
+    #[test]
+    fn a_toast_of_another_org_names_the_org() {
+        let mut other = model(ChatKind::Direct, Preview::Text("Hello".into()));
+        other.org_name = Some("Northwind".into());
+        assert_eq!(describe(&other, true).subtitle, "Northwind");
     }
 
     #[test]

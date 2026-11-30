@@ -1,6 +1,8 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use app_base::orgs::Org;
 use calling::EngineEvent;
 use chatsvc::{
     Calendar, CalendarEvent, EventKind, MessageEvent, Pins, Realtime, RealtimeConfig,
@@ -15,19 +17,24 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::browser_sign_in::BrowserSignInState;
 use crate::call::{CallLauncher, fetch_window};
-use crate::presence_link::{self, LinkSignal};
-use crate::scope::ScopeKey;
+use crate::presence_link::{self, LinkSignal, PresenceLink};
+use crate::scope::{AccountId, ScopeKey};
+use crate::store_set::StoreSet;
 
 pub type Engine = SyncEngine<Graph>;
 
 const FORWARD_HEAL_PAUSE: Duration = Duration::from_secs(2);
 const CONNECT_RETRY: Duration = Duration::from_secs(8);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const HOME_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const GUEST_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const REFRESH_SETTLE: Duration = Duration::from_secs(2);
 const PINS_INTERVAL: Duration = Duration::from_secs(90);
 const CALENDAR_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CALENDAR_MIN_GAP: Duration = Duration::from_secs(30);
 const ORG_LIST_ATTEMPTS: usize = 5;
+const ORG_LIST_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const ORG_LIST_RETRY: Duration = Duration::from_secs(2 * 60);
+const GUEST_START_WAIT: Duration = Duration::from_secs(60);
 const REALTIME_RETRY: Duration = Duration::from_secs(15);
 const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -61,13 +68,13 @@ pub enum LiveState {
 
 pub enum BackendEvent {
     Scope(ScopeKey, ScopeEvent),
+    /// The organizations of an account, so the window can open a scope for each.
+    Orgs(AccountId, Vec<Org>),
     BrowserSignIn(BrowserSignInState),
     Calls(Arc<CallLauncher>),
     Calendar(Vec<CalendarEvent>),
     CalendarNudge(mpsc::UnboundedSender<()>),
     Ring(EngineEvent),
-    Orgs(Vec<app_base::orgs::Org>),
-    OrgMessage(crate::org_watch::OrgMessage),
 }
 
 /// What the backend of one scope reports about its account in its org.
@@ -87,13 +94,12 @@ impl BackendEvent {
     pub fn kind(&self) -> String {
         match self {
             BackendEvent::Scope(_, event) => event.kind(),
+            BackendEvent::Orgs(..) => "Orgs".into(),
             BackendEvent::BrowserSignIn(_) => "BrowserSignIn".into(),
             BackendEvent::Calls(_) => "Calls".into(),
             BackendEvent::Calendar(_) => "Calendar".into(),
             BackendEvent::CalendarNudge(_) => "CalendarNudge".into(),
             BackendEvent::Ring(_) => "Ring".into(),
-            BackendEvent::Orgs(_) => "Orgs".into(),
-            BackendEvent::OrgMessage(_) => "OrgMessage".into(),
         }
     }
 }
@@ -118,7 +124,7 @@ impl ScopeEvent {
     }
 }
 
-type EventSender = mpsc::UnboundedSender<BackendEvent>;
+pub type EventSender = mpsc::UnboundedSender<BackendEvent>;
 
 /// Sends the events of one scope, each tagged with that scope.
 #[derive(Clone)]
@@ -189,94 +195,254 @@ fn link_signal_for(kind: StatusKind) -> Option<LinkSignal> {
     }
 }
 
-pub fn start(
-    key: ScopeKey,
-    store: Arc<Store>,
-    settings: Arc<Store>,
-    transport: Arc<dyn Transport>,
-    ringable: bool,
-    activity: watch::Receiver<bool>,
-) -> mpsc::UnboundedReceiver<BackendEvent> {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    crate::runtime::handle().spawn(supervise(
-        key, store, settings, transport, ringable, activity, sender,
-    ));
-    receiver
+/// The home org always reports presence; a guest org only while the window shows it, like Teams.
+pub fn reports_presence(key: &ScopeKey, shown: &ScopeKey) -> bool {
+    key.is_home() || key == shown
 }
 
-async fn supervise(
-    key: ScopeKey,
-    store: Arc<Store>,
-    settings: Arc<Store>,
-    transport: Arc<dyn Transport>,
-    ringable: bool,
-    activity: watch::Receiver<bool>,
-    events: EventSender,
-) {
-    let guest_tenant = key.tenant_id().map(str::to_owned);
-    let scope_events = ScopeSender {
-        key,
+/// How far the first sidebar refresh of a scope got; it only moves forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FirstRefresh {
+    Pending,
+    Tried,
+    Synced,
+}
+
+fn note_first_refresh(first: &watch::Sender<FirstRefresh>, reached: FirstRefresh) {
+    first.send_if_modified(|current| {
+        let moved = reached > *current;
+        if moved {
+            *current = reached;
+        }
+        moved
+    });
+}
+
+/// What one signed-in account needs to run all of its orgs.
+pub struct AccountStart {
+    pub account: AccountId,
+    pub stores: Arc<StoreSet>,
+    pub settings: Arc<Store>,
+    pub transport: Arc<dyn Transport>,
+    pub ringable: bool,
+    pub activity: watch::Receiver<bool>,
+    /// The scope the window shows; a guest org reports presence only while it is shown.
+    pub shown: watch::Receiver<ScopeKey>,
+}
+
+/// Connects the account's home session once and runs a scope for every org of the account.
+pub fn start_account(start: AccountStart, events: EventSender) {
+    crate::runtime::handle().spawn(run_account(start, events));
+}
+
+async fn run_account(start: AccountStart, events: EventSender) {
+    let home_key = ScopeKey::home(start.account);
+    let home_events = ScopeSender {
+        key: home_key.clone(),
         events: events.clone(),
     };
-    let _ = scope_events.send(ScopeEvent::Connection(ConnectionState::Connecting));
+    let _ = home_events.send(ScopeEvent::Connection(ConnectionState::Connecting));
     let home = loop {
-        match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
+        match Session::with_transport(start.transport.clone(), SessionConfig::for_app()).await {
             Ok(session) => break session,
             Err(error) => {
-                let _ = scope_events.send(ScopeEvent::Connection(classify_session_error(&error)));
+                let _ = home_events.send(ScopeEvent::Connection(classify_session_error(&error)));
                 tokio::time::sleep(CONNECT_RETRY).await;
             }
         }
     };
-    tokio::spawn(org_list(home.clone(), guest_tenant.clone(), events.clone()));
     tokio::spawn(msal_key_loop(home.clone()));
-    // Calls stay on the home tenant's registration, like rings for the home org while a guest org is open.
-    // Chat files of a guest org go to the home OneDrive: the guest tenant has none.
-    let (session, home_drive) = match &guest_tenant {
-        Some(tenant) => (home.in_tenant(tenant), Some(home.clone())),
-        None => (home.clone(), None),
-    };
-    let build = || {
-        let graph = Graph::new(session.clone());
-        let graph = match &home_drive {
-            Some(home) => graph.with_home_drive(home.clone()),
-            None => graph,
-        };
-        SyncEngine::new(graph, store.clone())
-            .with_folder_source(Arc::new(ChatsvcFolderSource::new(&session)))
-    };
-    let engine = match image_files() {
-        Some(files) => build().with_image_files(files),
-        None => build(),
-    };
-    let engine = Arc::new(engine);
-    let _ = scope_events.send(ScopeEvent::Engine(engine.clone()));
+    // Calls stay on the home tenant's registration in every org.
     let ring_events = events.clone();
-    let launcher = CallLauncher::start(transport, ringable, move |event| {
+    let launcher = CallLauncher::start(start.transport.clone(), start.ringable, move |event| {
         let _ = ring_events.send(BackendEvent::Ring(event));
     });
     let _ = events.send(BackendEvent::Calls(launcher));
-    tokio::spawn(forward_core_events(engine.clone(), scope_events.clone()));
-    let (nudge, nudges) = mpsc::unbounded_channel();
-    let resend = Arc::new(Notify::new());
-    let link = presence_link::start(&session, activity.clone(), resend.clone());
-    let live_retry = Arc::new(Notify::new());
-    let _ = scope_events.send(ScopeEvent::LiveRetry(live_retry.clone()));
-    tokio::spawn(realtime_loop(
-        session.clone(),
-        engine.clone(),
-        scope_events.clone(),
-        nudge,
-        activity,
-        resend,
-        link,
-        live_retry,
-    ));
-    // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
-    tokio::spawn(calendar_loop(home, settings, events.clone()));
-    tokio::spawn(pins_loop(session, scope_events.clone()));
-    tokio::spawn(presence_resubscribe_loop(engine.clone()));
-    refresh_loop(engine, scope_events, nudges).await;
+    if start.account == AccountId::PRIMARY {
+        // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
+        tokio::spawn(calendar_loop(
+            home.clone(),
+            start.settings.clone(),
+            events.clone(),
+        ));
+    }
+    let scopes = ScopeStarter {
+        home,
+        stores: start.stores,
+        activity: start.activity,
+        shown: start.shown,
+        events,
+    };
+    let Some(home_refresh) = scopes.start_scope(home_key) else {
+        return;
+    };
+    org_list(start.account, scopes, home_refresh).await;
+}
+
+/// Starts the scopes of one account, all on the account's home session.
+struct ScopeStarter {
+    home: Session,
+    stores: Arc<StoreSet>,
+    activity: watch::Receiver<bool>,
+    shown: watch::Receiver<ScopeKey>,
+    events: EventSender,
+}
+
+impl ScopeStarter {
+    /// Builds the engine of `key` and runs its sync, realtime, pins and presence. A guest org
+    /// uses the home session in its tenant and files go to the home OneDrive: the guest tenant
+    /// has none.
+    fn start_scope(&self, key: ScopeKey) -> Option<watch::Receiver<FirstRefresh>> {
+        let store = match self.stores.open(&key) {
+            Ok(store) => store,
+            Err(error) => {
+                crate::diagnostics::record(format!("orgs: cache of an org not opened: {error}"));
+                return None;
+            }
+        };
+        let (session, home_drive, refresh_interval) = match key.tenant_id() {
+            Some(tenant) => (
+                self.home.in_tenant(tenant),
+                Some(self.home.clone()),
+                GUEST_REFRESH_INTERVAL,
+            ),
+            None => (self.home.clone(), None, HOME_REFRESH_INTERVAL),
+        };
+        let events = ScopeSender {
+            key: key.clone(),
+            events: self.events.clone(),
+        };
+        let engine = Arc::new(build_engine(&session, home_drive, store));
+        let _ = events.send(ScopeEvent::Engine(engine.clone()));
+        tokio::spawn(forward_core_events(engine.clone(), events.clone()));
+        let (nudge, nudges) = mpsc::unbounded_channel();
+        let resend = Arc::new(Notify::new());
+        let presence = Arc::new(Mutex::new(PresenceGate::new(
+            session.clone(),
+            self.activity.clone(),
+            resend.clone(),
+        )));
+        tokio::spawn(presence_gate_loop(
+            presence.clone(),
+            key,
+            self.shown.clone(),
+        ));
+        let live_retry = Arc::new(Notify::new());
+        let _ = events.send(ScopeEvent::LiveRetry(live_retry.clone()));
+        tokio::spawn(realtime_loop(
+            session.clone(),
+            engine.clone(),
+            events.clone(),
+            nudge,
+            self.activity.clone(),
+            resend,
+            presence,
+            live_retry,
+        ));
+        tokio::spawn(pins_loop(session, events.clone()));
+        tokio::spawn(presence_resubscribe_loop(engine.clone()));
+        let (first, first_refresh) = watch::channel(FirstRefresh::Pending);
+        tokio::spawn(refresh_loop(
+            engine,
+            events,
+            nudges,
+            refresh_interval,
+            first,
+        ));
+        Some(first_refresh)
+    }
+}
+
+fn build_engine(session: &Session, home_drive: Option<Session>, store: Arc<Store>) -> Engine {
+    let graph = Graph::new(session.clone());
+    let graph = match home_drive {
+        Some(home) => graph.with_home_drive(home),
+        None => graph,
+    };
+    let engine = SyncEngine::new(graph, store)
+        .with_folder_source(Arc::new(ChatsvcFolderSource::new(session)));
+    match image_files() {
+        Some(files) => engine.with_image_files(files),
+        None => engine,
+    }
+}
+
+/// The presence link of one scope's realtime socket. It runs only while the scope reports
+/// presence and gets the socket's endpoint and connection when it starts later.
+struct PresenceGate {
+    session: Session,
+    activity: watch::Receiver<bool>,
+    resend: Arc<Notify>,
+    link: Option<PresenceLink>,
+    endpoint: Option<String>,
+    connected: Option<bool>,
+}
+
+impl PresenceGate {
+    fn new(session: Session, activity: watch::Receiver<bool>, resend: Arc<Notify>) -> Self {
+        PresenceGate {
+            session,
+            activity,
+            resend,
+            link: None,
+            endpoint: None,
+            connected: None,
+        }
+    }
+
+    fn signal(&mut self, signal: LinkSignal) {
+        match &signal {
+            LinkSignal::Endpoint(endpoint) => self.endpoint = Some(endpoint.clone()),
+            LinkSignal::Connected => self.connected = Some(true),
+            LinkSignal::Disconnected => self.connected = Some(false),
+        }
+        if let Some(link) = &self.link {
+            link.send(signal);
+        }
+    }
+
+    fn set_running(&mut self, running: bool) {
+        match (running, self.link.take()) {
+            (true, None) => self.link = Some(self.start_link()),
+            (false, Some(link)) => link.stop(),
+            (_, link) => self.link = link,
+        }
+    }
+
+    fn start_link(&self) -> PresenceLink {
+        let link = presence_link::start(&self.session, self.activity.clone(), self.resend.clone());
+        if let Some(endpoint) = &self.endpoint {
+            link.send(LinkSignal::Endpoint(endpoint.clone()));
+        }
+        match self.connected {
+            Some(true) => link.send(LinkSignal::Connected),
+            Some(false) => link.send(LinkSignal::Disconnected),
+            None => {}
+        }
+        link
+    }
+}
+
+fn link_signal(gate: &Mutex<PresenceGate>, signal: LinkSignal) {
+    gate.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .signal(signal);
+}
+
+async fn presence_gate_loop(
+    gate: Arc<Mutex<PresenceGate>>,
+    key: ScopeKey,
+    mut shown: watch::Receiver<ScopeKey>,
+) {
+    loop {
+        let running = reports_presence(&key, &shown.borrow_and_update());
+        gate.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_running(running);
+        if shown.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
@@ -312,40 +478,70 @@ async fn msal_key_loop(session: Session) {
     }
 }
 
-/// Fetches the account's organizations once per start, retried a few times while sign-in settles,
-/// and keeps every org that is not open live for notifications.
-async fn org_list(home: Session, open_guest: Option<String>, events: EventSender) {
+/// Polls the account's organizations once the home org has synced and starts a scope for every
+/// guest org, one after another so their first syncs do not run at once. The shown org goes first.
+async fn org_list(
+    account: AccountId,
+    scopes: ScopeStarter,
+    mut home_refresh: watch::Receiver<FirstRefresh>,
+) {
+    let mut started: HashSet<ScopeKey> = HashSet::new();
+    loop {
+        if home_refresh
+            .wait_for(|first| *first == FirstRefresh::Synced)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Some(orgs) = fetch_orgs(&scopes.home).await else {
+            tokio::time::sleep(ORG_LIST_RETRY).await;
+            continue;
+        };
+        if scopes
+            .events
+            .send(BackendEvent::Orgs(account, orgs.clone()))
+            .is_err()
+        {
+            return;
+        }
+        let shown = scopes.shown.borrow().clone();
+        let mut guests: Vec<ScopeKey> = orgs
+            .iter()
+            .filter(|org| org.guest)
+            .filter_map(|org| org.scope_key(account))
+            .filter(|key| !started.contains(key))
+            .collect();
+        guests.sort_by_key(|key| *key != shown);
+        for key in guests {
+            started.insert(key.clone());
+            let Some(mut first) = scopes.start_scope(key) else {
+                continue;
+            };
+            let _ = tokio::time::timeout(
+                GUEST_START_WAIT,
+                first.wait_for(|first| *first >= FirstRefresh::Tried),
+            )
+            .await;
+        }
+        tokio::time::sleep(ORG_LIST_INTERVAL).await;
+    }
+}
+
+async fn fetch_orgs(home: &Session) -> Option<Vec<Org>> {
     for _ in 0..ORG_LIST_ATTEMPTS {
-        match chatsvc::list_tenants(&home).await {
+        match chatsvc::list_tenants(home).await {
             Ok(tenants) => {
-                let mut orgs = Vec::with_capacity(tenants.len());
-                for tenant in tenants {
-                    let org = app_base::orgs::Org {
-                        id: tenant.id,
-                        name: tenant.name,
-                        guest: tenant.guest,
-                    };
-                    let open = match &open_guest {
-                        Some(open) => open.eq_ignore_ascii_case(&org.id),
-                        None => !org.guest,
-                    };
-                    if !open {
-                        let session = if org.guest {
-                            home.in_tenant(&org.id)
-                        } else {
-                            home.clone()
-                        };
-                        tokio::spawn(crate::org_watch::watch(
-                            session,
-                            org.clone(),
-                            tenant.user_id,
-                            events.clone(),
-                        ));
-                    }
-                    orgs.push(org);
-                }
-                let _ = events.send(BackendEvent::Orgs(orgs));
-                return;
+                return Some(
+                    tenants
+                        .into_iter()
+                        .map(|tenant| Org {
+                            id: tenant.id,
+                            name: tenant.name,
+                            guest: tenant.guest,
+                        })
+                        .collect(),
+                );
             }
             Err(error) => {
                 crate::diagnostics::record(format!("orgs: tenant list not loaded: {error}"));
@@ -353,6 +549,7 @@ async fn org_list(home: Session, open_guest: Option<String>, events: EventSender
             }
         }
     }
+    None
 }
 
 async fn forward_core_events(engine: Arc<Engine>, events: ScopeSender) {
@@ -369,12 +566,15 @@ async fn forward_core_events(engine: Arc<Engine>, events: ScopeSender) {
     }
 }
 
+/// Syncs the sidebar every `every` and at once after a realtime event asked for it.
 async fn refresh_loop(
     engine: Arc<Engine>,
     events: ScopeSender,
     mut nudges: mpsc::UnboundedReceiver<()>,
+    every: Duration,
+    first: watch::Sender<FirstRefresh>,
 ) {
-    let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+    let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut forwards_healing = false;
     loop {
@@ -401,9 +601,11 @@ async fn refresh_loop(
                 }
                 let _ = events.send(ScopeEvent::Connection(ConnectionState::Online));
                 let _ = events.send(ScopeEvent::Synced(Utc::now()));
+                note_first_refresh(&first, FirstRefresh::Synced);
             }
             Err(error) => {
                 let _ = events.send(ScopeEvent::Connection(classify_core_error(&error)));
+                note_first_refresh(&first, FirstRefresh::Tried);
                 tokio::time::sleep(CONNECT_RETRY).await;
             }
         }
@@ -417,7 +619,7 @@ async fn realtime_loop(
     nudge: mpsc::UnboundedSender<()>,
     mut activity: watch::Receiver<bool>,
     resend: Arc<Notify>,
-    link: mpsc::UnboundedSender<LinkSignal>,
+    presence: Arc<Mutex<PresenceGate>>,
     live_retry: Arc<Notify>,
 ) {
     loop {
@@ -479,7 +681,7 @@ async fn realtime_loop(
                             }
                             let _ = events.send(ScopeEvent::Live(live_state_for(status.kind)));
                             if let Some(signal) = link_signal_for(status.kind) {
-                                let _ = link.send(signal);
+                                link_signal(&presence, signal);
                             }
                             let receipt_engine = engine.clone();
                             let receipt_status = status.clone();
@@ -495,19 +697,22 @@ async fn realtime_loop(
                             }
                         }
                         RealtimeEvent::Endpoint(endpoint) => {
-                            let _ = link.send(LinkSignal::Endpoint(endpoint.endpoint_id.clone()));
+                            link_signal(
+                                &presence,
+                                LinkSignal::Endpoint(endpoint.endpoint_id.clone()),
+                            );
                             let engine = engine.clone();
                             tokio::spawn(async move { engine.presence_endpoint(endpoint).await });
                         }
                     }
                 }
                 let _ = events.send(ScopeEvent::Live(LiveState::Reconnecting));
-                let _ = link.send(LinkSignal::Disconnected);
+                link_signal(&presence, LinkSignal::Disconnected);
             }
             Err(error) => {
                 crate::diagnostics::record(format!("live: start failed: {error}"));
                 let _ = events.send(ScopeEvent::Live(LiveState::Failed));
-                let _ = link.send(LinkSignal::Disconnected);
+                link_signal(&presence, LinkSignal::Disconnected);
             }
         }
         tokio::select! {
@@ -811,6 +1016,27 @@ mod tests {
             ConnectionState::LoginRequired
         );
         assert_eq!(live_state_for(StatusKind::Connected), LiveState::Live);
+    }
+
+    #[test]
+    fn a_guest_org_reports_presence_only_while_shown() {
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let guest = ScopeKey::guest(AccountId::PRIMARY, "ab-12");
+        let other = ScopeKey::guest(AccountId::PRIMARY, "cd-34");
+        assert!(reports_presence(&home, &guest));
+        assert!(reports_presence(&guest, &guest));
+        assert!(!reports_presence(&guest, &home));
+        assert!(!reports_presence(&guest, &other));
+    }
+
+    #[test]
+    fn the_first_refresh_only_moves_forward() {
+        let (first, state) = watch::channel(FirstRefresh::Pending);
+        note_first_refresh(&first, FirstRefresh::Tried);
+        assert_eq!(*state.borrow(), FirstRefresh::Tried);
+        note_first_refresh(&first, FirstRefresh::Synced);
+        note_first_refresh(&first, FirstRefresh::Tried);
+        assert_eq!(*state.borrow(), FirstRefresh::Synced);
     }
 
     #[test]

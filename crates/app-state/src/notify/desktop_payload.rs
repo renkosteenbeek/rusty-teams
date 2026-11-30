@@ -116,14 +116,11 @@ pub fn message_payload(
     } else {
         Urgency::Normal
     };
-    let mut actions = Vec::new();
-    if model.org.is_none() {
-        actions.push(DesktopAction {
-            id: action::MARK_READ,
-            label: labels.mark_read.clone(),
-        });
-    }
-    if model.agent.is_none() && !model.status_change && model.org.is_none() {
+    let mut actions = vec![DesktopAction {
+        id: action::MARK_READ,
+        label: labels.mark_read.clone(),
+    }];
+    if model.agent.is_none() && !model.status_change {
         actions.push(DesktopAction {
             id: action::REPLY,
             label: labels.reply.clone(),
@@ -131,7 +128,7 @@ pub fn message_payload(
     }
     DesktopPayload {
         key: DesktopKey::Message(model.id),
-        replace_key: format!("conversation:{}", model.conversation_id),
+        replace_key: format!("conversation:{}:{}", model.scope, model.conversation_id),
         summary,
         body,
         actions,
@@ -243,6 +240,7 @@ mod tests {
     fn toast(mention: bool, urgent: bool, preview: Preview) -> ToastModel {
         ToastModel {
             id: 7,
+            scope: crate::scope::ScopeKey::home(crate::scope::AccountId::PRIMARY),
             conversation_id: "chat-a".into(),
             message_id: "m1".into(),
             kind: ChatKind::Direct,
@@ -263,7 +261,7 @@ mod tests {
             agent: None,
             status_change: false,
             urgent,
-            org: None,
+            org_name: None,
         }
     }
 
@@ -272,7 +270,7 @@ mod tests {
         let model = toast(false, false, Preview::Text("secret".into()));
         let payload = message_payload(&model, false, &message_labels());
         assert_eq!(payload.body, "New message");
-        assert_eq!(payload.replace_key, "conversation:chat-a");
+        assert_eq!(payload.replace_key, "conversation:1:chat-a");
         assert_eq!(payload.timeout_ms, MESSAGE_DURATION.as_millis() as i32);
     }
 
@@ -291,18 +289,14 @@ mod tests {
     }
 
     #[test]
-    fn a_message_from_another_org_offers_no_actions() {
+    fn a_message_of_another_org_offers_reply_and_its_own_replace_key() {
         let mut model = toast(false, false, Preview::Text("hi".into()));
-        model.org = Some(app_base::orgs::Org {
-            id: "guest".into(),
-            name: "Guest Org".into(),
-            guest: true,
-        });
-        assert!(
-            message_payload(&model, true, &message_labels())
-                .actions
-                .is_empty()
-        );
+        model.scope = crate::scope::ScopeKey::guest(crate::scope::AccountId::PRIMARY, "ab-12");
+        model.org_name = Some("Northwind".into());
+        let payload = message_payload(&model, true, &message_labels());
+        let ids: Vec<_> = payload.actions.iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec![action::MARK_READ, action::REPLY]);
+        assert_eq!(payload.replace_key, "conversation:1/ab-12:chat-a");
     }
 
     #[test]

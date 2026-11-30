@@ -1833,6 +1833,9 @@ auth:
     sign_in:
       en: Sign-in required. Sign in to Teams in the browser window that opened.
       de: Anmeldung nötig. Melde dich in dem geöffneten Browserfenster bei Teams an.
+    sign_in_org:
+      en: "Sign-in required for %{org}. Sign in to Teams in the browser window that opened."
+      de: "Anmeldung für %{org} nötig. Melde dich in dem geöffneten Browserfenster bei Teams an."
     live_unavailable:
       en: Live updates unavailable
       de: Live-Updates nicht verfügbar
@@ -1847,6 +1850,9 @@ status_menu:
   guest_org:
     en: "%{name} (Guest)"
     de: "%{name} (Gast)"
+  org_needs_sign_in:
+    en: Sign-in required
+    de: Anmeldung nötig
   view_account:
     en: View account
     de: Konto anzeigen

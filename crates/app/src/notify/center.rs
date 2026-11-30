@@ -42,15 +42,16 @@ use crate::active_locale::ActiveLocale;
 use crate::activity::ActivityCenter;
 use crate::agent_api::{self, pending::PendingProposal};
 use crate::agents::{AgentRun, AgentRunsEvent, RunState};
-use crate::app_state::{AppEvent, AppState, selection_for};
+use crate::app_state::{AppEvent, AppState};
 use crate::appearance::AppIcon;
 use crate::autostart::{self, StartupSettings};
 use crate::call::DemoScene;
 use crate::data::{self, Directory, PresenceKind};
-use crate::org_watch::OrgMessage;
 use crate::own_status;
 use crate::runtime;
+use crate::scope::ScopeKey;
 use crate::settings_section::SettingsSection;
+use crate::sidebar_model::unread_chat_count;
 use crate::single_instance;
 
 const TICK: Duration = Duration::from_millis(33);
@@ -114,7 +115,7 @@ pub struct NotificationCenter {
     pill: Option<OpenWindow>,
     pill_opening: bool,
     hover_hold: bool,
-    unread_mentions: HashSet<String>,
+    unread_mentions: HashSet<(ScopeKey, String)>,
     tray: Option<Tray>,
     #[cfg(target_os = "linux")]
     desktop: Option<DesktopNotifications>,
@@ -314,8 +315,13 @@ impl NotificationCenter {
         }
     }
 
-    pub fn directory<'a>(&self, cx: &'a App) -> &'a Directory {
-        &self.app.read(cx).shown().directory
+    /// The directory of the toast's scope, for its avatars and presence.
+    pub fn directory<'a>(&self, scope: &ScopeKey, cx: &'a App) -> &'a Directory {
+        let state = self.app.read(cx);
+        &state
+            .scope(scope)
+            .unwrap_or_else(|| state.shown())
+            .directory
     }
 
     pub fn reply_text(&self, id: u64) -> Option<String> {
@@ -457,7 +463,9 @@ impl NotificationCenter {
 
     fn on_app_event(&mut self, event: &AppEvent, cx: &mut Context<Self>) {
         match event {
-            AppEvent::Messages(conversation_id) => self.on_messages(conversation_id, cx),
+            AppEvent::Messages(scope, conversation_id) => {
+                self.on_messages(scope, conversation_id, cx)
+            }
             AppEvent::Selection => self.on_selection(cx),
             AppEvent::Sidebar => self.refresh_badge(cx),
             AppEvent::Directory | AppEvent::Status => self.sync_tray(cx),
@@ -468,42 +476,44 @@ impl NotificationCenter {
             AppEvent::Call => self.sync_call_sounds(cx),
             AppEvent::SoundSettings => self.on_account_sounds(cx),
             AppEvent::ChatSettings => self.on_account_notifications(cx),
-            AppEvent::OrgMessage(message) => self.present_org_message(message, cx),
-            AppEvent::FollowedStatus { user_id, text } => {
-                self.present_status_change(user_id, text, cx)
-            }
+            AppEvent::FollowedStatus {
+                scope,
+                user_id,
+                text,
+            } => self.present_status_change(scope, user_id, text, cx),
             _ => {}
         }
     }
 
     fn on_selection(&mut self, cx: &mut Context<Self>) {
-        let selected = self
-            .app
-            .read(cx)
-            .selection
-            .as_ref()
-            .map(|selection| selection.conversation_id().to_owned());
-        if let Some(conversation_id) = selected {
-            self.unread_mentions.remove(&conversation_id);
-            self.stack.remove_conversation(&conversation_id);
-            self.urgent_repeats.stop_conversation(&conversation_id);
+        let selected = self.app.read(cx).selection.as_ref().map(|selection| {
+            (
+                selection.scope.clone(),
+                selection.conversation_id().to_owned(),
+            )
+        });
+        if let Some((scope, conversation_id)) = selected {
+            self.unread_mentions
+                .remove(&(scope.clone(), conversation_id.clone()));
+            self.stack.remove_conversation(&scope, &conversation_id);
+            self.urgent_repeats
+                .stop_conversation(&scope, &conversation_id);
         }
         self.refresh_badge(cx);
     }
 
-    fn on_messages(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+    fn on_messages(&mut self, key: &ScopeKey, conversation_id: &str, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let my_user_id = state
-            .shown()
-            .directory
-            .me
-            .as_ref()
-            .map(|me| me.user_id.clone());
+        let Some(scope) = state.scope(key) else {
+            return;
+        };
+        let my_user_id = scope.directory.me.as_ref().map(|me| me.user_id.clone());
         let found = self.tracker.collect(
-            &state.shown().store,
-            &state.shown().sidebar,
+            key,
+            &scope.store,
+            &scope.sidebar,
             my_user_id.as_deref(),
-            &state.shown().late_arrivals,
+            &scope.late_arrivals,
             conversation_id,
         );
         for incoming in found {
@@ -512,12 +522,16 @@ impl NotificationCenter {
         self.refresh_badge(cx);
     }
 
-    fn environment(&self, conversation_id: &str, cx: &mut Context<Self>) -> Environment {
+    fn environment(
+        &self,
+        scope: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Environment {
         let state = self.app.read(cx);
-        let selected = state
-            .selection
-            .as_ref()
-            .is_some_and(|selection| selection.conversation_id() == conversation_id);
+        let selected = state.selection.as_ref().is_some_and(|selection| {
+            selection.scope == *scope && selection.conversation_id() == conversation_id
+        });
         let own_do_not_disturb = own_do_not_disturb(state);
         let own_busy = own_presence(state) == PresenceKind::Busy;
         let server_in_call = match (
@@ -546,10 +560,10 @@ impl NotificationCenter {
     }
 
     pub fn handle_incoming(&mut self, mut incoming: Incoming, cx: &mut Context<Self>) {
-        incoming.chat.desktop = self
-            .app
-            .read(cx)
-            .shown()
+        let state = self.app.read(cx);
+        incoming.chat.desktop = state
+            .scope(&incoming.scope)
+            .unwrap_or_else(|| state.shown())
             .chat_desktop_notifications(&incoming.conversation_id);
         let bubble_text = match &incoming.preview {
             Preview::Text(text) => text.replace('\n', " "),
@@ -565,10 +579,10 @@ impl NotificationCenter {
                 cx,
             )
         });
-        let environment = self.environment(&incoming.conversation_id, cx);
+        let environment = self.environment(&incoming.scope, &incoming.conversation_id, cx);
         if !environment.chat_in_foreground && incoming.mentions_me {
             self.unread_mentions
-                .insert(incoming.conversation_id.clone());
+                .insert((incoming.scope.clone(), incoming.conversation_id.clone()));
         }
         let decision = decide(&self.settings, &incoming, environment);
         self.present(&incoming, decision, cx);
@@ -587,7 +601,11 @@ impl NotificationCenter {
             return;
         }
         let now = Instant::now();
-        let outcome = self.stack.push(incoming, now);
+        let state = self.app.read(cx);
+        let org_name = (incoming.scope != state.shown)
+            .then(|| state.org_name(&incoming.scope))
+            .flatten();
+        let outcome = self.stack.push(incoming, org_name, now);
         if let Some(model) = self.stack.get_mut(outcome.id) {
             model.time = chrono::Local::now()
                 .format(crate::format::clock_format())
@@ -604,7 +622,7 @@ impl NotificationCenter {
             }
         }
         if let Some(user_id) = incoming.sender_id.clone() {
-            let scope_key = self.app.read(cx).shown.clone();
+            let scope_key = incoming.scope.clone();
             self.app.update(cx, |state, cx| {
                 state.request_avatars(&scope_key, vec![user_id], cx)
             });
@@ -613,7 +631,8 @@ impl NotificationCenter {
     }
 
     fn own_feature_decision(&self, cx: &mut Context<Self>) -> Decision {
-        let environment = self.environment("", cx);
+        let shown = self.app.read(cx).shown.clone();
+        let environment = self.environment(&shown, "", cx);
         decide_proposal(
             &self.settings,
             teams_core::DesktopNotifications::MatchAllChats,
@@ -621,54 +640,43 @@ impl NotificationCenter {
         )
     }
 
-    fn present_org_message(&mut self, message: &OrgMessage, cx: &mut Context<Self>) {
-        let decision = self.own_feature_decision(cx);
-        if !decision.toast {
-            return;
-        }
-        let now = Instant::now();
-        let id = self.stack.push_org_message(message, now);
-        if let Some(model) = self.stack.get_mut(id) {
-            model.time = chrono::Local::now()
-                .format(crate::format::clock_format())
-                .to_string();
-        }
-        if decision.sound && self.throttle.allow(&message.conversation_id, now) {
-            self.play_notification_sound(cx);
-        }
-        self.sync_windows(cx);
-    }
-
-    fn present_status_change(&mut self, user_id: &str, text: &str, cx: &mut Context<Self>) {
+    fn present_status_change(
+        &mut self,
+        scope: &ScopeKey,
+        user_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         if !self.own_feature_decision(cx).toast {
             return;
         }
-        let (name, conversation_id) = {
-            let state = self.app.read(cx);
-            let name = state
-                .shown()
-                .followed_presence
-                .iter()
-                .find(|person| person.user_id == user_id)
-                .map(|person| person.name.clone())
-                .unwrap_or_default();
-            (
-                name,
-                state.one_on_one_chat_with(user_id).unwrap_or_default(),
-            )
+        let state = self.app.read(cx);
+        let Some(followed) = state.scope(scope) else {
+            return;
         };
-        let id =
-            self.stack
-                .push_status_change(user_id, &name, text, &conversation_id, Instant::now());
+        let name = followed
+            .followed_presence
+            .iter()
+            .find(|person| person.user_id == user_id)
+            .map(|person| person.name.clone())
+            .unwrap_or_default();
+        let conversation_id = followed.one_on_one_chat_with(user_id).unwrap_or_default();
+        let id = self.stack.push_status_change(
+            scope.clone(),
+            user_id,
+            &name,
+            text,
+            &conversation_id,
+            Instant::now(),
+        );
         if let Some(model) = self.stack.get_mut(id) {
             model.time = chrono::Local::now()
                 .format(crate::format::clock_format())
                 .to_string();
         }
         let user_id = user_id.to_owned();
-        let scope_key = self.app.read(cx).shown.clone();
         self.app.update(cx, |state, cx| {
-            state.request_avatars(&scope_key, vec![user_id], cx)
+            state.request_avatars(scope, vec![user_id], cx)
         });
         self.sync_windows(cx);
     }
@@ -708,9 +716,10 @@ impl NotificationCenter {
             },
         };
         let now = Instant::now();
+        let scope = self.app.read(cx).primary().key.clone();
         let id = self
             .stack
-            .push_agent(toast, &run.conversation_id, &run.message_id, now);
+            .push_agent(toast, scope, &run.conversation_id, &run.message_id, now);
         if let Some(model) = self.stack.get_mut(id) {
             model.time = chrono::Local::now()
                 .format(crate::format::clock_format())
@@ -776,15 +785,12 @@ impl NotificationCenter {
     }
 
     fn present_proposal(&mut self, proposal: &PendingProposal, cx: &mut Context<Self>) {
-        let state = self.app.read(cx);
-        let desktop = state
-            .shown()
-            .chat_desktop_notifications(&proposal.conversation_id);
-        let conversation = agent_api::pending::conversation_label(
-            &state.shown().sidebar,
-            &proposal.conversation_id,
-        );
-        let environment = self.environment(&proposal.conversation_id, cx);
+        let primary = self.app.read(cx).primary();
+        let scope = primary.key.clone();
+        let desktop = primary.chat_desktop_notifications(&proposal.conversation_id);
+        let conversation =
+            agent_api::pending::conversation_label(&primary.sidebar, &proposal.conversation_id);
+        let environment = self.environment(&scope, &proposal.conversation_id, cx);
         let decision = decide_proposal(&self.settings, desktop, environment);
         if !decision.toast {
             return;
@@ -799,6 +805,7 @@ impl NotificationCenter {
         };
         let id = self.stack.push_agent(
             toast,
+            scope,
             &proposal.conversation_id,
             proposal.jump_message_id(),
             Instant::now(),
@@ -1032,7 +1039,8 @@ impl NotificationCenter {
     }
 
     fn on_meeting_chime(&mut self, cx: &mut Context<Self>) {
-        let busy = self.environment("", cx).busy();
+        let shown = self.app.read(cx).shown.clone();
+        let busy = self.environment(&shown, "", cx).busy();
         if meeting_start_sound(&self.settings, busy) && !self.reminders_quiet(cx) && !self.demo_mode
         {
             sound_cache::play(CallTone::MeetingReminder.file_name(), cx);
@@ -1076,7 +1084,8 @@ impl NotificationCenter {
         if self.ring_tone.is_some() {
             return;
         }
-        let environment = self.environment("", cx);
+        let shown = self.app.read(cx).shown.clone();
+        let environment = self.environment(&shown, "", cx);
         let native_call = self.app.read(cx).call.is_some();
         if let Some(ringtone) = ringtone_for(&self.settings, native_call, environment.busy()) {
             self.ring_tone = Some(sound_cache::start(ringtone.file_name(), true, cx));
@@ -1292,22 +1301,25 @@ impl NotificationCenter {
     }
 
     fn repeat_urgent(&mut self, cx: &mut Context<Self>) {
-        let sidebar = &self.app.read(cx).shown().sidebar;
-        self.urgent_repeats.stop_read(|conversation_id| {
-            sidebar
+        let state = self.app.read(cx);
+        self.urgent_repeats.stop_read(|scope, conversation_id| {
+            state
+                .scope(scope)?
+                .sidebar
                 .chats
                 .iter()
                 .find(|chat| chat.id == conversation_id)
                 .and_then(|chat| chat.last_read_at.filter(|_| !chat.unread))
         });
         for incoming in self.urgent_repeats.due(Utc::now()) {
-            let environment = self.environment(&incoming.conversation_id, cx);
+            let environment = self.environment(&incoming.scope, &incoming.conversation_id, cx);
             if environment.chat_in_foreground {
                 self.urgent_repeats
-                    .stop_conversation(&incoming.conversation_id);
+                    .stop_conversation(&incoming.scope, &incoming.conversation_id);
                 continue;
             }
-            self.stack.remove_conversation(&incoming.conversation_id);
+            self.stack
+                .remove_conversation(&incoming.scope, &incoming.conversation_id);
             let decision = decide(&self.settings, &incoming, environment);
             self.present(&incoming, decision, cx);
             if should_flash(&self.settings, decision.toast, self.main_window_active(cx))
@@ -1371,7 +1383,7 @@ impl NotificationCenter {
     #[cfg(target_os = "linux")]
     fn avatar_notification_image(
         &mut self,
-        state: &AppState,
+        directory: &Directory,
         user_id: Option<&str>,
     ) -> Option<NotificationImage> {
         use crate::data::AvatarState;
@@ -1380,7 +1392,7 @@ impl NotificationCenter {
         use std::hash::{Hash, Hasher};
 
         let user_id = user_id?;
-        let AvatarState::Ready(photo) = state.directory.avatar(user_id)? else {
+        let AvatarState::Ready(photo) = directory.avatar(user_id)? else {
             return None;
         };
         let bytes = photo.source_bytes();
@@ -1454,8 +1466,8 @@ impl NotificationCenter {
             if let Some(user_id) = toast.sender_id.as_deref() {
                 used_avatars.insert(user_id.to_owned());
             }
-            let image =
-                self.avatar_notification_image(self.app.read(cx), toast.sender_id.as_deref());
+            let directory = self.directory(&toast.scope, cx);
+            let image = self.avatar_notification_image(directory, toast.sender_id.as_deref());
             let payload = desktop_payload::message_payload(toast, preview_on, &message_labels);
             visible_logical.insert(payload.key.replace_token());
             visible.push(Self::to_bus(payload, image));
@@ -1464,7 +1476,8 @@ impl NotificationCenter {
             if let Some(user_id) = caller_id.as_deref() {
                 used_avatars.insert(user_id.to_owned());
             }
-            let image = self.avatar_notification_image(self.app.read(cx), caller_id.as_deref());
+            let directory = &self.app.read(cx).primary().directory;
+            let image = self.avatar_notification_image(directory, caller_id.as_deref());
             visible_logical.insert(payload.key.replace_token());
             visible.push(Self::to_bus(payload, image));
         }
@@ -1706,14 +1719,23 @@ impl NotificationCenter {
 
     fn refresh_badge(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
+        let others: usize = state
+            .scopes
+            .iter()
+            .filter(|scope| scope.key != state.shown)
+            .map(|scope| unread_chat_count(&scope.sidebar.chats) as usize)
+            .sum();
         let count = taskbar_badge_count(
             &state.shown().sidebar,
             self.activity.read(cx).feed(),
             state.shown().directory.section_settings.adaptive_rail(),
-        ) + crate::agent_api::unseen_proposal_count(cx);
-        let still_unread = unread_conversation_ids(&state.shown().sidebar);
-        self.unread_mentions
-            .retain(|conversation_id| still_unread.contains(conversation_id.as_str()));
+        ) + others
+            + crate::agent_api::unseen_proposal_count(cx);
+        self.unread_mentions.retain(|(scope, conversation_id)| {
+            state.scope(scope).is_some_and(|scope| {
+                unread_conversation_ids(&scope.sidebar).contains(conversation_id.as_str())
+            })
+        });
         let badge = badge_for(count);
         let mention_dot = !self.unread_mentions.is_empty();
         if badge == self.shown_badge && mention_dot == self.shown_mention_dot {
@@ -1776,8 +1798,9 @@ impl NotificationCenter {
         let conversation_id = toast.conversation_id.clone();
         let message_id = toast.message_id.clone();
         let is_channel = matches!(toast.kind, ChatKind::Channel { .. });
+        let scope = toast.scope.clone();
         let state = self.app.read(cx);
-        let (mode, engine) = (state.mode, state.shown().engine.clone());
+        let (mode, engine) = (state.mode, state.engine_for(&scope));
         let outcome: Result<(), ()> = if mode.demo {
             Ok(())
         } else if mode.read_only {
@@ -1813,13 +1836,13 @@ impl NotificationCenter {
         } else {
             ReplyState::Failed
         };
-        let conversation_id = toast.conversation_id.clone();
+        let (scope, conversation_id) = (toast.scope.clone(), toast.conversation_id.clone());
         cx.notify();
         if sent {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SENT_DURATION).await;
                 this.update(cx, |center, cx| {
-                    center.mark_conversation_read(&conversation_id, cx);
+                    center.mark_conversation_read(&scope, &conversation_id, cx);
                     center.drop_toast(id, cx);
                 })
                 .ok();
@@ -1828,12 +1851,16 @@ impl NotificationCenter {
         }
     }
 
-    fn mark_conversation_read(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        self.unread_mentions.remove(conversation_id);
-        let conversation_id = conversation_id.to_owned();
-        let scope_key = self.app.read(cx).shown.clone();
+    fn mark_conversation_read(
+        &mut self,
+        scope: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.unread_mentions
+            .remove(&(scope.clone(), conversation_id.to_owned()));
         self.app.update(cx, |state, cx| {
-            state.mark_chat_read(&scope_key, &conversation_id, cx)
+            state.mark_chat_read(scope, conversation_id, cx)
         });
         self.refresh_badge(cx);
     }
@@ -1842,14 +1869,14 @@ impl NotificationCenter {
         if self.is_dismissed(id) {
             return;
         }
-        let Some(conversation_id) = self
+        let Some((scope, conversation_id)) = self
             .stack
             .get(id)
-            .map(|toast| toast.conversation_id.clone())
+            .map(|toast| (toast.scope.clone(), toast.conversation_id.clone()))
         else {
             return;
         };
-        self.mark_conversation_read(&conversation_id, cx);
+        self.mark_conversation_read(&scope, &conversation_id, cx);
         self.drop_toast(id, cx);
     }
 
@@ -1857,27 +1884,19 @@ impl NotificationCenter {
         if self.is_dismissed(id) {
             return;
         }
-        if let Some((org, conversation_id)) = self
-            .stack
-            .get(id)
-            .and_then(|toast| Some((toast.org.clone()?, toast.conversation_id.clone())))
-        {
-            self.drop_toast(id, cx);
-            self.app.update(cx, |state, cx| {
-                state.switch_org(&org, Some(&conversation_id), cx)
-            });
-            return;
-        }
-        let Some((conversation_id, message_id, proposal_id)) = self.stack.get(id).map(|toast| {
-            (
-                toast.conversation_id.clone(),
-                toast.message_id.clone(),
-                toast
-                    .agent
-                    .as_ref()
-                    .and_then(|agent| agent.proposal_id().map(str::to_owned)),
-            )
-        }) else {
+        let Some((scope, conversation_id, message_id, proposal_id)) =
+            self.stack.get(id).map(|toast| {
+                (
+                    toast.scope.clone(),
+                    toast.conversation_id.clone(),
+                    toast.message_id.clone(),
+                    toast
+                        .agent
+                        .as_ref()
+                        .and_then(|agent| agent.proposal_id().map(str::to_owned)),
+                )
+            })
+        else {
             return;
         };
         self.drop_toast(id, cx);
@@ -1885,20 +1904,15 @@ impl NotificationCenter {
             agent_api::mark_proposal_seen(&proposal_id, cx);
         }
         self.raise_main_window(cx);
-        let selection = selection_for(self.app.read(cx).shown(), &conversation_id);
-        if let Some(selection) = selection {
-            self.app.update(cx, |state, cx| {
-                if message_id.is_empty() {
-                    state.select(selection, cx)
-                } else {
-                    state.jump_to_message(selection, message_id, cx)
-                }
-            });
-        }
+        let message_id = (!message_id.is_empty()).then_some(message_id);
+        self.app.update(cx, |state, cx| {
+            state.open_in_scope(&scope, &conversation_id, message_id, cx)
+        });
     }
 
     pub fn send_test_notification(&mut self, cx: &mut Context<Self>) {
         let incoming = Incoming {
+            scope: self.app.read(cx).shown.clone(),
             conversation_id: "test-notification".to_owned(),
             message_id: "test".to_owned(),
             kind: ChatKind::Direct,
@@ -1923,7 +1937,8 @@ impl NotificationCenter {
     }
 
     fn show_demo_toasts(&mut self, cx: &mut Context<Self>) {
-        for incoming in demo_incoming() {
+        let shown = self.app.read(cx).shown.clone();
+        for incoming in demo_incoming(&shown) {
             let decision = Decision {
                 toast: true,
                 sound: false,
@@ -2117,13 +2132,14 @@ pub fn unread_conversation_ids(sidebar: &Sidebar) -> HashSet<&str> {
         .collect()
 }
 
-fn demo_incoming() -> Vec<Incoming> {
+fn demo_incoming(scope: &ScopeKey) -> Vec<Incoming> {
     let item = |conversation: &str,
                 kind: ChatKind,
                 title: &str,
                 sender: &str,
                 text: &str,
                 mention: bool| Incoming {
+        scope: scope.clone(),
         conversation_id: conversation.to_owned(),
         message_id: format!("{conversation}-message"),
         kind,

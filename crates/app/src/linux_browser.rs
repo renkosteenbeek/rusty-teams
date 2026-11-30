@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -5,9 +6,10 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::backend::{BackendEvent, ScopeEvent};
+use crate::backend::{BackendEvent, ConnectionState, ScopeEvent};
 use crate::browser_sign_in::BrowserSignInState;
 use crate::linux_park::{self, ParkClock};
+use crate::scope::ScopeKey;
 
 const STARTUP_WAIT: Duration = Duration::from_secs(20);
 const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
@@ -19,7 +21,7 @@ const HIDE_STABLE_CHECKS: u32 = 4;
 const STOP_TIMEOUT: Duration = Duration::from_secs(6);
 
 static LINUX_BROWSER: OnceLock<browser::Browser> = OnceLock::new();
-static LIVE_RETRY: OnceLock<Mutex<Option<Arc<Notify>>>> = OnceLock::new();
+static LIVE_RETRY: OnceLock<Mutex<HashMap<ScopeKey, Arc<Notify>>>> = OnceLock::new();
 static UI_EVENTS: OnceLock<mpsc::UnboundedSender<BackendEvent>> = OnceLock::new();
 static LOGIN_LAUNCH: AtomicU8 = AtomicU8::new(LoginLaunch::Idle as u8);
 
@@ -31,20 +33,13 @@ enum LoginLaunch {
     Shown = 2,
 }
 
-fn live_retry_slot() -> &'static Mutex<Option<Arc<Notify>>> {
-    LIVE_RETRY.get_or_init(|| Mutex::new(None))
+fn live_retries() -> &'static Mutex<HashMap<ScopeKey, Arc<Notify>>> {
+    LIVE_RETRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Lets the managed-browser supervisor push splash/banner updates into the UI event loop.
 pub fn attach_ui_events(sender: mpsc::UnboundedSender<BackendEvent>) {
     let _ = UI_EVENTS.set(sender);
-}
-
-/// Opens later sign-in windows in the guest org's tenant, so its own sign-in (MFA) can run.
-pub fn set_sign_in_tenant(tenant: Option<String>) {
-    if let Some(browser) = LINUX_BROWSER.get() {
-        browser.set_sign_in_tenant(tenant);
-    }
 }
 
 fn publish_sign_in(state: BrowserSignInState) {
@@ -64,31 +59,48 @@ fn sign_in_after_browser_ready(visible_login: bool) -> BrowserSignInState {
     }
 }
 
-pub fn note_backend_event(event: &BackendEvent) {
-    let BackendEvent::Scope(_, event) = event else {
-        return;
-    };
-    if let ScopeEvent::LiveRetry(retry) = event
-        && let Ok(mut slot) = live_retry_slot().lock()
-    {
-        *slot = Some(retry.clone());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInStep {
+    Done,
+    Needed,
+}
+
+/// What a scope's connection means for the sign-in window. Only the scope the window shows moves
+/// it: an org in the background that needs sign-in (MFA) waits in the account menu.
+fn sign_in_step(key: &ScopeKey, event: &ScopeEvent, shown: &ScopeKey) -> Option<SignInStep> {
+    if key != shown {
+        return None;
     }
     match event {
-        ScopeEvent::Connection(crate::backend::ConnectionState::Online) => {
-            LOGIN_LAUNCH.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
-            publish_sign_in(BrowserSignInState::Idle);
-        }
-        ScopeEvent::Connection(crate::backend::ConnectionState::LoginRequired) => {
-            request_login_window(false);
-        }
-        _ => {}
+        ScopeEvent::Connection(ConnectionState::Online) => Some(SignInStep::Done),
+        ScopeEvent::Connection(ConnectionState::LoginRequired) => Some(SignInStep::Needed),
+        _ => None,
     }
 }
 
-/// Opens the managed browser for Microsoft sign-in when it is hidden.
-/// `force` is the banner action: it may open the window again after the user closed it.
-/// An automatic request opens it once and does not reopen a closed window.
-pub fn request_login_window(force: bool) {
+pub fn note_backend_event(event: &BackendEvent, shown: &ScopeKey) {
+    let BackendEvent::Scope(key, event) = event else {
+        return;
+    };
+    if let ScopeEvent::LiveRetry(retry) = event
+        && let Ok(mut retries) = live_retries().lock()
+    {
+        retries.insert(key.clone(), retry.clone());
+    }
+    match sign_in_step(key, event, shown) {
+        Some(SignInStep::Done) => {
+            LOGIN_LAUNCH.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
+            publish_sign_in(BrowserSignInState::Idle);
+        }
+        Some(SignInStep::Needed) => request_login_window(key.tenant_id(), false),
+        None => {}
+    }
+}
+
+/// Opens the managed browser for Microsoft sign-in when it is hidden, in the guest `tenant` so
+/// its own sign-in (MFA) can run. `force` is the banner action: it may open the window again
+/// after the user closed it. An automatic request opens it once and does not reopen a closed window.
+pub fn request_login_window(tenant: Option<&str>, force: bool) {
     let Some(browser) = LINUX_BROWSER.get().cloned() else {
         return;
     };
@@ -110,8 +122,9 @@ pub fn request_login_window(force: bool) {
         return;
     }
     publish_sign_in(BrowserSignInState::Opening);
+    let tenant = tenant.map(str::to_owned);
     app_base::runtime::handle().spawn(async move {
-        match browser.login_window().await {
+        match browser.login_window_in(tenant.as_deref()).await {
             Ok(()) => {
                 LOGIN_LAUNCH.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
                 publish_sign_in(BrowserSignInState::AwaitingSignIn);
@@ -151,10 +164,10 @@ fn login_launch_decision(
 }
 
 fn trigger_live_retry() {
-    if let Ok(slot) = live_retry_slot().lock()
-        && let Some(retry) = slot.as_ref()
-    {
-        retry.notify_one();
+    if let Ok(retries) = live_retries().lock() {
+        for retry in retries.values() {
+            retry.notify_one();
+        }
     }
 }
 
@@ -258,7 +271,7 @@ pub fn start(endpoint: &str) -> Arc<dyn session::Transport> {
         let first_run = !Path::new(&supervisor_browser.config().profile).exists();
         let outcome = if first_run {
             publish_sign_in(BrowserSignInState::Opening);
-            supervisor_browser.login_window().await
+            supervisor_browser.login_window_in(None).await
         } else {
             supervisor_browser.ensure_running().await
         };
@@ -291,7 +304,7 @@ pub fn start(endpoint: &str) -> Arc<dyn session::Transport> {
                     }
                     log::info!("Teams sign-in required: opening browser window");
                     publish_sign_in(BrowserSignInState::Opening);
-                    match supervisor_browser.login_window().await {
+                    match supervisor_browser.login_window_in(None).await {
                         Ok(()) => publish_sign_in(BrowserSignInState::AwaitingSignIn),
                         Err(error) => {
                             log::error!("Failed to open login window: {error}");
@@ -497,6 +510,26 @@ mod tests {
         );
         assert_eq!(
             login_launch_decision(LoginLaunch::Idle, false, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_shown_scope_opens_the_sign_in_window() {
+        let home = ScopeKey::home(crate::scope::AccountId::PRIMARY);
+        let guest = ScopeKey::guest(crate::scope::AccountId::PRIMARY, "ab-12");
+        let needs = ScopeEvent::Connection(ConnectionState::LoginRequired);
+        let online = ScopeEvent::Connection(ConnectionState::Online);
+        assert_eq!(sign_in_step(&guest, &needs, &home), None);
+        assert_eq!(sign_in_step(&guest, &online, &home), None);
+        assert_eq!(
+            sign_in_step(&guest, &needs, &guest),
+            Some(SignInStep::Needed)
+        );
+        assert_eq!(sign_in_step(&home, &needs, &home), Some(SignInStep::Needed));
+        assert_eq!(sign_in_step(&home, &online, &home), Some(SignInStep::Done));
+        assert_eq!(
+            sign_in_step(&home, &ScopeEvent::Synced(chrono::Utc::now()), &home),
             None
         );
     }

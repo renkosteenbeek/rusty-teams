@@ -54,6 +54,16 @@ impl ScopeKey {
     }
 }
 
+/// `1` for the home org of account 1, `1/<tenant id>` for one of its guest orgs.
+impl std::fmt::Display for ScopeKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.tenant {
+            Tenant::Home => write!(formatter, "{}", self.account.0),
+            Tenant::Guest(tenant) => write!(formatter, "{}/{tenant}", self.account.0),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +94,12 @@ mod tests {
             ScopeKey::home(AccountId::PRIMARY),
             ScopeKey::guest(AccountId::PRIMARY, "t")
         );
+    }
+
+    #[test]
+    fn keys_print_the_account_and_the_guest_tenant() {
+        assert_eq!(ScopeKey::home(AccountId::PRIMARY).to_string(), "1");
+        assert_eq!(ScopeKey::guest(AccountId(2), "AB-1").to_string(), "2/ab-1");
     }
 
     #[test]

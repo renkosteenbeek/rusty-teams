@@ -59,7 +59,12 @@ pub fn banner_kind(
     }
 }
 
-pub fn banner_text(kind: BannerKind, last_sync: Option<DateTime<Utc>>) -> BannerText {
+/// `guest_org` names the guest org the window shows, so a sign-in banner says which org asks.
+pub fn banner_text(
+    kind: BannerKind,
+    last_sync: Option<DateTime<Utc>>,
+    guest_org: Option<&str>,
+) -> BannerText {
     let text = |key: &str| BannerText {
         text: app_base::ui_locale::tr(key),
         detail: None,
@@ -85,7 +90,14 @@ pub fn banner_text(kind: BannerKind, last_sync: Option<DateTime<Utc>>) -> Banner
         },
         BannerKind::SignIn => {
             #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
-            let mut banner = text("auth.banner.sign_in");
+            let mut banner = match guest_org {
+                Some(org) => BannerText {
+                    text: app_base::ui_locale::tr("auth.banner.sign_in_org").replace("%{org}", org),
+                    detail: None,
+                    action: None,
+                },
+                None => text("auth.banner.sign_in"),
+            };
             // Windows signs in through the embedded view. The managed window exists
             // only on Linux and macOS, so other platforms get no button.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -187,9 +199,12 @@ impl AppState {
     }
 
     pub fn connection_banner_text(&self) -> Option<BannerText> {
+        let guest_org = (!self.shown.is_home())
+            .then(|| self.org_name(&self.shown))
+            .flatten();
         self.connection_banner
             .visible()
-            .map(|kind| banner_text(kind, self.shown().last_sync))
+            .map(|kind| banner_text(kind, self.shown().last_sync, guest_org.as_deref()))
     }
 
     pub fn retry_live(&mut self) {
@@ -311,20 +326,41 @@ mod tests {
     }
 
     #[test]
+    fn the_sign_in_banner_of_a_guest_org_names_the_org() {
+        let guest = banner_text(BannerKind::SignIn, None, Some("Northwind"));
+        assert!(guest.text.contains("Northwind"));
+        assert_ne!(guest.text, banner_text(BannerKind::SignIn, None, None).text);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(guest.action.is_some());
+    }
+
+    #[test]
     fn the_offline_banner_names_the_last_sync() {
-        let text = banner_text(BannerKind::Offline, Some(Utc::now()));
+        let text = banner_text(BannerKind::Offline, Some(Utc::now()), None);
         assert!(text.detail.is_some());
-        assert!(banner_text(BannerKind::Offline, None).detail.is_none());
         assert!(
-            banner_text(BannerKind::LiveUnavailable, None)
+            banner_text(BannerKind::Offline, None, None)
+                .detail
+                .is_none()
+        );
+        assert!(
+            banner_text(BannerKind::LiveUnavailable, None, None)
                 .action
                 .is_some()
         );
-        assert!(banner_text(BannerKind::Reconnecting, None).action.is_some());
+        assert!(
+            banner_text(BannerKind::Reconnecting, None, None)
+                .action
+                .is_some()
+        );
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        assert!(banner_text(BannerKind::SignIn, None).action.is_some());
+        assert!(banner_text(BannerKind::SignIn, None, None).action.is_some());
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        assert!(banner_text(BannerKind::SignIn, None).action.is_none());
-        assert!(banner_text(BannerKind::Offline, None).action.is_none());
+        assert!(banner_text(BannerKind::SignIn, None, None).action.is_none());
+        assert!(
+            banner_text(BannerKind::Offline, None, None)
+                .action
+                .is_none()
+        );
     }
 }

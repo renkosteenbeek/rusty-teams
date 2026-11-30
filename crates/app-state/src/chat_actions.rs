@@ -380,7 +380,10 @@ impl AppState {
             event,
         );
         let _ = store.upsert_messages(std::slice::from_ref(&record));
-        cx.emit(crate::app_state::AppEvent::Messages(chat_id.to_owned()));
+        cx.emit(crate::app_state::AppEvent::Messages(
+            key.clone(),
+            chat_id.to_owned(),
+        ));
         cx.notify();
     }
 

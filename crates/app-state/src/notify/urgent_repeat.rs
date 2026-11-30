@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 
 use super::rules::Incoming;
+use crate::scope::ScopeKey;
 
 pub const REPEAT_INTERVAL_MINUTES: i64 = 2;
 pub const REPEAT_WINDOW_MINUTES: i64 = 20;
@@ -20,7 +21,8 @@ pub struct UrgentRepeats {
 impl UrgentRepeats {
     pub fn track(&mut self, incoming: &Incoming, now: DateTime<Utc>) {
         let already_tracked = self.pending.iter().any(|pending| {
-            pending.incoming.conversation_id == incoming.conversation_id
+            pending.incoming.scope == incoming.scope
+                && pending.incoming.conversation_id == incoming.conversation_id
                 && pending.incoming.message_id == incoming.message_id
         });
         if !incoming.is_urgent() || already_tracked || expired(incoming.created_at, now) {
@@ -32,14 +34,15 @@ impl UrgentRepeats {
         });
     }
 
-    pub fn stop_conversation(&mut self, conversation_id: &str) {
-        self.pending
-            .retain(|pending| pending.incoming.conversation_id != conversation_id);
+    pub fn stop_conversation(&mut self, scope: &ScopeKey, conversation_id: &str) {
+        self.pending.retain(|pending| {
+            pending.incoming.scope != *scope || pending.incoming.conversation_id != conversation_id
+        });
     }
 
-    pub fn stop_read(&mut self, read_until: impl Fn(&str) -> Option<DateTime<Utc>>) {
+    pub fn stop_read(&mut self, read_until: impl Fn(&ScopeKey, &str) -> Option<DateTime<Utc>>) {
         self.pending.retain(|pending| {
-            read_until(&pending.incoming.conversation_id)
+            read_until(&pending.incoming.scope, &pending.incoming.conversation_id)
                 .is_none_or(|read_at| read_at < pending.incoming.created_at)
         });
     }
@@ -93,8 +96,13 @@ mod tests {
         sent_at() + Duration::minutes(count)
     }
 
+    fn home() -> ScopeKey {
+        ScopeKey::home(crate::scope::AccountId::PRIMARY)
+    }
+
     fn incoming(importance: MessageImportance) -> Incoming {
         Incoming {
+            scope: home(),
             conversation_id: "chat".into(),
             message_id: "m1".into(),
             kind: ChatKind::Direct,
@@ -157,7 +165,12 @@ mod tests {
     #[test]
     fn opening_the_chat_stops_the_repeats() {
         let mut repeats = tracked();
-        repeats.stop_conversation("chat");
+        repeats.stop_conversation(
+            &ScopeKey::guest(crate::scope::AccountId::PRIMARY, "x"),
+            "chat",
+        );
+        assert!(!repeats.is_empty());
+        repeats.stop_conversation(&home(), "chat");
         assert!(repeats.due(minutes(2)).is_empty());
         assert!(repeats.is_empty());
     }
@@ -165,9 +178,9 @@ mod tests {
     #[test]
     fn reading_on_another_device_stops_the_repeats() {
         let mut repeats = tracked();
-        repeats.stop_read(|_| Some(minutes(-1)));
+        repeats.stop_read(|_, _| Some(minutes(-1)));
         assert!(!repeats.is_empty());
-        repeats.stop_read(|_| Some(sent_at()));
+        repeats.stop_read(|_, _| Some(sent_at()));
         assert!(repeats.is_empty());
     }
 

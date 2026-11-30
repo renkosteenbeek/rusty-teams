@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded
 date: 2026-11-15
+superseded-by: 0026-every-org-live-switch-in-place.md
 ---
 
 # ADR 0017: Guest orgs, one org per window, switch by restart

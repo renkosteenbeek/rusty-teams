@@ -310,7 +310,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.refresh_local_previews(key, cx);
-        cx.emit(AppEvent::Outbox(conversation_id));
+        cx.emit(AppEvent::Outbox(key.clone(), conversation_id));
     }
 }
 

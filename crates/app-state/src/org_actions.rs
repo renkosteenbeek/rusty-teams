@@ -1,118 +1,545 @@
-use app_base::orgs::{OPEN_CONVERSATION_FLAG, Org, Orgs};
+use app_base::orgs::{Org, Orgs, scope_keys};
 use gpui_kit::Context;
+use url::Url;
 
-use crate::app_state::AppState;
+use crate::app_state::{AppEvent, AppState, Selection, selection_for};
+use crate::backend::ConnectionState;
+use crate::scope::{AccountId, Scope, ScopeKey};
+use crate::sidebar_model::unread_chat_count;
+
+const LINK_HOSTS: [&str; 2] = ["teams.microsoft.com", "teams.cloud.microsoft"];
+const LINK_KINDS: [&str; 3] = ["chat", "message", "channel"];
+
+/// One organization in the account menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgRow {
+    pub key: ScopeKey,
+    pub name: String,
+    pub guest: bool,
+    pub shown: bool,
+    /// Chats with unread messages in an org the window does not show.
+    pub unread: usize,
+    pub needs_sign_in: bool,
+}
+
+/// A Teams link to a chat, channel or message, with the tenant it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsLink {
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+    pub tenant: Option<String>,
+}
+
+impl std::str::FromStr for TeamsLink {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let url = Url::parse(raw.trim()).map_err(|_| ())?;
+        let known_host = match url.scheme() {
+            "msteams" => url.host().is_none(),
+            "https" => url
+                .host_str()
+                .is_some_and(|host| LINK_HOSTS.contains(&host)),
+            _ => false,
+        };
+        if !known_host {
+            return Err(());
+        }
+        let segments: Vec<String> = url
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .map(|segment| {
+                percent_encoding::percent_decode_str(segment)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let [l, kind, conversation_id, rest @ ..] = segments.as_slice() else {
+            return Err(());
+        };
+        if l != "l" || !LINK_KINDS.contains(&kind.as_str()) || conversation_id.is_empty() {
+            return Err(());
+        }
+        let message_id = match kind.as_str() {
+            "message" => rest.first().filter(|id| !id.is_empty()).cloned(),
+            _ => None,
+        };
+        Ok(TeamsLink {
+            conversation_id: conversation_id.clone(),
+            message_id,
+            tenant: link_tenant(&url),
+        })
+    }
+}
+
+/// `tenantId` of the query, else `Tid` of the `context` JSON that meeting and chat links carry.
+fn link_tenant(url: &Url) -> Option<String> {
+    let mut context_tenant = None;
+    for (name, value) in url.query_pairs() {
+        match name.as_ref() {
+            "tenantId" if !value.is_empty() => return Some(value.to_ascii_lowercase()),
+            "context" => {
+                context_tenant = serde_json::from_str::<serde_json::Value>(&value)
+                    .ok()
+                    .and_then(|context| context["Tid"].as_str().map(str::to_ascii_lowercase))
+                    .filter(|tenant| !tenant.is_empty());
+            }
+            _ => {}
+        }
+    }
+    context_tenant
+}
 
 impl AppState {
-    pub(crate) fn take_org_list(&mut self, list: Vec<Org>) {
-        if self.orgs.list == list {
+    /// Takes an account's org list and opens a scope for every org that has none yet.
+    pub(crate) fn take_org_list(
+        &mut self,
+        account: AccountId,
+        list: Vec<Org>,
+        cx: &mut Context<Self>,
+    ) {
+        let keys = scope_keys(account, &list);
+        if account == AccountId::PRIMARY && self.orgs.list != list {
+            self.orgs.replace_list(list);
+            self.save_orgs();
+        }
+        self.open_scopes(&keys);
+        cx.emit(AppEvent::Sidebar);
+        cx.notify();
+    }
+
+    /// Opens the scopes of the orgs saved from the last run, so the menu and the shown org are
+    /// there before the backend lists them again.
+    pub fn adopt_orgs(&mut self, orgs: Orgs) {
+        let shown = orgs.shown(AccountId::PRIMARY);
+        let keys = scope_keys(AccountId::PRIMARY, &orgs.list);
+        self.orgs = orgs;
+        self.open_scopes(&keys);
+        if self.scope(&shown).is_some() {
+            self.shown = shown;
+        }
+    }
+
+    /// Opens a scope for each of `keys` not open yet, from its cache, and keeps the scopes of an
+    /// account in the order of `keys`.
+    fn open_scopes(&mut self, keys: &[ScopeKey]) {
+        for key in keys {
+            if self.scope(key).is_some() {
+                continue;
+            }
+            match self.stores.open(key) {
+                Ok(store) => self.scopes.push(Scope::open(key.clone(), store, self.mode)),
+                Err(error) => {
+                    crate::diagnostics::record(format!("orgs: cache of an org not opened: {error}"))
+                }
+            }
+        }
+        self.scopes.sort_by_key(|scope| {
+            (
+                scope.key.account,
+                keys.iter()
+                    .position(|key| *key == scope.key)
+                    .unwrap_or(usize::MAX),
+            )
+        });
+    }
+
+    /// Shows `key` in the window in place: its chat list, its last open chat and its connection.
+    pub fn show_scope(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        if self.shown == *key {
             return;
         }
-        self.orgs.replace_list(list);
-        self.save_orgs(&self.orgs);
+        let Some(last_target) = self.scope(key).map(|scope| scope.last_target.clone()) else {
+            return;
+        };
+        self.shown = key.clone();
+        if key.account == AccountId::PRIMARY {
+            self.orgs.show(key);
+            self.save_orgs();
+        }
+        if let Some(backend) = &self.shown_to_backend {
+            let _ = backend.send(key.clone());
+        }
+        self.quick_view = None;
+        self.manage_team = None;
+        self.new_chat = false;
+        match last_target {
+            Some(target) => self.select(
+                Selection {
+                    scope: key.clone(),
+                    target,
+                },
+                cx,
+            ),
+            None => {
+                self.selection = None;
+                cx.emit(AppEvent::Selection);
+            }
+        }
+        self.refresh_connection_banner(cx);
+        for event in [
+            AppEvent::Sidebar,
+            AppEvent::Directory,
+            AppEvent::Activity,
+            AppEvent::ChatSettings,
+            AppEvent::Status,
+        ] {
+            cx.emit(event);
+        }
+        cx.notify();
     }
 
     /// A guest org has no calendar for the account, like in Teams.
     pub fn calendar_available(&self) -> bool {
-        self.orgs.active_guest().is_none()
+        self.shown.is_home()
     }
 
-    /// Orgs to offer in the account menu; a single org needs no switcher, like Teams.
-    pub fn switchable_orgs(&self) -> &[Org] {
-        if self.orgs.list.len() > 1 {
-            &self.orgs.list
-        } else {
-            &[]
+    /// The orgs of the account menu; a single org needs no switcher, like Teams.
+    pub fn org_rows(&self) -> Vec<OrgRow> {
+        if self.orgs.list.len() < 2 {
+            return Vec::new();
         }
+        self.orgs
+            .list
+            .iter()
+            .filter_map(|org| {
+                let key = org.scope_key(AccountId::PRIMARY)?;
+                let scope = self.scope(&key);
+                let shown = key == self.shown;
+                Some(OrgRow {
+                    unread: scope
+                        .filter(|_| !shown)
+                        .map_or(0, |scope| unread_chat_count(&scope.sidebar.chats) as usize),
+                    needs_sign_in: scope
+                        .is_some_and(|scope| scope.connection == ConnectionState::LoginRequired),
+                    name: org.name.clone(),
+                    guest: org.guest,
+                    shown,
+                    key,
+                })
+            })
+            .collect()
     }
 
-    /// Chats with new messages in `org` since this window opened; zero for the open org.
-    pub fn org_unread_count(&self, org: &Org) -> usize {
-        self.org_unread.get(&org.id).map_or(0, |chats| chats.len())
+    /// The name of the org of `key`, for toasts from an org the window does not show.
+    pub fn org_name(&self, key: &ScopeKey) -> Option<String> {
+        self.listed_org(key).map(|org| org.name.clone())
     }
 
-    /// Restarts the app on `org`: its own cache opens at once and the backend signs in to its tenant.
-    /// `open_conversation` opens that chat once the org has loaded.
-    pub fn switch_org(
+    /// The open scope of `tenant`; the shown scope when no open scope has it.
+    pub fn scope_for_tenant(&self, tenant: &str) -> ScopeKey {
+        self.scopes
+            .iter()
+            .map(|scope| &scope.key)
+            .find(|key| match key.tenant_id() {
+                Some(id) => id.eq_ignore_ascii_case(tenant),
+                None => self
+                    .listed_org(key)
+                    .is_some_and(|org| org.id.eq_ignore_ascii_case(tenant)),
+            })
+            .cloned()
+            .unwrap_or_else(|| self.shown.clone())
+    }
+
+    fn listed_org(&self, key: &ScopeKey) -> Option<&Org> {
+        (key.account == AccountId::PRIMARY)
+            .then(|| self.orgs.org_of(key))
+            .flatten()
+    }
+
+    /// Opens the chat, channel or message of `link` in the scope of its tenant. False while that
+    /// scope does not know the conversation yet.
+    pub fn open_teams_link(&mut self, link: &TeamsLink, cx: &mut Context<Self>) -> bool {
+        let key = match &link.tenant {
+            Some(tenant) => self.scope_for_tenant(tenant),
+            None => self.shown.clone(),
+        };
+        self.open_in_scope(&key, &link.conversation_id, link.message_id.clone(), cx)
+    }
+
+    /// Shows `key` and opens its chat or channel `conversation_id`, at `message_id` when given,
+    /// as a click on a toast does. False while the scope does not know the conversation.
+    pub fn open_in_scope(
         &mut self,
-        org: &Org,
-        open_conversation: Option<&str>,
+        key: &ScopeKey,
+        conversation_id: &str,
+        message_id: Option<String>,
         cx: &mut Context<Self>,
-    ) {
-        if self.orgs.is_active(org) {
-            return;
+    ) -> bool {
+        let Some(selection) = self
+            .scope(key)
+            .and_then(|scope| selection_for(scope, conversation_id))
+        else {
+            return false;
+        };
+        self.show_scope(key, cx);
+        match message_id {
+            Some(message_id) => self.jump_to_message(selection, message_id, cx),
+            None => self.select(selection, cx),
         }
-        let mut next = self.orgs.clone();
-        next.activate(org);
-        if !self.save_orgs(&next) {
-            return;
-        }
-        self.orgs = next;
-        match std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .args(restart_arguments(
-                    std::env::args_os().skip(1),
-                    open_conversation,
-                ))
-                .env(
-                    app_base::updater::RELAUNCH_ENV,
-                    std::process::id().to_string(),
-                )
-                .spawn()
-        }) {
-            Ok(_) => cx.quit(),
-            Err(error) => {
-                crate::diagnostics::record(format!("orgs: restart for the switch failed: {error}"))
-            }
-        }
+        true
     }
 
-    fn save_orgs(&self, orgs: &Orgs) -> bool {
-        if self.mode.demo {
-            return false;
-        }
-        let saved = Orgs::path().map(|path| orgs.save(&path));
-        if let Some(Err(error)) = &saved {
+    fn save_orgs(&self) {
+        if let Some(Err(error)) = self.orgs_file.as_ref().map(|path| self.orgs.save(path)) {
             crate::diagnostics::record(format!(
                 "orgs: {} not saved: {error}",
                 app_base::orgs::ORGS_FILE
             ));
         }
-        matches!(saved, Some(Ok(())))
     }
-}
-
-/// The process's own flags without an earlier open target, plus the chat to open now.
-fn restart_arguments(
-    current: impl Iterator<Item = std::ffi::OsString>,
-    open_conversation: Option<&str>,
-) -> Vec<std::ffi::OsString> {
-    let mut arguments = Vec::new();
-    let mut current = current;
-    while let Some(argument) = current.next() {
-        if argument == OPEN_CONVERSATION_FLAG {
-            current.next();
-            continue;
-        }
-        arguments.push(argument);
-    }
-    if let Some(conversation_id) = open_conversation {
-        arguments.push(OPEN_CONVERSATION_FLAG.into());
-        arguments.push(conversation_id.into());
-    }
-    arguments
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::{ChatRecord, Store};
+
     use super::*;
+    use crate::app_state::Mode;
+    use crate::backend::{BackendEvent, ScopeEvent};
+    use crate::store_set::StoreSet;
+
+    const GUEST: &str = "bbbb-0002";
+
+    fn org(id: &str, name: &str, guest: bool) -> Org {
+        Org {
+            id: id.into(),
+            name: name.into(),
+            guest,
+        }
+    }
+
+    fn home() -> ScopeKey {
+        ScopeKey::home(AccountId::PRIMARY)
+    }
+
+    fn guest() -> ScopeKey {
+        ScopeKey::guest(AccountId::PRIMARY, GUEST)
+    }
+
+    fn chat(id: &str, unread: bool) -> ChatRecord {
+        ChatRecord {
+            id: id.into(),
+            kind: "group".into(),
+            title: id.into(),
+            unread,
+            ..Default::default()
+        }
+    }
+
+    fn app(cx: &mut TestAppContext) -> gpui_kit::Entity<AppState> {
+        cx.update(gpui_kit::init);
+        let stores = Arc::new(StoreSet::in_memory());
+        let home_store = stores.open(&home()).unwrap();
+        home_store
+            .upsert_chats(&[chat("home-chat", false), chat("48:notes", false)])
+            .unwrap();
+        stores
+            .open(&guest())
+            .unwrap()
+            .upsert_chats(&[chat("guest-chat", true), chat("48:notes", true)])
+            .unwrap();
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(
+                    Scope::open(home(), home_store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                );
+                state.stores = stores;
+                state
+            })
+        })
+    }
+
+    fn take_list(app: &gpui_kit::Entity<AppState>, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(
+                    BackendEvent::Orgs(
+                        AccountId::PRIMARY,
+                        vec![
+                            org(GUEST, "Northwind", true),
+                            org("aaaa-0001", "Contoso", false),
+                            org("../x", "Unsafe", true),
+                        ],
+                    ),
+                    cx,
+                )
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_org_list_opens_a_scope_per_org_home_first(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        cx.update(|cx| {
+            let state = app.read(cx);
+            let keys: Vec<ScopeKey> = state.scopes.iter().map(|scope| scope.key.clone()).collect();
+            assert_eq!(keys, vec![home(), guest()]);
+            assert_eq!(state.shown, home());
+            assert_eq!(
+                state.scope(&guest()).unwrap().sidebar.chats.len(),
+                2,
+                "the guest scope reads its own cache"
+            );
+        });
+        take_list(&app, cx);
+        assert_eq!(cx.update(|cx| app.read(cx).scopes.len()), 2);
+    }
+
+    #[gpui_kit::test]
+    fn showing_an_org_restores_its_last_selection(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        let directory = tempfile::tempdir().unwrap();
+        let orgs_file = directory.path().join(app_base::orgs::ORGS_FILE);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.orgs_file = Some(orgs_file.clone());
+                state.select(Selection::chat(home(), "home-chat"), cx);
+                state.show_scope(&guest(), cx);
+                assert_eq!(state.shown, guest());
+                assert_eq!(state.selection, None);
+                state.select(Selection::chat(guest(), "guest-chat"), cx);
+                state.show_scope(&home(), cx);
+                assert_eq!(state.selection, Some(Selection::chat(home(), "home-chat")));
+                state.show_scope(&guest(), cx);
+                assert_eq!(
+                    state.selection,
+                    Some(Selection::chat(guest(), "guest-chat"))
+                );
+                assert_eq!(state.orgs.active.as_deref(), Some(GUEST));
+                assert!(!state.calendar_available());
+            })
+        });
+        assert_eq!(
+            Orgs::load(&orgs_file).shown(AccountId::PRIMARY),
+            guest(),
+            "a restart opens the org shown last"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn menu_rows_count_unread_chats_of_other_orgs_and_name_sign_in(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(
+                    BackendEvent::Scope(
+                        guest(),
+                        ScopeEvent::Connection(ConnectionState::LoginRequired),
+                    ),
+                    cx,
+                );
+                let rows = state.org_rows();
+                assert_eq!(rows.len(), 2);
+                let northwind = rows.iter().find(|row| row.key == guest()).unwrap();
+                assert_eq!(northwind.unread, 2);
+                assert!(northwind.needs_sign_in && northwind.guest && !northwind.shown);
+                let contoso = rows.iter().find(|row| row.key == home()).unwrap();
+                assert!(contoso.shown && !contoso.needs_sign_in);
+                state.show_scope(&guest(), cx);
+                let rows = state.org_rows();
+                assert_eq!(
+                    rows.iter().find(|row| row.key == guest()).unwrap().unread,
+                    0
+                );
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_toast_click_shows_its_scope_and_selects_its_chat(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.select(Selection::chat(home(), "48:notes"), cx);
+                assert!(state.open_in_scope(&guest(), "48:notes", None, cx));
+                assert_eq!(state.shown, guest());
+                assert_eq!(state.selection, Some(Selection::chat(guest(), "48:notes")));
+                assert!(state.open_in_scope(&home(), "home-chat", Some("m1".into()), cx));
+                assert_eq!(state.shown, home());
+                assert_eq!(state.selection, Some(Selection::chat(home(), "home-chat")));
+                assert_eq!(
+                    state.shown().pending_jump,
+                    Some(("home-chat".to_owned(), "m1".to_owned()))
+                );
+                assert!(!state.open_in_scope(&guest(), "home-chat", None, cx));
+                assert_eq!(state.shown, home());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_link_opens_in_the_scope_of_its_tenant(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        let link: TeamsLink = format!(
+            "https://teams.microsoft.com/l/chat/48%3Anotes/conversations?tenantId={}",
+            GUEST.to_uppercase()
+        )
+        .parse()
+        .unwrap();
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                assert!(state.open_teams_link(&link, cx));
+                assert_eq!(state.shown, guest());
+                assert_eq!(state.selection, Some(Selection::chat(guest(), "48:notes")));
+                let elsewhere = TeamsLink {
+                    tenant: Some("cccc-0003".into()),
+                    ..link.clone()
+                };
+                assert_eq!(state.scope_for_tenant("cccc-0003"), guest());
+                assert_eq!(state.scope_for_tenant("AAAA-0001"), home());
+                assert!(state.open_teams_link(&elsewhere, cx));
+                assert_eq!(state.shown, guest());
+            })
+        });
+    }
 
     #[test]
-    fn a_restart_keeps_the_flags_and_replaces_the_open_target() {
-        let current = ["--endpoint", "x", OPEN_CONVERSATION_FLAG, "19:old"].map(Into::into);
+    fn teams_links_name_their_conversation_message_and_tenant() {
+        let chat: TeamsLink =
+            "https://teams.microsoft.com/l/chat/19:abc@thread.v2/conversations?context=%7B%22contextType%22%3A%22chat%22%7D"
+                .parse()
+                .unwrap();
         assert_eq!(
-            restart_arguments(current.into_iter(), Some("19:new")),
-            ["--endpoint", "x", OPEN_CONVERSATION_FLAG, "19:new"].map(std::ffi::OsString::from)
+            chat,
+            TeamsLink {
+                conversation_id: "19:abc@thread.v2".into(),
+                message_id: None,
+                tenant: None,
+            }
         );
+        let message: TeamsLink = "https://teams.cloud.microsoft/l/message/19%3Achan%40thread.tacv2/1791368000555?tenantId=Tenant-1&groupId=g"
+            .parse()
+            .unwrap();
+        assert_eq!(message.conversation_id, "19:chan@thread.tacv2");
+        assert_eq!(message.message_id.as_deref(), Some("1791368000555"));
+        assert_eq!(message.tenant.as_deref(), Some("tenant-1"));
+        let context: TeamsLink = "msteams:/l/chat/0/0?context=%7B%22Tid%22%3A%22T-2%22%7D"
+            .parse()
+            .unwrap();
+        assert_eq!(context.tenant.as_deref(), Some("t-2"));
+        assert!(
+            "https://example.com/l/chat/1/x"
+                .parse::<TeamsLink>()
+                .is_err()
+        );
+        assert!(
+            "https://teams.microsoft.com/l/meetup-join/x/0"
+                .parse::<TeamsLink>()
+                .is_err()
+        );
+        assert!("3".parse::<TeamsLink>().is_err());
     }
 }

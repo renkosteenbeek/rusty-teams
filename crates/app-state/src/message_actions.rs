@@ -256,7 +256,7 @@ impl AppState {
             return;
         };
         scope.pins.insert(chat_id.to_owned(), pins);
-        cx.emit(AppEvent::Pins(chat_id.to_owned()));
+        cx.emit(AppEvent::Pins(key.clone(), chat_id.to_owned()));
         cx.notify();
     }
 
@@ -479,7 +479,7 @@ impl AppState {
         let _ = scope.store.upsert_chats(&[chat]);
         let _ = scope.store.upsert_messages(&[record]);
         self.reload_sidebar(&target.scope, cx);
-        cx.emit(AppEvent::Messages(chat_id.to_owned()));
+        cx.emit(AppEvent::Messages(target.scope.clone(), chat_id.to_owned()));
     }
 
     pub fn mark_unread_from_message(

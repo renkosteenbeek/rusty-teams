@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,6 +18,7 @@ use crate::message_actions::ForwardSource;
 use crate::notice::Notice;
 use crate::profile_state::ProfileRequest;
 use crate::scope::{AccountId, Scope, ScopeKey};
+use crate::store_set::StoreSet;
 
 const RECENT_MESSAGES_FOR_TYPING: usize = 5;
 
@@ -107,18 +108,18 @@ pub enum AppEvent {
     Sidebar,
     Activity,
     Selection,
-    Messages(String),
+    Messages(ScopeKey, String),
     Images(Vec<String>),
     Jump,
     Status,
     Directory,
-    Cards(String),
+    Cards(ScopeKey, String),
     TaskDialog,
     Typing,
     LocalPreviews,
-    Outbox(String),
+    Outbox(ScopeKey, String),
     Scheduled,
-    Pins(String),
+    Pins(ScopeKey, String),
     Saved,
     CallHistory,
     Translation,
@@ -139,11 +140,10 @@ pub enum AppEvent {
     SoundSettings,
     ChatSettings,
     FollowedStatus {
+        scope: ScopeKey,
         user_id: String,
         text: &'static str,
     },
-    /// A new message in an org that is not open in this window.
-    OrgMessage(crate::org_watch::OrgMessage),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -158,6 +158,9 @@ pub struct AppState {
     pub scopes: Vec<Scope>,
     /// The scope the window shows.
     pub shown: ScopeKey,
+    /// Tells the backend which scope the window shows, for the presence of guest orgs.
+    pub shown_to_backend: Option<tokio::sync::watch::Sender<ScopeKey>>,
+    pub stores: Arc<StoreSet>,
     pub settings: Arc<Store>,
     pub selection: Option<Selection>,
     pub new_chat: bool,
@@ -166,10 +169,10 @@ pub struct AppState {
     pub mode: Mode,
     pub expanded_lists: HashSet<String>,
     pub start_on_channels: bool,
-    /// The account's organizations and the one this window shows.
+    /// The primary account's organizations and the one this window shows.
     pub orgs: app_base::orgs::Orgs,
-    /// Chats with new messages per org that is not open, for the account menu badge.
-    pub org_unread: HashMap<String, HashSet<String>>,
+    /// Where `orgs` is saved; `None` keeps it in memory, as in the demo and in tests.
+    pub orgs_file: Option<std::path::PathBuf>,
     pub task_dialog: Option<TaskDialogState>,
     pub notice: Option<Notice>,
     pub connection_banner: crate::connection_banner::BannerTiming,
@@ -297,6 +300,8 @@ impl AppState {
         let regional_prefs = crate::regional_format::load_regional_prefs(&settings);
         let mut state = AppState {
             shown: scope.key.clone(),
+            shown_to_backend: None,
+            stores: Arc::new(StoreSet::in_memory()),
             scopes: vec![scope],
             settings,
             selection: None,
@@ -307,7 +312,7 @@ impl AppState {
             expanded_lists: HashSet::new(),
             start_on_channels: false,
             orgs: app_base::orgs::Orgs::default(),
-            org_unread: HashMap::new(),
+            orgs_file: None,
             task_dialog: None,
             notice: None,
             connection_banner: Default::default(),
@@ -996,10 +1001,11 @@ impl AppState {
         }
         let key = selection.scope.clone();
         let conversation_id = selection.conversation_id().to_owned();
-        self.selection = Some(selection);
         if let Some(scope) = self.scope_mut(&key) {
             scope.keep_unread = None;
+            scope.last_target = Some(selection.target.clone());
         }
+        self.selection = Some(selection);
         self.forward_selection = None;
         cx.emit(AppEvent::Selection);
         cx.notify();
@@ -1192,25 +1198,14 @@ impl AppState {
             }
             BackendEvent::CalendarNudge(nudge) => self.calendar_nudge = Some(nudge),
             BackendEvent::Ring(event) => self.on_engine_event(event, cx),
-            BackendEvent::Orgs(list) => {
-                self.take_org_list(list);
-                cx.notify();
-            }
-            BackendEvent::OrgMessage(message) => {
-                self.org_unread
-                    .entry(message.org.id.clone())
-                    .or_default()
-                    .insert(message.conversation_id.clone());
-                cx.emit(AppEvent::OrgMessage(message));
-                cx.notify();
-            }
+            BackendEvent::Orgs(account, list) => self.take_org_list(account, list, cx),
         }
         cx.notify();
     }
 
     fn apply_scope_event(&mut self, key: &ScopeKey, event: ScopeEvent, cx: &mut Context<Self>) {
         let demo = self.mode.demo;
-        let shown = *key == self.shown;
+        let primary = *key == ScopeKey::home(AccountId::PRIMARY);
         let Some(scope) = self.scope_mut(key) else {
             return;
         };
@@ -1230,7 +1225,7 @@ impl AppState {
             ScopeEvent::Engine(engine) => {
                 scope.engine = Some(engine.clone());
                 let waiting = scope.directory.waiting_presence_ids();
-                if shown {
+                if primary {
                     crate::agent_api::engine_ready(engine, cx);
                 }
                 self.run_pending_calendar_load(cx);
@@ -1255,7 +1250,7 @@ impl AppState {
             ) => {
                 self.clear_typists_who_sent(key, &conversation_id, cx);
                 self.refresh_language_stamps(key, &conversation_id, cx);
-                cx.emit(AppEvent::Messages(conversation_id));
+                cx.emit(AppEvent::Messages(key.clone(), conversation_id));
             }
             ScopeEvent::Core(CoreEvent::MessagesStoredLate {
                 conversation_id,
@@ -1338,7 +1333,9 @@ mod tests {
     };
     use teams_core::CoreEvent;
 
-    use super::{AppState, Mode, Selection, Target, chat_title, selection_for, selection_title};
+    use super::{
+        AppEvent, AppState, Mode, Selection, Target, chat_title, selection_for, selection_title,
+    };
     use crate::backend::{BackendEvent, ScopeEvent};
     use crate::data::Person;
     use store::Sidebar;
@@ -1506,6 +1503,76 @@ mod tests {
                 assert_eq!(state.shown().favorite_ids, vec!["c1".to_owned()]);
             })
         });
+    }
+
+    #[gpui_kit::test]
+    fn two_scopes_with_the_same_chat_id_stay_apart(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let guest = ScopeKey::guest(AccountId::PRIMARY, "ab-12");
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(
+                    Scope::open(
+                        home(),
+                        Arc::new(Store::open_in_memory().unwrap()),
+                        Mode::default(),
+                    ),
+                    settings,
+                    Mode::default(),
+                );
+                state.scopes.push(Scope::open(
+                    guest.clone(),
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    Mode::default(),
+                ));
+                state
+            })
+        });
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let seen = seen.clone();
+            cx.subscribe(&app, move |_, event: &AppEvent, _| {
+                if let AppEvent::Messages(key, conversation_id) = event {
+                    seen.borrow_mut()
+                        .push((key.clone(), conversation_id.clone()));
+                }
+            })
+            .detach();
+        });
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(
+                    BackendEvent::Scope(
+                        guest.clone(),
+                        ScopeEvent::Core(CoreEvent::MessagesChanged {
+                            conversation_id: "48:notes".into(),
+                        }),
+                    ),
+                    cx,
+                );
+                state.apply(
+                    BackendEvent::Scope(
+                        guest.clone(),
+                        ScopeEvent::Typing(TypingEvent {
+                            conversation_id: "48:notes".into(),
+                            user_id: "ada".into(),
+                            display_name: "Ada".into(),
+                            active: true,
+                            received_at: Utc::now(),
+                        }),
+                    ),
+                    cx,
+                );
+                assert!(state.shown().typing.names("48:notes").is_empty());
+                assert_eq!(
+                    state.scope(&guest).unwrap().typing.names("48:notes"),
+                    vec!["Ada".to_owned()]
+                );
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(*seen.borrow(), vec![(guest, "48:notes".to_owned())]);
     }
 
     #[gpui_kit::test]

@@ -1,21 +1,29 @@
 //! The organizations of the signed-in account and which one the window shows.
 //!
-//! Lives in its own file beside the caches, because it decides which cache to open.
-//! The home tenant keeps `cache.sqlite3`; a guest tenant gets `cache-<tenant id>.sqlite3`.
+//! Lives in its own file beside the caches, so a restart opens the org the window showed last.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::scope::{AccountId, ScopeKey};
+
 pub const ORGS_FILE: &str = "orgs.json";
-/// Start flag that opens one chat once its org has loaded, used when a toast of another org is clicked.
-pub const OPEN_CONVERSATION_FLAG: &str = "--open-conversation";
-const HOME_DATABASE: &str = "cache.sqlite3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Org {
     pub id: String,
     pub name: String,
     pub guest: bool,
+}
+
+impl Org {
+    /// The scope of this org for `account`; `None` for a guest id that is not a tenant id.
+    pub fn scope_key(&self, account: AccountId) -> Option<ScopeKey> {
+        if !self.guest {
+            return Some(ScopeKey::home(account));
+        }
+        is_tenant_id(&self.id).then(|| ScopeKey::guest(account, &self.id))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,43 +51,56 @@ impl Orgs {
         std::fs::write(path, bytes)
     }
 
-    /// The active org when it is a guest tenant, the only case that needs its own tokens and cache.
-    pub fn active_guest(&self) -> Option<&Org> {
-        let active = self.active.as_deref()?;
-        self.list
-            .iter()
-            .find(|org| org.guest && org.id == active && is_tenant_id(&org.id))
+    /// The scope the window shows: the active guest org when it is still listed, else home.
+    pub fn shown(&self, account: AccountId) -> ScopeKey {
+        self.active
+            .as_deref()
+            .and_then(|active| {
+                self.list
+                    .iter()
+                    .find(|org| org.guest && org.id.eq_ignore_ascii_case(active))
+            })
+            .and_then(|org| org.scope_key(account))
+            .unwrap_or_else(|| ScopeKey::home(account))
     }
 
-    pub fn is_active(&self, org: &Org) -> bool {
-        match self.active_guest() {
-            Some(active) => active.id == org.id,
-            None => !org.guest,
-        }
-    }
-
-    pub fn database_file(&self) -> String {
-        match self.active_guest() {
-            Some(org) => format!("cache-{}.sqlite3", org.id),
-            None => HOME_DATABASE.to_owned(),
+    /// The listed org of `key`, matched on the tenant id for a guest.
+    pub fn org_of(&self, key: &ScopeKey) -> Option<&Org> {
+        match key.tenant_id() {
+            Some(tenant) => self
+                .list
+                .iter()
+                .find(|org| org.guest && org.id.eq_ignore_ascii_case(tenant)),
+            None => self.list.iter().find(|org| !org.guest),
         }
     }
 
     /// Takes the account's current org list; an active org that is gone falls back to home.
     pub fn replace_list(&mut self, list: Vec<Org>) {
         self.list = list;
-        if self.active_guest().is_none() {
+        if self.shown(AccountId::PRIMARY).is_home() {
             self.active = None;
         }
     }
 
-    pub fn activate(&mut self, org: &Org) {
-        self.active = org.guest.then(|| org.id.clone());
+    pub fn show(&mut self, key: &ScopeKey) {
+        self.active = key.tenant_id().map(str::to_owned);
     }
 }
 
+/// The scopes of `list` for `account`, home first, then the guests in list order.
+pub fn scope_keys(account: AccountId, list: &[Org]) -> Vec<ScopeKey> {
+    let mut keys = vec![ScopeKey::home(account)];
+    keys.extend(
+        list.iter()
+            .filter(|org| org.guest)
+            .filter_map(|org| org.scope_key(account)),
+    );
+    keys
+}
+
 /// Tenant ids are GUIDs; anything else must not end up in a file name.
-fn is_tenant_id(id: &str) -> bool {
+pub fn is_tenant_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
@@ -99,17 +120,26 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_org_gets_its_own_cache_and_home_keeps_the_old_one() {
+    fn the_shown_org_is_the_active_guest_or_home() {
         let mut orgs = Orgs {
             active: None,
-            list: vec![org("aaaa-01", false), org("bbbb-02", true)],
+            list: vec![org("aaaa-01", false), org("BBBB-02", true)],
         };
-        assert_eq!(orgs.database_file(), "cache.sqlite3");
-        assert!(orgs.is_active(&orgs.list[0].clone()));
-        orgs.activate(&orgs.list[1].clone());
-        assert_eq!(orgs.database_file(), "cache-bbbb-02.sqlite3");
-        assert!(orgs.is_active(&orgs.list[1].clone()));
-        orgs.activate(&orgs.list[0].clone());
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let guest = ScopeKey::guest(AccountId::PRIMARY, "bbbb-02");
+        assert_eq!(orgs.shown(AccountId::PRIMARY), home);
+        orgs.show(&guest);
+        assert_eq!(orgs.active.as_deref(), Some("bbbb-02"));
+        assert_eq!(orgs.shown(AccountId::PRIMARY), guest);
+        assert_eq!(
+            orgs.org_of(&guest).map(|org| org.name.as_str()),
+            Some("BBBB-02")
+        );
+        assert_eq!(
+            orgs.org_of(&home).map(|org| org.name.as_str()),
+            Some("aaaa-01")
+        );
+        orgs.show(&home);
         assert_eq!(orgs.active, None);
     }
 
@@ -119,9 +149,27 @@ mod tests {
             active: Some("../evil".into()),
             list: vec![org("../evil", true)],
         };
-        assert_eq!(orgs.database_file(), "cache.sqlite3");
+        assert!(orgs.shown(AccountId::PRIMARY).is_home());
+        assert_eq!(scope_keys(AccountId::PRIMARY, &orgs.list).len(), 1);
         orgs.active = Some("bbbb-02".into());
         orgs.replace_list(vec![org("aaaa-01", false)]);
         assert_eq!(orgs.active, None);
+    }
+
+    #[test]
+    fn scope_keys_put_home_first_and_keep_the_guest_order() {
+        let list = vec![
+            org("cccc-03", true),
+            org("aaaa-01", false),
+            org("bbbb-02", true),
+        ];
+        assert_eq!(
+            scope_keys(AccountId(2), &list),
+            vec![
+                ScopeKey::home(AccountId(2)),
+                ScopeKey::guest(AccountId(2), "cccc-03"),
+                ScopeKey::guest(AccountId(2), "bbbb-02"),
+            ]
+        );
     }
 }

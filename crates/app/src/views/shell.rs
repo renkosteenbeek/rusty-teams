@@ -73,8 +73,18 @@ pub fn bind_keys(cx: &mut App) {
 pub enum OpenTarget {
     Chat(usize),
     Channel(usize),
-    /// A chat or channel by id; waits until a sync has brought it into the sidebar.
-    Conversation(String),
+    /// A Teams link; opens in the org of its tenant once a sync has brought it into the sidebar.
+    Link(crate::org_actions::TeamsLink),
+}
+
+impl OpenTarget {
+    /// The `--open` value: the index of a chat or a Teams link.
+    pub fn parse(value: &str) -> Option<OpenTarget> {
+        match value.parse() {
+            Ok(index) => Some(OpenTarget::Chat(index)),
+            Err(_) => value.parse().ok().map(OpenTarget::Link),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -610,12 +620,12 @@ impl AppShell {
     }
 
     fn apply_open_target(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = &self.open_target else {
+        let Some(target) = self.open_target.clone() else {
             return;
         };
         let scope = self.state.read(cx).shown();
         let sidebar = &scope.sidebar;
-        let selection = match target {
+        let selection = match &target {
             OpenTarget::Chat(index) => sidebar
                 .chats
                 .get(*index)
@@ -626,7 +636,15 @@ impl AppShell {
                 .flat_map(|team| team.channels.iter())
                 .nth(*index)
                 .map(|channel| Selection::channel(scope.key.clone(), channel.id.clone())),
-            OpenTarget::Conversation(id) => crate::app_state::selection_for(scope, id),
+            OpenTarget::Link(link) => {
+                if self
+                    .state
+                    .update(cx, |state, cx| state.open_teams_link(link, cx))
+                {
+                    self.open_target = None;
+                }
+                return;
+            }
         };
         if let Some(selection) = selection {
             self.open_target = None;
@@ -1159,7 +1177,10 @@ impl Render for AppShell {
                                     crate::browser_sign_in::BrowserSignInState::AwaitingSignIn
                                 );
                                 if signing_in {
-                                    crate::linux_browser::request_login_window(true);
+                                    crate::linux_browser::request_login_window(
+                                        state.shown.tenant_id(),
+                                        true,
+                                    );
                                     return;
                                 }
                             }

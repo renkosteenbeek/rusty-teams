@@ -208,7 +208,7 @@ fn side_chip(label: String, mention: bool) -> Div {
 impl ToastView {
     fn avatar(&self, model: &ToastModel, fill: Hsla, cx: &App) -> AnyElement {
         let center = self.center.read(cx);
-        let directory = center.directory(cx);
+        let directory = center.directory(&model.scope, cx);
         let sender = Face {
             user_id: model.sender_id.clone(),
             name: model.sender_name.clone(),
@@ -537,7 +537,7 @@ impl Render for ToastView {
                         .child(self.avatar(&model, fill, cx))
                         .child(self.body(&model, &text, hovered)),
                 )
-                .when(!model.status_change && model.org.is_none(), |content| {
+                .when(!model.status_change, |content| {
                     content.child(self.action_row(mention, cx))
                 }),
         };
