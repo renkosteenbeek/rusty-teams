@@ -22,6 +22,11 @@ const REFRESH_DELAY_AFTER_CALL: std::time::Duration = std::time::Duration::from_
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRow {
     pub key: String,
+    /// The org whose call history holds the call; calling back and its chat go through it.
+    pub scope: ScopeKey,
+    /// The org's name where the page merges the history of several accounts.
+    pub org: Option<String>,
+    pub started_at: DateTime<Utc>,
     pub title: String,
     pub subline: String,
     pub time_label: String,
@@ -76,12 +81,21 @@ fn known_names(chats: &[ChatRecord]) -> HashMap<&str, &str> {
         .collect()
 }
 
+/// The call history of one org on the Calls page.
+pub struct CallSource<'a> {
+    pub scope: ScopeKey,
+    pub org: Option<String>,
+    pub history: &'a [CallLogEntry],
+    pub chats: &'a [ChatRecord],
+}
+
 pub fn call_rows<'a>(
+    source: &CallSource<'_>,
     entries: impl IntoIterator<Item = &'a CallLogEntry>,
-    chats: &[ChatRecord],
     now: DateTime<Utc>,
     offset: Zone,
 ) -> Vec<CallRow> {
+    let chats = source.chats;
     let names = known_names(chats);
     let chats_by_id: HashMap<&str, &ChatRecord> =
         chats.iter().map(|chat| (chat.id.as_str(), chat)).collect();
@@ -112,6 +126,9 @@ pub fn call_rows<'a>(
             };
             CallRow {
                 key: entry.call_id.clone(),
+                scope: source.scope.clone(),
+                org: source.org.clone(),
+                started_at: entry.started_at,
                 title,
                 subline: subline(entry),
                 time_label: format::list_time_label(entry.started_at, today, offset),
@@ -216,7 +233,8 @@ pub fn demo_call_log(now: DateTime<Utc>) -> Vec<CallLogEntry> {
 }
 
 impl AppState {
-    /// The scope of the Calls page: the shown one, the primary home in the All accounts view.
+    /// The scope of the Calls page's dial and speed dial: the shown one, the primary home in the
+    /// All accounts view.
     pub fn calls_scope(&self) -> ScopeKey {
         if self.view.is_all() {
             self.primary().key.clone()
@@ -225,11 +243,34 @@ impl AppState {
         }
     }
 
+    /// The orgs whose call history the Calls page shows: the shown one, or in the All accounts
+    /// view the home org of every account, where its calls are logged.
+    pub fn call_history_scopes(&self) -> Vec<ScopeKey> {
+        if !self.view.is_all() {
+            return vec![self.shown.clone()];
+        }
+        self.accounts
+            .list
+            .iter()
+            .map(|account| ScopeKey::home(account.id))
+            .filter(|key| self.scope(key).is_some())
+            .collect()
+    }
+
     pub fn refresh_call_history(&mut self, cx: &mut Context<Self>) {
-        let key = self.calls_scope();
+        for key in self.call_history_scopes() {
+            self.refresh_call_history_of(key, cx);
+        }
+    }
+
+    fn refresh_call_history_of(&mut self, key: ScopeKey, cx: &mut Context<Self>) {
         if self.mode.demo {
             if let Some(scope) = self.scope_mut(&key) {
-                scope.call_history = demo_call_log(Utc::now());
+                scope.call_history = if key.account.is_primary() {
+                    demo_call_log(Utc::now())
+                } else {
+                    Vec::new()
+                };
             }
             self.calls_list.invalidate();
             cx.emit(AppEvent::CallHistory);
@@ -272,31 +313,30 @@ impl AppState {
         .detach();
     }
 
-    pub fn one_on_one_chat_with(&self, user_id: &str) -> Option<String> {
-        self.scope(&self.calls_scope())?
-            .one_on_one_chat_with(user_id)
-    }
-
     fn chat_of_call_row(&self, row: &CallRow) -> Option<String> {
+        let scope = self.scope(&row.scope)?;
         match (&row.thread_id, &row.user_id) {
-            (Some(thread_id), _) => self
-                .scope(&self.calls_scope())?
+            (Some(thread_id), _) => scope
                 .sidebar
                 .chats
                 .iter()
                 .any(|chat| &chat.id == thread_id)
                 .then(|| thread_id.clone()),
-            (None, Some(user_id)) => self.one_on_one_chat_with(user_id),
+            (None, Some(user_id)) => scope.one_on_one_chat_with(user_id),
             (None, None) => None,
         }
     }
 
+    /// Calls the person of a history row back through the account whose history holds it.
     pub fn call_back_from_history(&mut self, row: &CallRow, cx: &mut Context<Self>) {
         let Some(user_id) = row.user_id.as_deref() else {
             return;
         };
-        match self.one_on_one_chat_with(user_id) {
-            Some(chat_id) => self.start_chat_call(&chat_id, cx),
+        let chat_id = self
+            .scope(&row.scope)
+            .and_then(|scope| scope.one_on_one_chat_with(user_id));
+        match chat_id {
+            Some(chat_id) => self.start_chat_call(&row.scope, &chat_id, cx),
             None => self.raise_notice(NO_CHAT_NOTICE.to_owned(), None, cx),
         }
     }
@@ -308,7 +348,7 @@ impl AppState {
             NO_CHAT_NOTICE
         };
         match self.chat_of_call_row(row) {
-            Some(chat_id) => self.select(Selection::chat(self.calls_scope(), chat_id), cx),
+            Some(chat_id) => self.select(Selection::chat(row.scope.clone(), chat_id), cx),
             None => self.raise_notice(notice.to_owned(), None, cx),
         }
     }
@@ -365,9 +405,15 @@ mod tests {
 
     fn rows(entries: &[CallLogEntry], chats: &[ChatRecord]) -> Vec<CallRow> {
         let now = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
-        call_rows(
-            entries,
+        let source = CallSource {
+            scope: ScopeKey::default(),
+            org: None,
+            history: entries,
             chats,
+        };
+        call_rows(
+            &source,
+            entries,
             now,
             chrono::FixedOffset::east_opt(0).unwrap().into(),
         )
@@ -465,5 +511,79 @@ mod tests {
                     && entry.outcome == CallOutcome::Accepted
                     && !entry.is_meeting)
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_all_view_merges_the_call_history_of_every_account(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+
+        use crate::app_state::Mode;
+        use crate::scope::{AccountId, Scope, View};
+
+        cx.update(gpui_kit::init);
+        let primary = ScopeKey::home(AccountId::PRIMARY);
+        let second = ScopeKey::home(AccountId(2));
+        let open = |key: &ScopeKey| {
+            let store = std::sync::Arc::new(store::Store::open_in_memory().unwrap());
+            Scope::open(key.clone(), store, Mode::default())
+        };
+        let settings = std::sync::Arc::new(store::Store::open_in_memory().unwrap());
+        let call = |id: &str, hours_ago: i64| CallLogEntry {
+            call_id: id.into(),
+            started_at: Utc::now() - Duration::hours(hours_ago),
+            ..entry(CallDirection::Outgoing, CallOutcome::Accepted, Some(60))
+        };
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(open(&primary), settings, Mode::default());
+                state.scopes.push(open(&second));
+                state
+                    .accounts
+                    .list
+                    .push(app_base::accounts::Account::new(AccountId(2), 9223));
+                state.scope_mut(&primary).unwrap().call_history = vec![call("a", 1), call("c", 3)];
+                state.scope_mut(&second).unwrap().call_history = vec![call("b", 2)];
+                state
+            })
+        });
+        let rows = |state: &AppState| -> Vec<(String, AccountId, bool)> {
+            state
+                .calls_list
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    crate::call::ListEntry::Call(row) => {
+                        Some((row.key.clone(), row.scope.account, row.org.is_some()))
+                    }
+                    crate::call::ListEntry::Empty(_) => None,
+                })
+                .collect()
+        };
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.rebuild_calls_list(cx);
+                assert_eq!(
+                    rows(state),
+                    [
+                        ("a".to_owned(), AccountId::PRIMARY, false),
+                        ("c".to_owned(), AccountId::PRIMARY, false),
+                    ]
+                );
+                state.view = View::All;
+                assert_eq!(
+                    state.call_history_scopes(),
+                    [primary.clone(), second.clone()]
+                );
+                state.rebuild_calls_list(cx);
+                assert_eq!(
+                    rows(state),
+                    [
+                        ("a".to_owned(), AccountId::PRIMARY, true),
+                        ("b".to_owned(), AccountId(2), true),
+                        ("c".to_owned(), AccountId::PRIMARY, true),
+                    ]
+                );
+            })
+        });
     }
 }

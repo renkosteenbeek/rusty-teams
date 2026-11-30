@@ -86,6 +86,7 @@
 - Single instance: a second start brings the window to the front
 - Several accounts and guest orgs: every org of every account (home and guest tenants) runs live with its own cache. The avatar menu lists the accounts with their orgs and unread counts and shows the picked one in place. Add account (Linux and macOS) signs a further work account in with a browser profile of its own. Messages from the other orgs show as toasts with quick reply
 - All accounts view: an extra beside the per-org view. The avatar menu's All accounts shows the chats, activity, teams and search of every org in one window, each row named with its org
+- Calls and presence per account: every account calls, rings and joins its chats' meetings through its own registration, one call at a time, and has its own status, set per account in the avatar menu
 
 ## Status
 

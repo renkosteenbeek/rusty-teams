@@ -71,8 +71,15 @@ fn call_row(
     let menu_row = row.clone();
     let can_call_back = !row.meeting && row.user_id.is_some();
     let can_add_to_speed_dial = can_call_back && !on_speed_dial;
+    let subline = match &row.org {
+        Some(org) => format!("{} \u{b7} {org}", row.subline),
+        None => row.subline.clone(),
+    };
     h_flex()
-        .id(SharedString::from(format!("call-{}", row.key)))
+        .id(SharedString::from(format!(
+            "call-{}-{}",
+            row.scope, row.key
+        )))
         .h(px(CALL_ROW_HEIGHT))
         .flex_none()
         .px(px(10.))
@@ -117,7 +124,7 @@ fn call_row(
                         } else {
                             theme::text_muted()
                         })
-                        .child(row.subline.clone()),
+                        .child(subline),
                 ),
         )
         .on_click(move |_, _, cx| {
@@ -161,8 +168,9 @@ fn call_row(
                                 let Some(user_id) = dial_row.user_id.as_deref() else {
                                     return;
                                 };
+                                let account = dial_row.scope.account;
                                 dial_state.update(cx, |state, cx| {
-                                    state.add_to_speed_dial(user_id, &dial_row.title, cx)
+                                    state.add_to_speed_dial(account, user_id, &dial_row.title, cx)
                                 });
                             }),
                     )
@@ -281,7 +289,8 @@ fn speed_dial_row(
                         .icon(menu_icon(IconName::Delete))
                         .on_click(move |_, _, cx| {
                             remove_state.update(cx, |state, cx| {
-                                state.remove_from_speed_dial(&remove_user_id, cx)
+                                let account = state.calls_scope().account;
+                                state.remove_from_speed_dial(account, &remove_user_id, cx)
                             });
                         }),
                 )
@@ -364,8 +373,9 @@ impl CallsPage {
     fn confirm_speed_dial_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = self.speed_dial_people.read(cx).chips().to_vec();
         self.app.update(cx, |state, cx| {
+            let account = state.calls_scope().account;
             for person in &picked {
-                state.add_to_speed_dial(&person.user_id, &person.name, cx);
+                state.add_to_speed_dial(account, &person.user_id, &person.name, cx);
             }
         });
         self.close_speed_dial_add(window, cx);
@@ -422,10 +432,12 @@ impl CallsPage {
 
     fn speed_dial_column(&self, cx: &mut Context<Self>) -> Div {
         let state = self.app.read(cx);
+        let key = state.calls_scope();
+        let directory = &state.scope(&key).unwrap_or_else(|| state.shown()).directory;
         let rows = state
-            .speed_dial
+            .speed_dial(key.account)
             .iter()
-            .map(|entry| speed_dial_row(&self.app, entry, &state.shown().directory))
+            .map(|entry| speed_dial_row(&self.app, entry, directory))
             .collect::<Vec<_>>();
         let body = if self.adding_speed_dial {
             div().p(px(PAGE_PADDING)).child(self.speed_dial_adder(cx))
@@ -547,8 +559,11 @@ impl CallsPage {
                     state.can_open_chat_of_call_row(row),
                     row.user_id
                         .as_deref()
-                        .is_some_and(|user_id| state.on_speed_dial(user_id)),
-                    &state.shown().directory,
+                        .is_some_and(|user_id| state.on_speed_dial(row.scope.account, user_id)),
+                    &state
+                        .scope(&row.scope)
+                        .unwrap_or_else(|| state.shown())
+                        .directory,
                 ),
             });
         }

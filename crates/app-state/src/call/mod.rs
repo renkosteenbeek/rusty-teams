@@ -32,7 +32,7 @@ pub use app_call_model::{
 };
 
 pub use actions::{
-    apply_sound_output, load_camera, load_camera_effects, load_input, load_output,
+    PendingAnswer, apply_sound_output, load_camera, load_camera_effects, load_input, load_output,
     load_share_sound, load_video_quality,
 };
 pub use agenda::{AgendaRow, fetch_window, join_available, response_label};
@@ -45,7 +45,7 @@ pub use caption_style::{CaptionPosition, CaptionSize};
 pub use demo::DemoScene;
 pub use features::TransferCandidate;
 pub use health::{HealthBanner, level_text, media_text, network_rows, transport_text};
-pub use history::CallRow;
+pub use history::{CallRow, CallSource};
 pub use launcher::CallLauncher;
 pub use list::{CALL_ROW_HEIGHT, CallsList, EMPTY_HEIGHT, HistoryFilter, ListEntry};
 pub use media::CallMedia;
@@ -63,7 +63,7 @@ pub use record_rights::{RecordBlock, RecordFeature};
 pub use recording_menu::{RecordAction, RecordingChip, record_actions, recording_chip};
 pub use reminder::{MeetingToasts, ReminderPhase, subtitle as meeting_subtitle};
 pub use report::load_enabled as load_report_enabled;
-pub use ring::{MissedCall, RingEntry, Rings};
+pub use ring::{MissedCall, RingEntry, RingKey, Rings};
 pub use schedule::{FormValues, Invitee, default_window, draft_from_form};
 pub use share_actions::ZoomStep;
 pub use share_view::{SHARE_MOTION_META_KEY, SHARE_STANDOUT_META_KEY, ShareStage, load_flag};

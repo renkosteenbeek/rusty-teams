@@ -8,7 +8,8 @@ use super::center::NotificationCenter;
 use super::layout::{AVATAR_GAP, TOAST_PADDING};
 use super::platform;
 use crate::app_state::AppState;
-use crate::call::RingEntry;
+use crate::call::{RingEntry, RingKey};
+use crate::scope::ScopeKey;
 use crate::theme;
 use crate::views::avatar::person_avatar;
 use crate::views::call_view::pulsing;
@@ -32,18 +33,18 @@ fn card_radius(window_transparent: bool) -> f32 {
 pub struct RingView {
     app: Entity<AppState>,
     center: Entity<NotificationCenter>,
-    ring_id: u64,
+    key: RingKey,
     _subscription: Subscription,
 }
 
 impl RingView {
-    pub fn new(center: Entity<NotificationCenter>, ring_id: u64, cx: &mut Context<Self>) -> Self {
+    pub fn new(center: Entity<NotificationCenter>, key: RingKey, cx: &mut Context<Self>) -> Self {
         let app = center.read(cx).app().clone();
         let subscription = cx.observe(&app, |_, _, cx| cx.notify());
         RingView {
             app,
             center,
-            ring_id,
+            key,
             _subscription: subscription,
         }
     }
@@ -76,8 +77,12 @@ pub(super) fn answer_button(
 }
 
 fn caller_avatar(state: &AppState, entry: &RingEntry) -> AnyElement {
+    let directory = &state
+        .scope(&ScopeKey::home(entry.account))
+        .unwrap_or_else(|| state.shown())
+        .directory;
     let avatar = person_avatar(
-        &state.shown().directory,
+        directory,
         entry.caller_user_id().as_deref(),
         entry.caller_name(),
         RING_AVATAR,
@@ -94,13 +99,14 @@ fn caller_avatar(state: &AppState, entry: &RingEntry) -> AnyElement {
 impl Render for RingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.app.read(cx);
-        let Some(entry) = state.rings.get(self.ring_id).cloned() else {
+        let Some(entry) = state.rings.get(self.key).cloned() else {
             return div().size_full().bg(theme::popup()).into_any_element();
         };
         window.set_window_title(&format!("{}: {}", entry.caller_name(), entry.subtitle()));
         let ends_current = state.call.is_some();
+        let org = state.ring_org(entry.account);
         let avatar = caller_avatar(state, &entry);
-        let ring_id = self.ring_id;
+        let key = self.key;
         let decline_center = self.center.clone();
         let accept_center = self.center.clone();
         let decline = answer_button(
@@ -112,7 +118,7 @@ impl Render for RingView {
         )
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            decline_center.update(cx, |center, cx| center.decline_ring(ring_id, cx));
+            decline_center.update(cx, |center, cx| center.decline_ring(key, cx));
         });
         let accept = answer_button(
             "ring-accept",
@@ -124,7 +130,7 @@ impl Render for RingView {
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             accept_center.update(cx, |center, cx| {
-                center.accept_ring(ring_id, AcceptMode::Audio, cx)
+                center.accept_ring(key, AcceptMode::Audio, cx)
             });
         });
         let video_center = self.center.clone();
@@ -139,12 +145,12 @@ impl Render for RingView {
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 video_center.update(cx, |center, cx| {
-                    center.accept_ring(ring_id, AcceptMode::Video, cx)
+                    center.accept_ring(key, AcceptMode::Video, cx)
                 });
             })
         });
         div()
-            .id(("ring", ring_id))
+            .id(SharedString::from(format!("ring-{key}")))
             .size_full()
             .rounded(toast_radius(window))
             .bg(theme::popup())
@@ -175,6 +181,13 @@ impl Render for RingView {
                                         .text_color(theme::text_muted())
                                         .child(entry.subtitle()),
                                 )
+                                .children(org.map(|org| {
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(theme::text_muted())
+                                        .child(org)
+                                }))
                                 .when(ends_current, |column| {
                                     column.child(
                                         div()

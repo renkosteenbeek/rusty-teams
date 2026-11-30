@@ -119,7 +119,7 @@ impl AppState {
         if self.mode.demo {
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.primary_launcher() else {
             return;
         };
         let Some((start, end)) = self
@@ -154,7 +154,7 @@ impl AppState {
         if self.mode.demo || self.mode.read_only {
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.primary_launcher() else {
             return;
         };
         self.meeting_toasts.outlook_mut().note(&event_id, write);

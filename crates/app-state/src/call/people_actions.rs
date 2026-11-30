@@ -204,12 +204,11 @@ impl AppState {
             });
             return;
         }
-        let (Some(engine), Some(peer_user_id), Some(invited_user_id)) = (
-            self.shown().engine.clone(),
-            peer_user_id,
-            target.user_id.clone(),
-        ) else {
-            let notice = if self.shown().engine.is_none() {
+        let engine = self.call_scope().engine.clone();
+        let (Some(engine), Some(peer_user_id), Some(invited_user_id)) =
+            (engine.clone(), peer_user_id, target.user_id.clone())
+        else {
+            let notice = if engine.is_none() {
                 NOT_CONNECTED_NOTICE
             } else {
                 NO_PEER_NOTICE
@@ -297,6 +296,7 @@ mod tests {
             app.update(cx, |state, _| {
                 state.call = Some(ActiveCall::new(
                     7,
+                    ScopeKey::default(),
                     model,
                     handle.commands,
                     Some("19:meeting_x@thread.v2".into()),

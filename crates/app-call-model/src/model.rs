@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use app_base::scope::ScopeKey;
 use calling::{
     AttendeeLimits, CallCommand, CallState, CallUpdate, CameraDevice, CaptionEntry, CaptionState,
     ContentShare, DeviceChoice, DeviceLists, EndKind, EndReason, HoldState, MeetingCapability,
@@ -43,6 +44,8 @@ const CAPTION_LINES: usize = 2;
 
 pub struct ActiveCall {
     pub id: u64,
+    /// The org whose chat or person the call is with; the call runs on its account's launcher.
+    pub scope: ScopeKey,
     pub model: CallModel,
     pub commands: UnboundedSender<CallCommand>,
     pub viewing: bool,
@@ -119,6 +122,7 @@ impl ConsultCall {
 impl ActiveCall {
     pub fn new(
         id: u64,
+        scope: ScopeKey,
         model: CallModel,
         commands: UnboundedSender<CallCommand>,
         conversation_id: Option<String>,
@@ -126,6 +130,7 @@ impl ActiveCall {
     ) -> Self {
         ActiveCall {
             id,
+            scope,
             model,
             commands,
             viewing: true,

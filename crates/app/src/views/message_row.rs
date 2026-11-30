@@ -360,11 +360,10 @@ fn bubble(
         ));
     }
     content = content.children(attachments);
-    content = content.children(
-        row.meeting_link
-            .clone()
-            .map(|url| meeting_join_chip(format!("message-{index}-join"), url)),
-    );
+    content =
+        content.children(row.meeting_link.clone().map(|url| {
+            meeting_join_chip(format!("message-{index}-join"), url, extras.scope.clone())
+        }));
     content = content.children(row.link_preview.as_ref().map(|preview| {
         link_preview_card(
             preview,

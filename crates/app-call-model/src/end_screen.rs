@@ -1,3 +1,4 @@
+use app_base::scope::ScopeKey;
 use calling::{EndKind, EndReason, MeetingTarget};
 use chatsvc::sounds::CallTone;
 
@@ -42,6 +43,7 @@ pub struct EndPeer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallEndScreen {
+    pub scope: ScopeKey,
     pub cause: EndCause,
     pub kind: CallKind,
     pub title: String,
@@ -65,6 +67,7 @@ impl CallEndScreen {
                 name: tile.name.clone(),
             });
         Some(CallEndScreen {
+            scope: call.scope.clone(),
             cause,
             kind: model.kind,
             title: model.title.clone(),
@@ -123,6 +126,7 @@ mod tests {
 
     fn screen(cause: EndCause, kind: CallKind) -> CallEndScreen {
         CallEndScreen {
+            scope: ScopeKey::default(),
             cause,
             kind,
             title: "Standup".to_owned(),

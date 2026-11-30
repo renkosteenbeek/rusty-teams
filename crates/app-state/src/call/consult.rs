@@ -27,15 +27,18 @@ impl AppState {
                 target.name.clone(),
             )])))
         } else {
-            self.call_launcher.clone().map(|launcher| {
-                launcher.start_consult(CallSpec::People {
-                    callees: vec![Callee {
-                        mri: target.mri.clone(),
-                        display_name: target.name.clone(),
-                    }],
-                    thread_id: target.chat_id.clone(),
+            let account = self.call.as_ref().map(|call| call.scope.account);
+            account
+                .and_then(|account| self.launcher(account))
+                .map(|launcher| {
+                    launcher.start_consult(CallSpec::People {
+                        callees: vec![Callee {
+                            mri: target.mri.clone(),
+                            display_name: target.name.clone(),
+                        }],
+                        thread_id: target.chat_id.clone(),
+                    })
                 })
-            })
         };
         let Some(handle) = handle else {
             self.raise_notice("Not connected to Teams yet".to_owned(), None, cx);
@@ -57,13 +60,13 @@ impl AppState {
             return;
         };
         let held_name = held.model.peer_name.clone();
+        let scope = held.scope.clone();
         self.held_call = Some(held);
         if let Some(user_id) = target.user_id.clone() {
-            let shown = self.shown.clone();
-            self.request_avatars(&shown, vec![user_id], cx);
+            self.request_avatars(&scope, vec![user_id], cx);
         }
         let model = CallModel::people(&target.name, std::slice::from_ref(&callee));
-        self.begin_call(handle, model, Some(target.chat_id), cx);
+        self.begin_call(scope, handle, model, Some(target.chat_id), cx);
         if let Some(call) = self.call.as_mut() {
             call.consult = Some(ConsultCall::new(callee, held_name));
         }
@@ -155,6 +158,7 @@ impl AppState {
             self.raise_notice(format!("{} hung up", consult.held_name), None, cx);
         }
         self.refresh_call_history_after_call(cx);
+        self.answer_after_call_end(cx);
         cx.emit(AppEvent::Call);
         cx.notify();
     }
@@ -225,6 +229,7 @@ mod tests {
                 held_model.apply(CallUpdate::Hold(HoldState::Local));
                 state.held_call = Some(ActiveCall::new(
                     HELD_ID,
+                    ScopeKey::default(),
                     held_model,
                     held_handle.commands,
                     None,
@@ -232,6 +237,7 @@ mod tests {
                 ));
                 let mut consult = ActiveCall::new(
                     CONSULT_ID,
+                    ScopeKey::default(),
                     connected("Ana", "8:orgid:ana"),
                     consult_handle.commands,
                     None,
@@ -286,6 +292,7 @@ mod tests {
             app.update(cx, |state, cx| {
                 state.call = Some(ActiveCall::new(
                     HELD_ID,
+                    ScopeKey::default(),
                     connected("Chris", "8:orgid:chris"),
                     held_handle.commands,
                     None,

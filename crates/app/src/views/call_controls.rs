@@ -46,6 +46,7 @@ pub fn header_call_controls(
     if running || meeting_chat {
         let join_app = app.clone();
         let join_id = conversation_id.clone();
+        let join_scope = selection.scope.clone();
         let (background, foreground) = if running {
             (theme::green(), theme::white())
         } else {
@@ -71,7 +72,9 @@ pub fn header_call_controls(
                 })
                 .child(tr("common.join"))
                 .on_click(move |_, _, cx| {
-                    join_app.update(cx, |state, cx| state.join_chat_meeting(&join_id, cx));
+                    join_app.update(cx, |state, cx| {
+                        state.join_chat_meeting(&join_scope, &join_id, cx)
+                    });
                 })
                 .into_any_element(),
         );
@@ -89,14 +92,14 @@ pub fn header_call_controls(
 fn start_call(app: &Entity<AppState>, with_video: bool, cx: &mut App) {
     app.update(cx, |state, cx| {
         if let Some(Selection {
+            scope,
             target: Target::Chat(chat_id),
-            ..
         }) = state.selection.clone()
         {
             if with_video {
-                state.start_chat_video_call(&chat_id, cx);
+                state.start_chat_video_call(&scope, &chat_id, cx);
             } else {
-                state.start_chat_call(&chat_id, cx);
+                state.start_chat_call(&scope, &chat_id, cx);
             }
         }
     });
@@ -189,6 +192,7 @@ mod tests {
 
     use super::{GROUP_KIND, header_call_controls};
     use crate::app_state::{AppState, Mode, Selection};
+    use crate::call::CallLauncher;
     use crate::scope::{AccountId, Scope, ScopeKey};
 
     const CHAT: &str = "19:team@thread.v2";
@@ -212,7 +216,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn chats_of_another_account_offer_no_call_buttons(cx: &mut TestAppContext) {
+    fn every_account_with_a_launcher_offers_call_buttons(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let primary = ScopeKey::home(AccountId::PRIMARY);
         let guest = ScopeKey::guest(AccountId::PRIMARY, "ab-12");
@@ -224,16 +228,27 @@ mod tests {
                 state.scopes.push(scope(guest.clone()));
                 state.scopes.push(scope(second.clone()));
                 state
+                    .call_launchers
+                    .insert(AccountId::PRIMARY, CallLauncher::stopped());
+                state
             })
         });
+        let controls = |key: &ScopeKey, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let state = app.read(cx);
+                header_call_controls(&app, state, &Selection::chat(key.clone(), CHAT), false).len()
+            })
+        };
+        assert_eq!(controls(&primary, cx), 1);
+        assert_eq!(controls(&guest, cx), 1);
+        assert_eq!(controls(&second, cx), 0, "no launcher for account 2 yet");
         cx.update(|cx| {
-            let state = app.read(cx);
-            let controls = |key: &ScopeKey| {
-                header_call_controls(&app, state, &Selection::chat(key.clone(), CHAT), false)
-            };
-            assert_eq!(controls(&primary).len(), 1);
-            assert_eq!(controls(&guest).len(), 1);
-            assert!(controls(&second).is_empty());
+            app.update(cx, |state, _| {
+                state
+                    .call_launchers
+                    .insert(AccountId(2), CallLauncher::stopped());
+            })
         });
+        assert_eq!(controls(&second, cx), 1);
     }
 }

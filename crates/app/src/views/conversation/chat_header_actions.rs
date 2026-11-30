@@ -204,7 +204,7 @@ fn schedule_meeting_item(popup: PopupMenu, context: &MenuContext, chat_id: &str)
                         return;
                     };
                     let invitees = chat_invitees(owner, &chat_id);
-                    open_new_meeting_with(state.clone(), invitees, window, cx);
+                    open_new_meeting_with(state.clone(), scope.clone(), invitees, window, cx);
                 }),
         )
         .separator()

@@ -10,6 +10,7 @@ use super::launcher::NOT_READY;
 use super::prejoin::{DemoMeeting, MeetingJoin};
 use crate::app_state::{AppState, selection_for, selection_title};
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 const NOT_FOUND_NOTICE: &str = "Could not find that meeting";
 const BAD_ID_MESSAGE: &str = "Enter the meeting ID from the invitation.";
@@ -37,6 +38,7 @@ pub(crate) enum JoinMode {
 impl AppState {
     fn join_resolved_meeting(
         &mut self,
+        key: &ScopeKey,
         target: MeetingTarget,
         mode: JoinMode,
         cx: &mut Context<Self>,
@@ -45,16 +47,19 @@ impl AppState {
             self.show_call(true, cx);
             return;
         }
-        let title = selection_for(self.shown(), &target.thread_id)
-            .map(|selection| selection_title(&self.shown().sidebar, &selection))
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let title = selection_for(scope, &target.thread_id)
+            .map(|selection| selection_title(&scope.sidebar, &selection))
             .unwrap_or_else(|| MEETING_TITLE.to_owned());
-        let organizer = self
-            .shown()
+        let organizer = scope
             .directory
             .me
             .as_ref()
             .is_some_and(|me| me.user_id.eq_ignore_ascii_case(&target.organizer_id));
         let join = MeetingJoin {
+            scope: key.clone(),
             conversation_id: Some(target.thread_id.clone()),
             target,
             title,
@@ -74,7 +79,13 @@ impl AppState {
         }
     }
 
-    fn join_meeting_code(&mut self, code: MeetingCode, mode: JoinMode, cx: &mut Context<Self>) {
+    fn join_meeting_code(
+        &mut self,
+        key: &ScopeKey,
+        code: MeetingCode,
+        mode: JoinMode,
+        cx: &mut Context<Self>,
+    ) {
         if self.call.is_some() {
             self.show_call(true, cx);
             return;
@@ -87,18 +98,19 @@ impl AppState {
                 organizer_id: "demo-organizer".to_owned(),
                 meeting_data: Some(meeting_data),
             };
-            self.join_resolved_meeting(target, mode, cx);
+            self.join_resolved_meeting(key, target, mode, cx);
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.launcher(key.account) else {
             self.raise_notice(NOT_CONNECTED_NOTICE.to_owned(), None, cx);
             return;
         };
         let receiver = runtime::spawn(async move { launcher.resolve_meeting(&meeting_data).await });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let resolved = receiver.await.ok().unwrap_or_else(|| Err(String::new()));
             this.update(cx, |state, cx| match resolved {
-                Ok(target) => state.join_resolved_meeting(target, mode, cx),
+                Ok(target) => state.join_resolved_meeting(&key, target, mode, cx),
                 Err(message) if message == NOT_READY => state.raise_notice(message, None, cx),
                 Err(_) => state.raise_notice(NOT_FOUND_NOTICE.to_owned(), None, cx),
             })
@@ -108,25 +120,28 @@ impl AppState {
     }
 
     /// Teams offers Join in every meeting chat; without a running call the meeting starts from its join link.
-    pub fn join_chat_meeting(&mut self, chat_id: &str, cx: &mut Context<Self>) {
-        if !self.calls_available(&self.shown) {
+    pub fn join_chat_meeting(&mut self, key: &ScopeKey, chat_id: &str, cx: &mut Context<Self>) {
+        if !self.calls_available(key) {
             return;
         }
-        if self.call.is_some() || self.shown().running_meeting(chat_id).is_some() || self.mode.demo
-        {
-            self.join_meeting_call(chat_id, cx);
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        if self.call.is_some() || scope.running_meeting(chat_id).is_some() || self.mode.demo {
+            self.join_meeting_call(key, chat_id, cx);
             return;
         }
-        let Some(engine) = self.shown().engine.clone() else {
+        let Some(engine) = scope.engine.clone() else {
             self.raise_notice(NOT_CONNECTED_NOTICE.to_owned(), None, cx);
             return;
         };
         let chat_id = chat_id.to_owned();
         let receiver = runtime::spawn(async move { engine.meeting_join_url(&chat_id).await });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let url = receiver.await.ok().and_then(Result::ok).flatten();
             this.update(cx, |state, cx| match url {
-                Some(url) => state.join_link(&url, JoinMode::Prejoin, cx),
+                Some(url) => state.join_link(&key, &url, JoinMode::Prejoin, cx),
                 None => state.raise_notice(MEETING_UNAVAILABLE_NOTICE.to_owned(), None, cx),
             })
             .ok();
@@ -134,21 +149,37 @@ impl AppState {
         .detach();
     }
 
+    /// Joins a meeting link from the calendar, a reminder or the join dialog: the calendar is the
+    /// primary account's, so it joins through the primary account's home org.
     pub fn join_meeting_link(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.join_link(text, JoinMode::Prejoin, cx);
+        let primary = self.primary().key.clone();
+        self.join_link(&primary, text, JoinMode::Prejoin, cx);
     }
 
-    pub(crate) fn join_link(&mut self, text: &str, mode: JoinMode, cx: &mut Context<Self>) {
+    /// Joins a meeting link found in a chat of `key`, through that chat's account.
+    pub fn join_meeting_link_in(&mut self, key: &ScopeKey, text: &str, cx: &mut Context<Self>) {
+        self.join_link(key, text, JoinMode::Prejoin, cx);
+    }
+
+    pub(crate) fn join_link(
+        &mut self,
+        key: &ScopeKey,
+        text: &str,
+        mode: JoinMode,
+        cx: &mut Context<Self>,
+    ) {
         match parse_meeting_link(text) {
             Some(MeetingLink::Thread(meeting)) => {
-                self.join_resolved_meeting(meeting_target(&meeting), mode, cx)
+                self.join_resolved_meeting(key, meeting_target(&meeting), mode, cx)
             }
-            Some(MeetingLink::Code(code)) => self.join_meeting_code(code, mode, cx),
+            Some(MeetingLink::Code(code)) => self.join_meeting_code(key, code, mode, cx),
             None => self.raise_notice(MEETING_UNAVAILABLE_NOTICE.to_owned(), None, cx),
         }
     }
 
+    /// Meet now of the Calendar page, on the primary account like the calendar.
     pub fn start_meet_now(&mut self, cx: &mut Context<Self>) {
+        let primary = self.primary().key.clone();
         if self.call.is_some() {
             self.show_call(true, cx);
             return;
@@ -163,10 +194,10 @@ impl AppState {
                 organizer_id: "demo-organizer".to_owned(),
                 meeting_data: None,
             };
-            self.join_resolved_meeting(target, JoinMode::Prejoin, cx);
+            self.join_resolved_meeting(&primary, target, JoinMode::Prejoin, cx);
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.primary_launcher() else {
             self.raise_notice(NOT_CONNECTED_NOTICE.to_owned(), None, cx);
             return;
         };
@@ -179,7 +210,7 @@ impl AppState {
             this.update(cx, |state, cx| {
                 state.meet_now_pending = false;
                 match created {
-                    Some(url) => state.join_link(&url, JoinMode::Prejoin, cx),
+                    Some(url) => state.join_link(&primary, &url, JoinMode::Prejoin, cx),
                     None => state.raise_notice(MEET_NOW_FAILED_NOTICE.to_owned(), None, cx),
                 }
                 cx.notify();
@@ -201,7 +232,8 @@ impl AppState {
         }
         let code =
             meeting_code_from_id(meeting_id, passcode).ok_or_else(|| BAD_ID_MESSAGE.to_owned())?;
-        self.join_meeting_code(code, JoinMode::Prejoin, cx);
+        let primary = self.primary().key.clone();
+        self.join_meeting_code(&primary, code, JoinMode::Prejoin, cx);
         Ok(())
     }
 }

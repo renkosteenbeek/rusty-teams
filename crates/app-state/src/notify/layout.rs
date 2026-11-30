@@ -49,12 +49,10 @@ pub fn toast_height(model: &ToastModel, preview_lines: usize) -> f32 {
     }
 }
 
-pub fn ring_height(ends_current_call: bool) -> f32 {
-    if ends_current_call {
-        RING_BASE_HEIGHT + RING_NOTE_HEIGHT
-    } else {
-        RING_BASE_HEIGHT
-    }
+/// A ring card with `notes` extra lines: the org of one of several accounts, the running call it
+/// ends.
+pub fn ring_height(notes: usize) -> f32 {
+    RING_BASE_HEIGHT + notes as f32 * RING_NOTE_HEIGHT
 }
 
 pub struct StackSlots {
@@ -164,7 +162,7 @@ mod tests {
 
     #[test]
     fn ring_toasts_sit_below_the_message_toasts_next_to_the_corner() {
-        let heights = [80., ring_height(false)];
+        let heights = [80., ring_height(0)];
         let slots = stack_slots(area(1.), Corner::BottomRight, &heights, false);
         assert_eq!(slots.toasts[1].y + slots.toasts[1].height, 1032 - 12);
         assert_eq!(slots.toasts[1].height, 120);
@@ -173,7 +171,8 @@ mod tests {
 
     #[test]
     fn the_second_call_note_makes_the_ring_toast_taller() {
-        assert!(ring_height(true) > ring_height(false));
+        assert!(ring_height(1) > ring_height(0));
+        assert!(ring_height(2) > ring_height(1));
     }
 
     #[test]

@@ -2,6 +2,7 @@ use gpui_kit::Context;
 use store::Store;
 
 use crate::app_state::AppState;
+use crate::scope::AccountId;
 
 const META_KEY: &str = "call_speed_dial";
 
@@ -11,17 +12,26 @@ pub struct SpeedDialEntry {
     pub name: String,
 }
 
-pub fn load(store: &Store) -> Vec<SpeedDialEntry> {
+/// Every account keeps its own speed dial, the primary one under the plain key.
+fn meta_key(account: AccountId) -> String {
+    if account.is_primary() {
+        META_KEY.to_owned()
+    } else {
+        format!("{META_KEY}.{}", account.0)
+    }
+}
+
+pub fn load(store: &Store, account: AccountId) -> Vec<SpeedDialEntry> {
     store
-        .meta(META_KEY)
+        .meta(&meta_key(account))
         .ok()
         .flatten()
         .map(|text| parse(&text))
         .unwrap_or_default()
 }
 
-fn save(store: &Store, entries: &[SpeedDialEntry]) {
-    let _ = store.set_meta(META_KEY, &serialize(entries));
+pub(crate) fn save(store: &Store, account: AccountId, entries: &[SpeedDialEntry]) {
+    let _ = store.set_meta(&meta_key(account), &serialize(entries));
 }
 
 fn serialize(entries: &[SpeedDialEntry]) -> String {
@@ -59,26 +69,54 @@ fn with_added(entries: &[SpeedDialEntry], added: SpeedDialEntry) -> Option<Vec<S
 }
 
 impl AppState {
-    pub fn on_speed_dial(&self, user_id: &str) -> bool {
-        self.speed_dial.iter().any(|entry| entry.user_id == user_id)
+    pub fn speed_dial(&self, account: AccountId) -> &[SpeedDialEntry] {
+        self.speed_dials
+            .get(&account)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
-    pub fn add_to_speed_dial(&mut self, user_id: &str, name: &str, cx: &mut Context<Self>) {
+    pub fn on_speed_dial(&self, account: AccountId, user_id: &str) -> bool {
+        self.speed_dial(account)
+            .iter()
+            .any(|entry| entry.user_id == user_id)
+    }
+
+    pub(crate) fn load_speed_dial(&mut self, account: AccountId) {
+        if !self.speed_dials.contains_key(&account) {
+            let entries = load(&self.settings, account);
+            self.speed_dials.insert(account, entries);
+        }
+    }
+
+    pub fn add_to_speed_dial(
+        &mut self,
+        account: AccountId,
+        user_id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
         let added = SpeedDialEntry {
             user_id: user_id.to_owned(),
             name: name.to_owned(),
         };
-        let Some(next) = with_added(&self.speed_dial, added) else {
+        let Some(next) = with_added(self.speed_dial(account), added) else {
             return;
         };
-        save(&self.settings, &next);
-        self.speed_dial = next;
+        save(&self.settings, account, &next);
+        self.speed_dials.insert(account, next);
         cx.notify();
     }
 
-    pub fn remove_from_speed_dial(&mut self, user_id: &str, cx: &mut Context<Self>) {
-        self.speed_dial.retain(|entry| entry.user_id != user_id);
-        save(&self.settings, &self.speed_dial);
+    pub fn remove_from_speed_dial(
+        &mut self,
+        account: AccountId,
+        user_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.speed_dials.entry(account).or_default();
+        entries.retain(|entry| entry.user_id != user_id);
+        save(&self.settings, account, entries);
         cx.notify();
     }
 }
@@ -102,6 +140,17 @@ mod tests {
             [entry("b", "Grace Hopper"), entry("a", "Ada Lovelace")]
         );
         assert_eq!(parse("broken\n\tno id\n"), []);
+    }
+
+    #[test]
+    fn every_account_keeps_its_own_speed_dial() {
+        let store = Store::open_in_memory().unwrap();
+        save(&store, AccountId::PRIMARY, &[entry("a", "Ada")]);
+        save(&store, AccountId(2), &[entry("b", "Grace")]);
+        assert_eq!(load(&store, AccountId::PRIMARY), [entry("a", "Ada")]);
+        assert_eq!(load(&store, AccountId(2)), [entry("b", "Grace")]);
+        assert_eq!(load(&store, AccountId(3)), []);
+        assert_eq!(meta_key(AccountId::PRIMARY), META_KEY);
     }
 
     #[test]

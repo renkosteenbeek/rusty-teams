@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use app_base::ui_locale::localize_notice;
@@ -18,6 +19,7 @@ use super::demo::{
 };
 use super::end_screen::{CallEndScreen, end_tone};
 use super::features::{TransferCandidate, room_closed_move};
+use super::launcher::CallLauncher;
 use super::media::CallMedia;
 use super::mic::save_mic;
 use super::model::{ActiveCall, CallKind, CallModel, ConsultTransfer, ended_notice};
@@ -26,11 +28,11 @@ use super::report::{
     CallRecorder, OwnIdentity, SETTING_META_KEY, SharedRecorder, report_directory, save_report,
     shared,
 };
-use super::ring::{MissedCall, RingOutcome};
+use super::ring::{MissedCall, RingKey, RingOutcome};
 use super::target::{is_echo_chat, is_organizer, plan_for_chat};
 use crate::app_state::{AppEvent, AppState, chat_title, selection_for};
 use crate::notice::NoticeAction;
-use crate::scope::{Scope, ScopeKey};
+use crate::scope::{AccountId, Scope, ScopeKey};
 
 const LOBBY_TONE_THROTTLE: Duration = Duration::from_secs(30);
 const TIMER_REFRESH: Duration = Duration::from_millis(500);
@@ -40,6 +42,7 @@ const READ_ONLY_NOTICE: &str = "Calls are off in read-only mode";
 const NOT_CALLABLE_NOTICE: &str = "This chat cannot be called";
 pub(super) const MEETING_UNAVAILABLE_NOTICE: &str = "This meeting cannot be joined";
 const ANSWER_FAILED_NOTICE: &str = "Could not answer the call";
+const CALL_END_WAIT: Duration = Duration::from_secs(5);
 const CONSULT_ENDED_NOTICE: &str = "The consultation ended";
 const DEMO_CONSULT_TARGET: (&str, &str) = ("8:orgid:demo-guest-1", "Jonas Ortega");
 const MEETING_KIND: &str = "meeting";
@@ -135,27 +138,44 @@ fn now_unix() -> i64 {
 }
 
 impl AppState {
+    /// The echo test call of the account the window chrome belongs to.
     pub fn start_test_call(&mut self, cx: &mut Context<Self>) {
+        let key = self.shown.clone();
+        self.start_test_call_in(&key, cx);
+    }
+
+    pub(super) fn start_test_call_in(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
         if self.call.is_some() {
             self.show_call(true, cx);
             return;
         }
-        let Some(handle) = self.place_call(CallSpec::Echo, DemoCall::Test, false, cx) else {
+        let Some(handle) = self.place_call(key, CallSpec::Echo, DemoCall::Test, false, cx) else {
             return;
         };
-        self.begin_call(handle, CallModel::test(), None, cx);
+        self.begin_call(key.clone(), handle, CallModel::test(), None, cx);
     }
 
-    pub fn start_chat_call(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        self.start_chat_call_with(conversation_id, false, cx);
+    pub fn start_chat_call(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_chat_call_with(key, conversation_id, false, cx);
     }
 
-    pub fn start_chat_video_call(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        self.start_chat_call_with(conversation_id, true, cx);
+    pub fn start_chat_video_call(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_chat_call_with(key, conversation_id, true, cx);
     }
 
     fn start_chat_call_with(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         with_video: bool,
         cx: &mut Context<Self>,
@@ -164,26 +184,22 @@ impl AppState {
             self.show_call(true, cx);
             return;
         }
-        if !self.calls_available(&self.shown) {
+        if !self.calls_available(key) {
             return;
         }
-        let chat = self
-            .shown()
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let chat = scope
             .sidebar
             .chats
             .iter()
             .find(|chat| chat.id == conversation_id);
         if chat.is_some_and(is_echo_chat) {
-            self.start_test_call(cx);
+            self.start_test_call_in(key, cx);
             return;
         }
-        let chat = self
-            .shown()
-            .sidebar
-            .chats
-            .iter()
-            .find(|chat| chat.id == conversation_id);
-        let plan = chat.and_then(|chat| plan_for_chat(chat, self.shown().directory.me.as_ref()));
+        let plan = chat.and_then(|chat| plan_for_chat(chat, scope.directory.me.as_ref()));
         let Some(plan) = plan else {
             self.raise_notice(NOT_CALLABLE_NOTICE.to_owned(), None, cx);
             return;
@@ -199,9 +215,13 @@ impl AppState {
                 .collect(),
             thread_id: conversation_id.to_owned(),
         };
-        let Some(handle) =
-            self.place_call(spec, DemoCall::People(plan.callees.clone()), with_video, cx)
-        else {
+        let Some(handle) = self.place_call(
+            key,
+            spec,
+            DemoCall::People(plan.callees.clone()),
+            with_video,
+            cx,
+        ) else {
             return;
         };
         let user_ids = plan
@@ -209,24 +229,37 @@ impl AppState {
             .iter()
             .filter_map(|(mri, _)| mri.strip_prefix(ORGID_PREFIX).map(str::to_owned))
             .collect();
-        let shown = self.shown.clone();
-        self.request_avatars(&shown, user_ids, cx);
+        self.request_avatars(key, user_ids, cx);
         let model = CallModel::people(&plan.title, &plan.callees);
-        self.begin_call(handle, model, Some(conversation_id.to_owned()), cx);
+        self.begin_call(
+            key.clone(),
+            handle,
+            model,
+            Some(conversation_id.to_owned()),
+            cx,
+        );
         if with_video && self.mode.demo {
             self.send_call_command(CallCommand::SetCamera(true));
         }
     }
 
-    pub fn join_meeting_call(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+    pub fn join_meeting_call(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.call.is_some() {
             self.show_call(true, cx);
             return;
         }
-        if !self.calls_available(&self.shown) {
+        if !self.calls_available(key) {
             return;
         }
-        let Some(meeting) = self.shown().running_meeting(conversation_id).cloned() else {
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let Some(meeting) = scope.running_meeting(conversation_id).cloned() else {
             self.raise_notice(MEETING_UNAVAILABLE_NOTICE.to_owned(), None, cx);
             return;
         };
@@ -243,11 +276,12 @@ impl AppState {
             lobby: conversation_id == DEMO_LOBBY_MEETING,
             organizer: conversation_id != DEMO_LOBBY_MEETING,
         };
-        let title = selection_for(self.shown(), conversation_id)
-            .map(|selection| crate::app_state::selection_title(&self.shown().sidebar, &selection))
+        let title = selection_for(scope, conversation_id)
+            .map(|selection| crate::app_state::selection_title(&scope.sidebar, &selection))
             .unwrap_or_else(|| "Meeting".to_owned());
         let join = MeetingJoin {
-            organizer: is_organizer(&meeting, self.shown().directory.me.as_ref()),
+            scope: key.clone(),
+            organizer: is_organizer(&meeting, scope.directory.me.as_ref()),
             conversation_id: Some(conversation_id.to_owned()),
             target,
             title,
@@ -256,8 +290,38 @@ impl AppState {
         self.stage_meeting_join(join, cx);
     }
 
+    /// The call registration of `account`; `None` until it started.
+    pub fn launcher(&self, account: AccountId) -> Option<Arc<CallLauncher>> {
+        self.call_launchers.get(&account).cloned()
+    }
+
+    /// The registration calendar and mailbox requests go through: the primary account's.
+    pub fn primary_launcher(&self) -> Option<Arc<CallLauncher>> {
+        self.launcher(AccountId::PRIMARY)
+    }
+
+    /// The registration of the running call's account, else the primary one: backgrounds need
+    /// any signed-in session, the running call's first.
+    pub(super) fn media_launcher(&self) -> Option<Arc<CallLauncher>> {
+        self.call
+            .as_ref()
+            .and_then(|call| self.launcher(call.scope.account))
+            .or_else(|| self.primary_launcher())
+    }
+
+    /// The scope the running call belongs to, else the shown one: names, avatars and the call's
+    /// chat come from it.
+    pub fn call_scope(&self) -> &Scope {
+        self.call
+            .as_ref()
+            .and_then(|call| self.scope(&call.scope))
+            .unwrap_or_else(|| self.shown())
+    }
+
+    /// Places an outgoing call through the registration of `key`'s account.
     pub(super) fn place_call(
         &mut self,
+        key: &ScopeKey,
         spec: CallSpec,
         demo: DemoCall,
         with_video: bool,
@@ -270,7 +334,7 @@ impl AppState {
             self.raise_notice(READ_ONLY_NOTICE.to_owned(), None, cx);
             return None;
         }
-        match self.call_launcher.clone() {
+        match self.launcher(key.account) {
             Some(launcher) if with_video => Some(launcher.start_video_call(spec)),
             Some(launcher) => Some(launcher.start_call(spec)),
             None => {
@@ -282,6 +346,7 @@ impl AppState {
 
     pub(super) fn begin_call(
         &mut self,
+        key: ScopeKey,
         handle: CallHandle,
         model: CallModel,
         conversation_id: Option<String>,
@@ -298,6 +363,7 @@ impl AppState {
         } = handle;
         self.call = Some(ActiveCall::new(
             call_id,
+            key,
             model,
             commands,
             conversation_id,
@@ -361,11 +427,12 @@ impl AppState {
 
     fn start_call_report(&self) -> Option<SharedRecorder> {
         let call = self.call.as_ref().filter(|_| self.call_report_enabled)?;
-        let me = self.shown().directory.me.as_ref();
+        let scope = self.call_scope();
+        let me = scope.directory.me.as_ref();
         let own = OwnIdentity {
             mri: me.map_or_else(String::new, |me| format!("{ORGID_PREFIX}{}", me.user_id)),
             display_name: me.map_or_else(String::new, |me| me.display_name.clone()),
-            email: self.shown().own_email.clone(),
+            email: scope.own_email.clone(),
         };
         let mut people: Vec<(String, String)> = call
             .model
@@ -506,7 +573,7 @@ impl AppState {
             .filter_map(user_id)
             .collect();
         if !missing.is_empty() {
-            let names = crate::people::resolve_names(self.shown(), &missing);
+            let names = crate::people::resolve_names(self.call_scope(), &missing);
             for entry in entries
                 .iter_mut()
                 .filter(|entry| entry.display_name.is_empty())
@@ -662,6 +729,7 @@ impl AppState {
         let back_to_held = consult
             .as_ref()
             .is_some_and(|consult| consult.transfer != ConsultTransfer::Done);
+        let ended_scope = call.scope.clone();
         let next_move = call
             .pending_move
             .take()
@@ -682,11 +750,12 @@ impl AppState {
             self.call = self.held_call.take();
         }
         match (next_move, end_screen) {
-            (Some(next_move), _) => self.join_moved_call(next_move, cx),
+            (Some(next_move), _) => self.join_moved_call(ended_scope, next_move, cx),
             (None, Some(end_screen)) => self.call_end = Some(end_screen),
             (None, None) => self.raise_notice(notice, None, cx),
         }
         self.refresh_call_history_after_call(cx);
+        self.answer_after_call_end(cx);
         cx.emit(AppEvent::Call);
         cx.notify();
     }
@@ -725,7 +794,7 @@ impl AppState {
     pub fn set_call_mic(&mut self, settings: MicSettings, cx: &mut Context<Self>) {
         self.call_mic = settings;
         save_mic(&self.settings, settings);
-        if let Some(launcher) = &self.call_launcher {
+        for launcher in self.call_launchers.values() {
             launcher.set_default_mic(settings);
         }
         self.send_call_command(CallCommand::SetMicSettings(settings));
@@ -770,7 +839,7 @@ impl AppState {
             .settings
             .set_meta(CAMERA_META_KEY, device_meta(&choice));
         self.call_camera = choice.clone();
-        if let Some(launcher) = &self.call_launcher {
+        for launcher in self.call_launchers.values() {
             launcher.set_default_camera(choice.clone());
         }
         if let Some(call) = self.call.as_mut() {
@@ -876,10 +945,11 @@ impl AppState {
         else {
             return 0;
         };
-        let counted = self.shown().directory.unread_counts.get(thread).copied();
+        let scope = self.call_scope();
+        let counted = scope.directory.unread_counts.get(thread).copied();
         counted.unwrap_or_else(|| {
             u32::from(
-                self.shown()
+                scope
                     .sidebar
                     .chats
                     .iter()
@@ -1095,7 +1165,7 @@ impl AppState {
         let Some(image) = self.call_backgrounds.find(&id).cloned() else {
             return;
         };
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.media_launcher() else {
             return;
         };
         let cache = self.call_backgrounds.cache.clone();
@@ -1127,7 +1197,7 @@ impl AppState {
         if self.mode.demo || !self.call_backgrounds.needs_refresh() {
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.media_launcher() else {
             return;
         };
         self.call_backgrounds.refreshing = true;
@@ -1215,37 +1285,58 @@ impl AppState {
     }
 }
 
+/// A ring of another account accepted while the running call still ends. One call runs at a time,
+/// so it is answered once that call has ended.
+pub struct PendingAnswer {
+    pub key: RingKey,
+    pub mode: AcceptMode,
+    scope: ScopeKey,
+    model: CallModel,
+    conversation_id: Option<String>,
+}
+
 impl AppState {
-    pub fn on_engine_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
+    pub fn on_engine_event(
+        &mut self,
+        account: AccountId,
+        event: EngineEvent,
+        cx: &mut Context<Self>,
+    ) {
         match event {
-            EngineEvent::Incoming(ring) => self.push_ring(ring, false, cx),
+            EngineEvent::Incoming(ring) => self.push_ring(account, ring, false, cx),
             EngineEvent::RingEnded { ring_id, kind, .. } => {
-                self.signal_ring(ring_id, RingSignal::Remote(kind), cx);
+                let key = RingKey { account, ring_id };
+                self.signal_ring(key, RingSignal::Remote(kind), cx);
             }
         }
     }
 
-    fn push_ring(&mut self, ring: calling::IncomingRing, demo: bool, cx: &mut Context<Self>) {
+    fn push_ring(
+        &mut self,
+        account: AccountId,
+        ring: calling::IncomingRing,
+        demo: bool,
+        cx: &mut Context<Self>,
+    ) {
         let caller_user_id = ring
             .caller
             .mri
             .strip_prefix(ORGID_PREFIX)
             .map(str::to_owned);
-        self.rings.push(ring, demo, Instant::now());
+        self.rings.push(account, ring, demo, Instant::now());
         if let Some(user_id) = caller_user_id {
-            let shown = self.shown.clone();
-            self.request_avatars(&shown, vec![user_id], cx);
+            self.request_avatars(&ScopeKey::home(account), vec![user_id], cx);
         }
         cx.emit(AppEvent::Ring);
         cx.notify();
     }
 
     pub fn demo_incoming_ring(&mut self, cx: &mut Context<Self>) {
-        self.push_ring(demo_ring(), true, cx);
+        self.push_ring(AccountId::PRIMARY, demo_ring(), true, cx);
     }
 
     pub fn demo_incoming_video_ring(&mut self, cx: &mut Context<Self>) {
-        self.push_ring(demo_video_ring(), true, cx);
+        self.push_ring(AccountId::PRIMARY, demo_video_ring(), true, cx);
     }
 
     pub fn start_demo_scene(&mut self, scene: DemoScene, cx: &mut Context<Self>) {
@@ -1275,7 +1366,8 @@ impl AppState {
             )
         };
         let handle = start_demo_scene_call(script, scene);
-        self.begin_call(handle, model, Some(conversation_id.to_owned()), cx);
+        let key = self.shown.clone();
+        self.begin_call(key, handle, model, Some(conversation_id.to_owned()), cx);
         if let Some(call) = self.call.as_mut().filter(|_| !scene.is_one_to_one()) {
             call.meeting_target = Some(calling::MeetingTarget {
                 thread_id: conversation_id.to_owned(),
@@ -1304,16 +1396,16 @@ impl AppState {
         }
     }
 
-    fn signal_ring(&mut self, ring_id: u64, signal: RingSignal, cx: &mut Context<Self>) {
-        if let Some(outcome) = self.rings.signal(ring_id, signal, Instant::now()) {
-            self.finish_ring(ring_id, outcome, cx);
+    fn signal_ring(&mut self, key: RingKey, signal: RingSignal, cx: &mut Context<Self>) {
+        if let Some(outcome) = self.rings.signal(key, signal, Instant::now()) {
+            self.finish_ring(key, outcome, cx);
         }
     }
 
-    fn finish_ring(&mut self, ring_id: u64, outcome: RingOutcome, cx: &mut Context<Self>) {
+    fn finish_ring(&mut self, key: RingKey, outcome: RingOutcome, cx: &mut Context<Self>) {
         if let RingOutcome::Missed(missed) = outcome {
-            if let Some(launcher) = &self.call_launcher {
-                launcher.drop_ring(ring_id);
+            if let Some(launcher) = self.launcher(key.account) {
+                launcher.drop_ring(key.ring_id);
             }
             cx.emit(AppEvent::MissedCall(missed));
         }
@@ -1321,64 +1413,106 @@ impl AppState {
         cx.notify();
     }
 
+    /// The org a ring names: the home org of the ringing account, where several accounts ring.
+    pub fn ring_org(&self, account: AccountId) -> Option<String> {
+        (self.accounts.list.len() > 1).then(|| self.org_label(&ScopeKey::home(account)))
+    }
+
     pub fn tick_rings(&mut self, cx: &mut Context<Self>) {
         if self.rings.is_empty() {
             return;
         }
-        for (ring_id, outcome) in self.rings.tick(Instant::now()) {
-            self.finish_ring(ring_id, outcome, cx);
+        for (key, outcome) in self.rings.tick(Instant::now()) {
+            self.finish_ring(key, outcome, cx);
         }
     }
 
     pub fn accept_ringing_call(&mut self, mode: AcceptMode, cx: &mut Context<Self>) {
-        if let Some(ring_id) = self.rings.first_ringing_id() {
-            self.accept_ring(ring_id, mode, cx);
+        if let Some(key) = self.rings.first_ringing() {
+            self.accept_ring(key, mode, cx);
         }
     }
 
     pub fn decline_ringing_call(&mut self, cx: &mut Context<Self>) {
-        if let Some(ring_id) = self.rings.first_ringing_id() {
-            self.decline_ring(ring_id, cx);
+        if let Some(key) = self.rings.first_ringing() {
+            self.decline_ring(key, cx);
         }
     }
 
-    pub fn accept_ring(&mut self, ring_id: u64, mode: AcceptMode, cx: &mut Context<Self>) {
-        let Some(entry) = self.rings.get(ring_id).cloned() else {
+    /// Answers a ring through its account's registration. A running call ends first; when it
+    /// belongs to another account, the answer waits until it has ended, since that account's
+    /// engine still holds the audio devices.
+    pub fn accept_ring(&mut self, key: RingKey, mode: AcceptMode, cx: &mut Context<Self>) {
+        let Some(entry) = self.rings.get(key).cloned() else {
             return;
         };
+        let other_account = self
+            .call
+            .iter()
+            .chain(&self.held_call)
+            .any(|call| call.scope.account != key.account);
         if self.call.is_some() {
             self.leave_call(cx);
         }
         if let Some(held) = &self.held_call {
             let _ = held.commands.send(CallCommand::Hangup);
         }
-        self.signal_ring(ring_id, RingSignal::Accept, cx);
-        let conversation_id = self.conversation_of_ring(&entry.ring);
+        self.signal_ring(key, RingSignal::Accept, cx);
+        let (scope, conversation_id) = self.conversation_of_ring(key.account, &entry.ring);
         let title = conversation_id
             .as_deref()
-            .and_then(|id| self.shown().sidebar.chats.iter().find(|chat| chat.id == id))
+            .and_then(|id| {
+                self.scope(&scope)?
+                    .sidebar
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == id)
+            })
             .filter(|_| entry.ring.is_group)
             .map(chat_title)
             .unwrap_or_else(|| entry.caller_name().to_owned());
         let model = CallModel::incoming(&title, &entry.ring.caller.mri, entry.caller_name());
         if entry.demo {
             let handle = start_demo_call(DemoCall::Incoming(demo_caller()));
-            self.begin_call(handle, model, conversation_id, cx);
+            self.begin_call(scope, handle, model, conversation_id, cx);
             if mode == AcceptMode::Video {
                 self.send_call_command(CallCommand::SetCamera(true));
             }
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let answer = PendingAnswer {
+            key,
+            mode,
+            scope,
+            model,
+            conversation_id,
+        };
+        if other_account {
+            self.pending_answer = Some(answer);
+            self.answer_when_waited(key, cx);
+            return;
+        }
+        self.answer(answer, cx);
+    }
+
+    fn answer(&mut self, answer: PendingAnswer, cx: &mut Context<Self>) {
+        let PendingAnswer {
+            key,
+            mode,
+            scope,
+            model,
+            conversation_id,
+        } = answer;
+        let Some(launcher) = self.launcher(key.account) else {
             self.raise_notice(ANSWER_FAILED_NOTICE.to_owned(), None, cx);
             return;
         };
         let receiver =
-            crate::runtime::spawn(async move { launcher.accept_ring(ring_id, mode).await });
+            crate::runtime::spawn(async move { launcher.accept_ring(key.ring_id, mode).await });
         cx.spawn(async move |this, cx| {
             let handle = receiver.await.ok().flatten();
             this.update(cx, |state, cx| match handle {
-                Some(handle) => state.begin_call(handle, model, conversation_id, cx),
+                Some(handle) => state.begin_call(scope, handle, model, conversation_id, cx),
                 None => state.raise_notice(ANSWER_FAILED_NOTICE.to_owned(), None, cx),
             })
             .ok();
@@ -1386,40 +1520,92 @@ impl AppState {
         .detach();
     }
 
-    pub fn decline_ring(&mut self, ring_id: u64, cx: &mut Context<Self>) {
-        let Some(entry) = self.rings.get(ring_id) else {
+    /// Answers the ring accepted while a call of another account ended, now that none runs.
+    pub(super) fn answer_after_call_end(&mut self, cx: &mut Context<Self>) {
+        if self.call.is_some() || self.held_call.is_some() {
+            return;
+        }
+        if let Some(answer) = self.pending_answer.take() {
+            self.answer(answer, cx);
+        }
+    }
+
+    /// Answers anyway when the ending call does not report its end in time.
+    fn answer_when_waited(&mut self, key: RingKey, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CALL_END_WAIT).await;
+            this.update(cx, |state, cx| {
+                let waiting = state
+                    .pending_answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.key == key);
+                if let Some(answer) = state.pending_answer.take_if(|_| waiting) {
+                    state.answer(answer, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn decline_ring(&mut self, key: RingKey, cx: &mut Context<Self>) {
+        let Some(entry) = self.rings.get(key) else {
             return;
         };
-        let demo = entry.demo;
-        if !demo && let Some(launcher) = &self.call_launcher {
-            launcher.decline_ring(ring_id);
+        if !entry.demo
+            && let Some(launcher) = self.launcher(key.account)
+        {
+            launcher.decline_ring(key.ring_id);
         }
-        self.signal_ring(ring_id, RingSignal::Decline, cx);
+        self.signal_ring(key, RingSignal::Decline, cx);
     }
 
     pub fn conversation_of_missed_call(&self, missed: &MissedCall) -> Option<String> {
-        if let Some(thread_id) = missed.thread_id.as_ref().filter(|id| {
-            self.shown()
-                .sidebar
-                .chats
-                .iter()
-                .any(|chat| &chat.id == *id)
-        }) {
-            return Some(thread_id.clone());
+        missed
+            .thread_id
+            .as_deref()
+            .and_then(|thread_id| self.chat_in_account(missed.account, thread_id))
+            .or_else(|| self.one_on_one_in_account(missed.account, &missed.caller_mri))
+            .map(|(_, chat_id)| chat_id)
+    }
+
+    /// The org and chat of a ring: the org of the ring's account that has its chat, or the 1:1
+    /// chat with the caller; the account's home org when none has it.
+    fn conversation_of_ring(
+        &self,
+        account: AccountId,
+        ring: &calling::IncomingRing,
+    ) -> (ScopeKey, Option<String>) {
+        let home = ScopeKey::home(account);
+        if let Some(thread_id) = &ring.thread_id {
+            let key = self
+                .chat_in_account(account, thread_id)
+                .map_or(home, |(key, _)| key);
+            return (key, Some(thread_id.clone()));
         }
-        self.one_on_one_chat_with_mri(&missed.caller_mri)
+        match (!ring.is_group)
+            .then(|| self.one_on_one_in_account(account, &ring.caller.mri))
+            .flatten()
+        {
+            Some((key, chat_id)) => (key, Some(chat_id)),
+            None => (home, None),
+        }
     }
 
-    fn conversation_of_ring(&self, ring: &calling::IncomingRing) -> Option<String> {
-        ring.thread_id.clone().or_else(|| {
-            (!ring.is_group)
-                .then(|| self.one_on_one_chat_with_mri(&ring.caller.mri))
-                .flatten()
-        })
+    fn chat_in_account(&self, account: AccountId, chat_id: &str) -> Option<(ScopeKey, String)> {
+        self.scopes
+            .iter()
+            .filter(|scope| scope.key.account == account)
+            .find(|scope| scope.sidebar.chats.iter().any(|chat| chat.id == chat_id))
+            .map(|scope| (scope.key.clone(), chat_id.to_owned()))
     }
 
-    fn one_on_one_chat_with_mri(&self, mri: &str) -> Option<String> {
-        self.one_on_one_chat_with(mri.strip_prefix(ORGID_PREFIX)?)
+    fn one_on_one_in_account(&self, account: AccountId, mri: &str) -> Option<(ScopeKey, String)> {
+        let user_id = mri.strip_prefix(ORGID_PREFIX)?;
+        self.scopes
+            .iter()
+            .filter(|scope| scope.key.account == account)
+            .find_map(|scope| Some((scope.key.clone(), scope.one_on_one_chat_with(user_id)?)))
     }
 }
 
@@ -1481,7 +1667,7 @@ impl AppState {
         if self.mode.demo {
             return;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.launcher(key.account) else {
             return;
         };
         let Some(scope) = self.scope_mut(key) else {
@@ -1562,11 +1748,11 @@ mod tests {
         load_video_quality,
     };
     use crate::app_state::{AppEvent, AppState, Mode, Selection};
-    use crate::call::TransferCandidate;
     use crate::call::background::BackgroundPick;
     use crate::call::demo::demo_ring;
     use crate::call::features::room_closed_move;
     use crate::call::model::BreakoutState;
+    use crate::call::{CallLauncher, RingEntry, RingKey, TransferCandidate};
     use crate::call::{CaptionPosition, CaptionSize, RecordAction, ViewSettings};
     use crate::data::Person;
     use chatsvc::sounds::CallTone;
@@ -1589,6 +1775,7 @@ mod tests {
             app.update(cx, |state, _| {
                 state.call = Some(ActiveCall::new(
                     7,
+                    ScopeKey::default(),
                     CallModel::test(),
                     handle.commands,
                     None,
@@ -1622,6 +1809,7 @@ mod tests {
             app.update(cx, |state, _| {
                 state.call = Some(ActiveCall::new(
                     7,
+                    ScopeKey::default(),
                     model,
                     handle.commands,
                     conversation_id,
@@ -1834,7 +2022,7 @@ mod tests {
         let (handle, mut control) = call_channel();
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                state.begin_call(handle, CallModel::test(), None, cx)
+                state.begin_call(ScopeKey::default(), handle, CallModel::test(), None, cx)
             })
         });
         let mut commands = Vec::new();
@@ -2518,6 +2706,7 @@ mod tests {
                 }));
                 state.call = Some(ActiveCall::new(
                     9,
+                    ScopeKey::default(),
                     on_the_call,
                     handle.commands,
                     None,
@@ -2752,9 +2941,185 @@ mod tests {
                         ..Default::default()
                     },
                 ];
+                state
+                    .call_launchers
+                    .insert(AccountId::PRIMARY, CallLauncher::stopped());
             })
         });
         app
+    }
+
+    const DM: &str = "19:dm@unq.gbl.spaces";
+
+    fn second() -> ScopeKey {
+        ScopeKey::home(AccountId(2))
+    }
+
+    /// The chats of `app_with_chats` in a second account too, each account with its launcher.
+    fn app_with_two_accounts(cx: &mut TestAppContext) -> Entity<AppState> {
+        let app = app_with_chats(cx);
+        cx.update(|cx| {
+            app.update(cx, |state, _| {
+                let store = Arc::new(Store::open_in_memory().unwrap());
+                let mut scope = Scope::open(second(), store, Mode::default());
+                scope.directory.me = state.shown().directory.me.clone();
+                scope.sidebar.chats = state.shown().sidebar.chats.clone();
+                state.scopes.push(scope);
+                state
+                    .call_launchers
+                    .insert(AccountId(2), CallLauncher::stopped());
+            })
+        });
+        app
+    }
+
+    fn ring_of(ring_id: u64) -> calling::IncomingRing {
+        calling::IncomingRing {
+            ring_id,
+            ..demo_ring()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_chat_call_runs_on_the_launcher_of_the_chats_account(cx: &mut TestAppContext) {
+        let app = app_with_two_accounts(cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.call_launchers.remove(&AccountId::PRIMARY);
+                state.call_backgrounds.refreshing = true;
+                let primary = state.shown.clone();
+                state.start_chat_call(&primary, DM, cx);
+                assert!(state.call.is_none(), "the primary account has no launcher");
+                state.start_chat_call(&second(), DM, cx);
+                let call = state.call.as_ref().expect("account 2 places the call");
+                assert_eq!(call.scope, second());
+                assert!(Arc::ptr_eq(
+                    &state.media_launcher().unwrap(),
+                    &state.launcher(AccountId(2)).unwrap()
+                ));
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_same_ring_id_from_two_accounts_rings_twice(cx: &mut TestAppContext) {
+        let app = app_with_two_accounts(cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.on_engine_event(AccountId::PRIMARY, EngineEvent::Incoming(ring_of(7)), cx);
+                state.on_engine_event(AccountId(2), EngineEvent::Incoming(ring_of(7)), cx);
+                assert_eq!(state.rings.ringing().count(), 2);
+                assert_eq!(
+                    state.ring_org(AccountId(2)),
+                    None,
+                    "one account in the registry"
+                );
+                state
+                    .accounts
+                    .list
+                    .push(app_base::accounts::Account::new(AccountId(2), 9223));
+                assert!(state.ring_org(AccountId(2)).is_some());
+                state.on_engine_event(
+                    AccountId(2),
+                    EngineEvent::RingEnded {
+                        ring_id: 7,
+                        kind: EndKind::AnsweredElsewhere,
+                        answered_by: None,
+                    },
+                    cx,
+                );
+                let left: Vec<RingKey> = state.rings.ringing().map(RingEntry::key).collect();
+                assert_eq!(
+                    left,
+                    [RingKey {
+                        account: AccountId::PRIMARY,
+                        ring_id: 7
+                    }]
+                );
+                state.decline_ring(left[0], cx);
+                assert!(state.rings.is_empty());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn accepting_a_ring_of_another_account_ends_the_running_call_first(cx: &mut TestAppContext) {
+        let app = app_with_two_accounts(cx);
+        let (handle, mut control) = call_channel();
+        let key = RingKey {
+            account: AccountId(2),
+            ring_id: 3,
+        };
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                let primary = state.shown.clone();
+                state.call = Some(ActiveCall::new(
+                    7,
+                    primary,
+                    live_one_to_one(),
+                    handle.commands,
+                    None,
+                    handle.video,
+                ));
+                state.on_engine_event(AccountId(2), EngineEvent::Incoming(ring_of(3)), cx);
+                state.accept_ring(key, calling::AcceptMode::Audio, cx);
+                assert!(state.rings.is_empty());
+                assert!(
+                    state.call.is_some(),
+                    "the call of account 1 is still ending"
+                );
+                assert_eq!(
+                    state.pending_answer.as_ref().map(|answer| answer.key),
+                    Some(key)
+                );
+            })
+        });
+        assert!(matches!(
+            control.try_recv_command(),
+            Some(CallCommand::Hangup)
+        ));
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                let ended = CallUpdate::State(CallState::Ended {
+                    reason: EndReason::LocalHangup,
+                });
+                state.apply_call_update(7, ended, cx);
+                assert!(state.call.is_none());
+                assert!(
+                    state.pending_answer.is_none(),
+                    "answered once the call ended"
+                );
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_ring_of_the_calls_own_account_is_answered_at_once(cx: &mut TestAppContext) {
+        let app = app_with_two_accounts(cx);
+        let (handle, mut control) = call_channel();
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.call = Some(ActiveCall::new(
+                    7,
+                    second(),
+                    live_one_to_one(),
+                    handle.commands,
+                    None,
+                    handle.video,
+                ));
+                state.on_engine_event(AccountId(2), EngineEvent::Incoming(ring_of(3)), cx);
+                let key = RingKey {
+                    account: AccountId(2),
+                    ring_id: 3,
+                };
+                state.accept_ring(key, calling::AcceptMode::Audio, cx);
+                assert!(state.pending_answer.is_none());
+            })
+        });
+        assert!(matches!(
+            control.try_recv_command(),
+            Some(CallCommand::Hangup)
+        ));
     }
 
     #[gpui_kit::test]
@@ -2927,11 +3292,12 @@ mod tests {
         });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                state.on_engine_event(EngineEvent::Incoming(demo_ring()), cx);
+                state.on_engine_event(AccountId::PRIMARY, EngineEvent::Incoming(demo_ring()), cx);
                 assert!(state.rings.is_ringing());
                 state.tick_rings(cx);
                 assert!(state.rings.is_ringing());
                 state.on_engine_event(
+                    AccountId::PRIMARY,
                     EngineEvent::RingEnded {
                         ring_id: demo_ring().ring_id,
                         kind: EndKind::Cancelled,
@@ -2949,13 +3315,14 @@ mod tests {
         let app = app_with_chats(cx);
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                state.start_chat_call("19:meeting@thread.v2", cx);
+                let key = state.shown.clone();
+                state.start_chat_call(&key, "19:meeting@thread.v2", cx);
                 assert!(state.call.is_none());
                 assert_eq!(
                     state.notice.as_ref().unwrap().text,
                     "This chat cannot be called"
                 );
-                state.start_chat_call("19:unknown", cx);
+                state.start_chat_call(&key, "19:unknown", cx);
                 assert!(state.call.is_none());
             })
         });
@@ -2967,6 +3334,7 @@ mod tests {
         cx.update(|cx| {
             app.update(cx, |state, _| {
                 let missed = super::MissedCall {
+                    account: AccountId::PRIMARY,
                     caller_mri: "8:orgid:bea-id".into(),
                     caller_name: "Bea".into(),
                     thread_id: None,
@@ -3001,15 +3369,23 @@ mod tests {
                     thread_id: None,
                     ..demo_ring()
                 };
+                let home = ScopeKey::home(AccountId::PRIMARY);
                 assert_eq!(
-                    state.conversation_of_ring(&ring).as_deref(),
-                    Some("19:dm@unq.gbl.spaces")
+                    state.conversation_of_ring(AccountId::PRIMARY, &ring),
+                    (home.clone(), Some("19:dm@unq.gbl.spaces".to_owned()))
+                );
+                assert_eq!(
+                    state.conversation_of_ring(AccountId(2), &ring),
+                    (ScopeKey::home(AccountId(2)), None)
                 );
                 let group = calling::IncomingRing {
                     is_group: true,
                     ..ring
                 };
-                assert_eq!(state.conversation_of_ring(&group), None);
+                assert_eq!(
+                    state.conversation_of_ring(AccountId::PRIMARY, &group),
+                    (home, None)
+                );
             })
         });
     }

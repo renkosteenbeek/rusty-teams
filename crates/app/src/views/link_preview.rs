@@ -10,6 +10,7 @@ use teams_core::{LinkPreview, first_public_link};
 use super::widgets::icon;
 use crate::app_state::AppHandle;
 use crate::data::Directory;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const CARD_WIDTH: f32 = 360.;
@@ -165,7 +166,8 @@ pub fn link_preview_card(
         .into_any_element()
 }
 
-pub fn meeting_join_chip(id: String, url: String) -> AnyElement {
+/// Join on a meeting link in a chat of `scope`, through that chat's account.
+pub fn meeting_join_chip(id: String, url: String, scope: ScopeKey) -> AnyElement {
     h_flex()
         .id(ElementId::Name(id.into()))
         .flex_none()
@@ -189,7 +191,7 @@ pub fn meeting_join_chip(id: String, url: String) -> AnyElement {
                 return;
             };
             let app = handle.0.clone();
-            app.update(cx, |state, cx| state.join_meeting_link(&url, cx));
+            app.update(cx, |state, cx| state.join_meeting_link_in(&scope, &url, cx));
         })
         .into_any_element()
 }

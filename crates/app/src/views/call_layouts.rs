@@ -173,7 +173,7 @@ fn chat_bubbles(
                     .text_size(px(13.))
                     .cursor_pointer()
                     .child(person_avatar(
-                        &state.shown().directory,
+                        &state.call_scope().directory,
                         bubble.sender_id.as_deref(),
                         &bubble.name,
                         BUBBLE_AVATAR,
@@ -239,7 +239,7 @@ fn stacked_avatars(state: &AppState, hidden: &[&Tile], diameter: f32) -> Div {
                 .rounded_full()
                 .bg(theme::row_hover())
                 .child(person_avatar(
-                    &state.shown().directory,
+                    &state.call_scope().directory,
                     tile.user_id.as_deref(),
                     &tile.name,
                     diameter,
@@ -310,7 +310,7 @@ fn overflow_tile(
                         .cursor_pointer()
                         .hover(|row| row.bg(theme::row_hover()))
                         .child(person_avatar(
-                            &app.read(cx).shown().directory,
+                            &app.read(cx).call_scope().directory,
                             user_id.as_deref(),
                             name,
                             HIDDEN_AVATAR,

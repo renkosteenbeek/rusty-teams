@@ -175,12 +175,14 @@ impl Composer {
             PlusAction::ScheduleMessage => self.open_schedule_picker(cx),
             PlusAction::DeliveryOptions => self.delivery_menu = true,
             PlusAction::ScheduleMeeting => {
+                let scope = self.scope(self.app.read(cx));
                 let invitees = self
                     .conversation_id
                     .as_deref()
-                    .map(|chat_id| chat_invitees(self.scope(self.app.read(cx)), chat_id))
+                    .map(|chat_id| chat_invitees(scope, chat_id))
                     .unwrap_or_default();
-                open_new_meeting_with(self.app.clone(), invitees, window, cx);
+                let key = scope.key.clone();
+                open_new_meeting_with(self.app.clone(), key, invitees, window, cx);
             }
         }
         cx.notify();

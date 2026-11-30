@@ -318,7 +318,7 @@ fn person_row(
         row.own
             .then(|| {
                 state
-                    .shown()
+                    .call_scope()
                     .directory
                     .me
                     .as_ref()
@@ -351,7 +351,7 @@ fn person_row(
         .items_center()
         .hover(|row| row.bg(theme::row_hover()))
         .child(person_avatar(
-            &state.shown().directory,
+            &state.call_scope().directory,
             user_id.as_deref(),
             &row.name,
             AVATAR_SIZE,
@@ -453,7 +453,7 @@ fn lobby_section(
                     .gap(px(8.))
                     .items_center()
                     .child(person_avatar(
-                        &state.shown().directory,
+                        &state.call_scope().directory,
                         guest.user_id.as_deref(),
                         &guest.name,
                         AVATAR_SIZE,

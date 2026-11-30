@@ -15,7 +15,7 @@ use teams_core::{
 use crate::app_state::{AppEvent, AppState};
 use crate::backend::Engine;
 use crate::data::PresenceKind;
-use crate::scope::{Scope, ScopeKey};
+use crate::scope::{AccountId, Scope, ScopeKey, View};
 
 pub const NOTE_LIMIT: usize = 280;
 const WORK_LOCATION_FAILED: &str = "Work location couldn't be set. Try again.";
@@ -193,6 +193,16 @@ pub fn demo_status() -> PresenceStatus {
     }
 }
 
+/// What mutes the toasts of one account: its own Do not disturb and Busy, and a call. Its presence
+/// tells a call on another device; the window's own call mutes every account's toasts, as one
+/// person sits in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccountQuiet {
+    pub do_not_disturb: bool,
+    pub busy: bool,
+    pub in_call: bool,
+}
+
 impl Scope {
     pub fn own_presence_kind(&self) -> PresenceKind {
         match &self.directory.me {
@@ -203,8 +213,48 @@ impl Scope {
 }
 
 impl AppState {
-    pub fn own_presence_kind(&self) -> PresenceKind {
-        self.shown().own_presence_kind()
+    /// The org an account's status is read and set in. Each account has its own presence, kept
+    /// in its home org; while the per-org view shows one of its guest orgs, that org's, as Teams
+    /// keeps a presence per org the account is in.
+    pub fn status_scope(&self, account: AccountId) -> ScopeKey {
+        match &self.view {
+            View::Scope(shown) if shown.account == account => shown.clone(),
+            _ => ScopeKey::home(account),
+        }
+    }
+
+    /// The scope the status of `account` lives in, when it is open.
+    pub fn status_of(&self, account: AccountId) -> Option<&Scope> {
+        self.scope(&self.status_scope(account))
+    }
+
+    /// The account the window chrome belongs to; the avatar, the tray and status shortcuts show
+    /// and set its status.
+    pub fn chrome_account(&self) -> AccountId {
+        self.shown.account
+    }
+
+    pub fn own_presence_kind(&self, account: AccountId) -> PresenceKind {
+        self.status_of(account)
+            .map_or(PresenceKind::Unknown, Scope::own_presence_kind)
+    }
+
+    pub fn account_quiet(&self, account: AccountId) -> AccountQuiet {
+        let presence = self.own_presence_kind(account);
+        let server_in_call = self.status_of(account).is_some_and(|scope| {
+            match (scope.engine.as_ref(), scope.directory.me.as_ref()) {
+                (Some(engine), Some(me)) => crate::data::in_call(engine, &me.user_id),
+                _ => false,
+            }
+        });
+        AccountQuiet {
+            do_not_disturb: presence == PresenceKind::DoNotDisturb,
+            busy: presence == PresenceKind::Busy,
+            in_call: crate::notify::rules::in_call(
+                server_in_call,
+                self.call.as_ref().map(|call| &call.model),
+            ),
+        }
     }
 
     pub fn set_status_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -214,14 +264,14 @@ impl AppState {
         }
     }
 
-    pub fn request_status_message(&mut self, cx: &mut Context<Self>) {
-        self.status_message_request = true;
+    pub fn request_status_message(&mut self, account: AccountId, cx: &mut Context<Self>) {
+        self.status_message_request = Some(account);
         cx.emit(AppEvent::StatusMessage);
         cx.notify();
     }
 
-    pub fn take_status_message_request(&mut self) -> bool {
-        std::mem::take(&mut self.status_message_request)
+    pub fn take_status_message_request(&mut self) -> Option<AccountId> {
+        self.status_message_request.take()
     }
 
     pub fn refresh_own_status(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
@@ -251,16 +301,20 @@ impl AppState {
         cx.notify();
     }
 
+    /// Sets the status of `account` in its status org.
     pub fn set_own_availability(
         &mut self,
+        account: AccountId,
         forced: Option<ForcedAvailability>,
         cx: &mut Context<Self>,
     ) {
-        let key = self.shown.clone();
+        let key = self.status_scope(account);
         let Some(engine_or_demo) = self.own_status_engine(&key, cx) else {
             return;
         };
-        let scope = self.shown_mut();
+        let Some(scope) = self.scope_mut(&key) else {
+            return;
+        };
         let previous_status = scope.own_status.clone();
         let previous_presence = scope.own_presence_kind();
         scope.own_status = with_forced(&previous_status, forced);
@@ -284,12 +338,19 @@ impl AppState {
         );
     }
 
-    pub fn set_own_status_note(&mut self, note: Option<StatusNote>, cx: &mut Context<Self>) {
-        let key = self.shown.clone();
+    pub fn set_own_status_note(
+        &mut self,
+        account: AccountId,
+        note: Option<StatusNote>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.status_scope(account);
         let Some(engine_or_demo) = self.own_status_engine(&key, cx) else {
             return;
         };
-        let scope = self.shown_mut();
+        let Some(scope) = self.scope_mut(&key) else {
+            return;
+        };
         let previous_status = scope.own_status.clone();
         scope.own_status = with_note(&previous_status, note.clone());
         cx.emit(AppEvent::Directory);
@@ -317,11 +378,13 @@ impl AppState {
         kind: Option<WorkLocationKind>,
         cx: &mut Context<Self>,
     ) {
-        let key = self.shown.clone();
+        let key = self.status_scope(self.chrome_account());
         let Some(engine_or_demo) = self.own_status_engine(&key, cx) else {
             return;
         };
-        let scope = self.shown_mut();
+        let Some(scope) = self.scope_mut(&key) else {
+            return;
+        };
         let previous_status = scope.own_status.clone();
         let optimistic = kind.map(|kind| WorkLocation {
             kind,
@@ -391,12 +454,19 @@ mod tests {
         WorkLocationSource,
     };
 
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::Store;
+
     use super::{
         NOTE_LIMIT, NoteDuration, STATUS_CHOICES, StateSummary, StatusDuration, choice_label,
         clamp_note, duration_target, end_of_day, end_of_week, state_summary, until_label,
         with_forced, work_location_label,
     };
-    use crate::data::PresenceKind;
+    use crate::app_state::{AppState, Mode};
+    use crate::data::{Person, PresenceKind};
+    use crate::scope::{AccountId, Scope, ScopeKey};
 
     fn zone() -> FixedOffset {
         FixedOffset::east_opt(2 * 3600).unwrap()
@@ -567,5 +637,76 @@ mod tests {
             ]
         );
         assert_eq!(NoteDuration::DEFAULT, NoteDuration::Today);
+    }
+
+    #[gpui_kit::test]
+    fn each_account_sets_its_own_status_and_mutes_only_its_own_toasts(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mode = Mode {
+            demo: true,
+            ..Mode::default()
+        };
+        let primary = ScopeKey::home(AccountId::PRIMARY);
+        let guest = ScopeKey::guest(AccountId::PRIMARY, "ab-12");
+        let second = ScopeKey::home(AccountId(2));
+        let scope = |key: &ScopeKey| {
+            let mut scope = Scope::open(
+                key.clone(),
+                Arc::new(Store::open_in_memory().unwrap()),
+                mode,
+            );
+            scope.directory.me = Some(Person {
+                user_id: "me".into(),
+                display_name: "Me".into(),
+            });
+            scope
+        };
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(scope(&primary), settings, mode);
+                state.scopes.push(scope(&guest));
+                state.scopes.push(scope(&second));
+                state
+            })
+        });
+        let forced = |kind| {
+            Some(ForcedAvailability {
+                kind,
+                expires_at: None,
+            })
+        };
+        let kind_in = |state: &AppState, key: &ScopeKey| {
+            state
+                .scope(key)
+                .and_then(|scope| scope.own_status.forced)
+                .map(|forced| forced.kind)
+        };
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.set_own_availability(AccountId(2), forced(ForcedKind::DoNotDisturb), cx);
+                assert_eq!(kind_in(state, &second), Some(ForcedKind::DoNotDisturb));
+                assert_eq!(kind_in(state, &primary), None);
+                assert!(state.account_quiet(AccountId(2)).do_not_disturb);
+                assert!(!state.account_quiet(AccountId::PRIMARY).do_not_disturb);
+                assert_eq!(state.status_scope(state.chrome_account()), primary);
+                state.show_scope(&guest, cx);
+                state.set_own_availability(AccountId::PRIMARY, forced(ForcedKind::Busy), cx);
+                assert_eq!(kind_in(state, &guest), Some(ForcedKind::Busy));
+                assert_eq!(
+                    kind_in(state, &primary),
+                    None,
+                    "the shown guest org has its own"
+                );
+                assert!(state.account_quiet(AccountId::PRIMARY).busy);
+                assert!(!state.account_quiet(AccountId(2)).busy);
+                state.show_all(cx);
+                assert_eq!(state.status_scope(AccountId::PRIMARY), primary);
+                assert_eq!(state.status_scope(AccountId(2)), second);
+                state.set_own_availability(AccountId::PRIMARY, None, cx);
+                assert_eq!(kind_in(state, &primary), None);
+                assert_eq!(kind_in(state, &second), Some(ForcedKind::DoNotDisturb));
+            })
+        });
     }
 }

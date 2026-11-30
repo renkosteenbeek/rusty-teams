@@ -237,6 +237,7 @@ impl AppState {
     /// account in the order of `keys`.
     pub(crate) fn open_scopes(&mut self, keys: &[ScopeKey]) {
         for key in keys {
+            self.load_speed_dial(key.account);
             if self.scope(key).is_some() {
                 continue;
             }
@@ -306,7 +307,7 @@ impl AppState {
         self.view.is_all() || self.shown == ScopeKey::home(AccountId::PRIMARY)
     }
 
-    /// Calls go through the primary account; the All accounts view holds it.
+    /// The Calls page of the shown org's account; the All accounts view merges every account's.
     pub fn calls_tab_available(&self) -> bool {
         self.view.is_all() || self.calls_available(&self.shown)
     }

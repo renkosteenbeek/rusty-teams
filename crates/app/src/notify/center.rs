@@ -23,7 +23,7 @@ use super::platform::{
 use super::ring_view::RingView;
 use super::rules::{
     ChatKind, Decision, Environment, Incoming, Preview, Settings, SoundThrottle, decide,
-    decide_proposal, in_call, meeting_start_sound, ringtone_for, should_flash, should_ringback,
+    decide_proposal, meeting_start_sound, ringtone_for, should_flash, should_ringback,
     shows_preview,
 };
 use super::settings;
@@ -45,11 +45,11 @@ use crate::agents::{AgentRun, AgentRunsEvent, RunState};
 use crate::app_state::{AppEvent, AppState};
 use crate::appearance::AppIcon;
 use crate::autostart::{self, StartupSettings};
-use crate::call::DemoScene;
-use crate::data::{self, Directory, PresenceKind};
+use crate::call::{DemoScene, RingKey};
+use crate::data::Directory;
 use crate::own_status;
 use crate::runtime;
-use crate::scope::ScopeKey;
+use crate::scope::{AccountId, ScopeKey};
 use crate::settings_section::SettingsSection;
 use crate::sidebar_model::unread_chat_count;
 use crate::single_instance;
@@ -66,7 +66,7 @@ const AGENT_BODY_LINES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CallToast {
-    Ring(u64),
+    Ring(RingKey),
     Meeting(u64),
 }
 
@@ -522,6 +522,8 @@ impl NotificationCenter {
         self.refresh_badge(cx);
     }
 
+    /// The environment of a notification of `scope`: Do not disturb, Busy and a call on another
+    /// device are those of its account; the window's own call and Pause notifications cover all.
     fn environment(
         &self,
         scope: &ScopeKey,
@@ -532,24 +534,15 @@ impl NotificationCenter {
         let selected = state.selection.as_ref().is_some_and(|selection| {
             selection.scope == *scope && selection.conversation_id() == conversation_id
         });
-        let own_do_not_disturb = own_do_not_disturb(state);
-        let own_busy = own_presence(state) == PresenceKind::Busy;
-        let server_in_call = match (
-            state.shown().engine.as_ref(),
-            state.shown().directory.me.as_ref(),
-        ) {
-            (Some(engine), Some(me)) => data::in_call(engine, &me.user_id),
-            _ => false,
-        };
-        let in_call = in_call(server_in_call, state.call.as_ref().map(|call| &call.model));
+        let quiet = state.account_quiet(scope.account);
         let paused = state.notifications_paused(chrono::Utc::now());
         Environment {
             chat_in_foreground: selected && self.main_window_active(cx),
             system_quiet: platform::system_quiet(),
-            own_do_not_disturb,
+            own_do_not_disturb: quiet.do_not_disturb,
             paused,
-            own_busy,
-            in_call,
+            own_busy: quiet.busy,
+            in_call: quiet.in_call,
         }
     }
 
@@ -630,9 +623,9 @@ impl NotificationCenter {
         self.sync_windows(cx);
     }
 
-    fn own_feature_decision(&self, cx: &mut Context<Self>) -> Decision {
-        let shown = self.app.read(cx).shown.clone();
-        let environment = self.environment(&shown, "", cx);
+    /// Toasts of Rusty Teams' own features for `scope`, which follow its account's status.
+    fn own_feature_decision(&self, scope: &ScopeKey, cx: &mut Context<Self>) -> Decision {
+        let environment = self.environment(scope, "", cx);
         decide_proposal(
             &self.settings,
             teams_core::DesktopNotifications::MatchAllChats,
@@ -647,7 +640,7 @@ impl NotificationCenter {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.own_feature_decision(cx).toast {
+        if !self.own_feature_decision(scope, cx).toast {
             return;
         }
         let state = self.app.read(cx);
@@ -682,7 +675,8 @@ impl NotificationCenter {
     }
 
     pub fn present_agent_run(&mut self, run: &AgentRun, cx: &mut Context<Self>) {
-        let decision = self.own_feature_decision(cx);
+        let primary = self.app.read(cx).primary().key.clone();
+        let decision = self.own_feature_decision(&primary, cx);
         if !decision.toast {
             return;
         }
@@ -850,10 +844,10 @@ impl NotificationCenter {
     fn call_toasts(&self, cx: &App) -> Vec<(CallToast, f32)> {
         let state = self.app.read(cx);
         let in_call = state.call.is_some();
-        let rings = state
-            .rings
-            .ringing()
-            .map(|entry| (CallToast::Ring(entry.ring.ring_id), ring_height(in_call)));
+        let rings = state.rings.ringing().map(|entry| {
+            let notes = usize::from(in_call) + usize::from(state.ring_org(entry.account).is_some());
+            (CallToast::Ring(entry.key()), ring_height(notes))
+        });
         let meetings = state
             .meeting_toasts
             .entries()
@@ -893,7 +887,7 @@ impl NotificationCenter {
         }
     }
 
-    fn finish_ring_card(&mut self, ring_id: u64, cx: &mut Context<Self>) {
+    fn finish_ring_card(&mut self, key: RingKey, cx: &mut Context<Self>) {
         #[cfg(target_os = "linux")]
         {
             let still_ringing = self
@@ -901,9 +895,9 @@ impl NotificationCenter {
                 .read(cx)
                 .rings
                 .ringing()
-                .any(|entry| entry.ring.ring_id == ring_id);
+                .any(|entry| entry.key() == key);
             if !still_ringing {
-                self.queue_desktop_close(DesktopKey::Ring(ring_id));
+                self.queue_desktop_close(DesktopKey::Ring(key));
             }
         }
         self.sync_windows(cx);
@@ -998,9 +992,7 @@ impl NotificationCenter {
             options,
             cx,
             move |center, _, cx| match key {
-                CallToast::Ring(ring_id) => {
-                    AnyView::from(cx.new(|cx| RingView::new(center, ring_id, cx)))
-                }
+                CallToast::Ring(key) => AnyView::from(cx.new(|cx| RingView::new(center, key, cx))),
                 CallToast::Meeting(toast_id) => {
                     AnyView::from(cx.new(|cx| MeetingToastView::new(center, toast_id, cx)))
                 }
@@ -1059,8 +1051,14 @@ impl NotificationCenter {
             .update(cx, |state, cx| state.join_meeting_toast(id, cx));
     }
 
+    /// Meeting reminders come from the primary account's calendar and follow its status.
     fn reminders_quiet(&self, cx: &App) -> bool {
-        platform::system_quiet() || own_do_not_disturb(self.app.read(cx))
+        platform::system_quiet()
+            || self
+                .app
+                .read(cx)
+                .account_quiet(AccountId::PRIMARY)
+                .do_not_disturb
     }
 
     fn on_rings_changed(&mut self, cx: &mut Context<Self>) {
@@ -1439,9 +1437,10 @@ impl NotificationCenter {
                 .map(|entry| {
                     (
                         desktop_payload::ring_payload(
-                            entry.ring.ring_id,
+                            entry.key(),
                             entry.caller_name(),
                             entry.subtitle(),
+                            state.ring_org(entry.account).as_deref(),
                             entry.ring.video,
                             &ring_labels,
                         ),
@@ -1555,18 +1554,17 @@ impl NotificationCenter {
                 self.activate(id, cx);
             }
             DesktopKey::Message(id) if action_id == action::MARK_READ => self.mark_read(id, cx),
-            DesktopKey::Ring(ring_id) if action_id == action::DECLINE => {
-                self.queue_desktop_close(DesktopKey::Ring(ring_id));
-                self.app
-                    .update(cx, |state, cx| state.decline_ring(ring_id, cx));
+            DesktopKey::Ring(key) if action_id == action::DECLINE => {
+                self.queue_desktop_close(DesktopKey::Ring(key));
+                self.app.update(cx, |state, cx| state.decline_ring(key, cx));
             }
-            DesktopKey::Ring(ring_id) if action_id == action::ACCEPT_AUDIO => {
-                self.queue_desktop_close(DesktopKey::Ring(ring_id));
-                self.accept_ring(ring_id, calling::AcceptMode::Audio, cx);
+            DesktopKey::Ring(key) if action_id == action::ACCEPT_AUDIO => {
+                self.queue_desktop_close(DesktopKey::Ring(key));
+                self.accept_ring(key, calling::AcceptMode::Audio, cx);
             }
-            DesktopKey::Ring(ring_id) if action_id == action::ACCEPT_VIDEO => {
-                self.queue_desktop_close(DesktopKey::Ring(ring_id));
-                self.accept_ring(ring_id, calling::AcceptMode::Video, cx);
+            DesktopKey::Ring(key) if action_id == action::ACCEPT_VIDEO => {
+                self.queue_desktop_close(DesktopKey::Ring(key));
+                self.accept_ring(key, calling::AcceptMode::Video, cx);
             }
             DesktopKey::Meeting(toast_id)
                 if action_id == action::JOIN || action_id == action::DEFAULT =>
@@ -1594,17 +1592,13 @@ impl NotificationCenter {
                         kind,
                         expires_at: None,
                     };
-                    self.app
-                        .update(cx, |state, cx| state.set_own_availability(Some(forced), cx));
-                    self.sync_tray(cx);
+                    self.set_chrome_status(Some(forced), cx);
                 }
                 TrayCommand::SetStatusDuration(duration) => {
-                    let Some(kind) = self
-                        .app
-                        .read(cx)
-                        .shown()
-                        .own_status
-                        .forced
+                    let state = self.app.read(cx);
+                    let Some(kind) = state
+                        .status_of(state.chrome_account())
+                        .and_then(|scope| scope.own_status.forced)
                         .map(|forced| forced.kind)
                         .filter(|kind| *kind != ForcedKind::Available)
                     else {
@@ -1614,15 +1608,9 @@ impl NotificationCenter {
                         kind,
                         expires_at: Some(duration.expires_at(Local::now())),
                     };
-                    self.app
-                        .update(cx, |state, cx| state.set_own_availability(Some(forced), cx));
-                    self.sync_tray(cx);
+                    self.set_chrome_status(Some(forced), cx);
                 }
-                TrayCommand::ResetStatus => {
-                    self.app
-                        .update(cx, |state, cx| state.set_own_availability(None, cx));
-                    self.sync_tray(cx);
-                }
+                TrayCommand::ResetStatus => self.set_chrome_status(None, cx),
                 TrayCommand::Notifications => {
                     self.raise_main_window(cx);
                     self.app.update(cx, |state, cx| {
@@ -1632,6 +1620,15 @@ impl NotificationCenter {
                 TrayCommand::Quit => cx.quit(),
             }
         }
+    }
+
+    /// The tray shows and sets the status of the account the window chrome belongs to.
+    fn set_chrome_status(&mut self, forced: Option<ForcedAvailability>, cx: &mut Context<Self>) {
+        self.app.update(cx, |state, cx| {
+            let account = state.chrome_account();
+            state.set_own_availability(account, forced, cx)
+        });
+        self.sync_tray(cx);
     }
 
     fn toggle_main_window(&mut self, cx: &mut Context<Self>) {
@@ -1647,17 +1644,16 @@ impl NotificationCenter {
         }
     }
 
-    pub fn accept_ring(&mut self, ring_id: u64, mode: calling::AcceptMode, cx: &mut Context<Self>) {
+    pub fn accept_ring(&mut self, key: RingKey, mode: calling::AcceptMode, cx: &mut Context<Self>) {
         self.raise_main_window(cx);
         self.app
-            .update(cx, |state, cx| state.accept_ring(ring_id, mode, cx));
-        self.finish_ring_card(ring_id, cx);
+            .update(cx, |state, cx| state.accept_ring(key, mode, cx));
+        self.finish_ring_card(key, cx);
     }
 
-    pub fn decline_ring(&mut self, ring_id: u64, cx: &mut Context<Self>) {
-        self.app
-            .update(cx, |state, cx| state.decline_ring(ring_id, cx));
-        self.finish_ring_card(ring_id, cx);
+    pub fn decline_ring(&mut self, key: RingKey, cx: &mut Context<Self>) {
+        self.app.update(cx, |state, cx| state.decline_ring(key, cx));
+        self.finish_ring_card(key, cx);
     }
 
     fn raise_main_window(&mut self, cx: &mut Context<Self>) {
@@ -1991,36 +1987,19 @@ fn window_is_open(window_id: WindowId, cx: &App) -> bool {
         .any(|window| window.window_id() == window_id)
 }
 
-fn own_presence(state: &AppState) -> PresenceKind {
-    state
-        .shown()
-        .directory
-        .me
-        .as_ref()
-        .map_or(PresenceKind::Unknown, |me| {
-            state.shown().directory.presence_of(&me.user_id).kind()
-        })
-}
-
-fn own_do_not_disturb(state: &AppState) -> bool {
-    own_presence(state) == PresenceKind::DoNotDisturb
-}
-
 fn tray_presence_from(state: &AppState, mention: bool) -> TrayPresence {
-    let summary = own_status::state_summary(
-        &state.shown().own_status,
-        own_presence(state),
-        &Local::now(),
-    );
+    let account = state.chrome_account();
+    let status = state
+        .status_of(account)
+        .map(|scope| scope.own_status.clone())
+        .unwrap_or_default();
+    let summary =
+        own_status::state_summary(&status, state.own_presence_kind(account), &Local::now());
     let title = match &summary.until {
         Some(until) => format!("{} {until}", summary.label),
         None => summary.label.to_owned(),
     };
-    TrayPresence::new(
-        title,
-        state.shown().own_status.forced.map(|forced| forced.kind),
-        mention,
-    )
+    TrayPresence::new(title, status.forced.map(|forced| forced.kind), mention)
 }
 
 fn sync_loop(handle: &mut Option<SoundHandle>, audible: bool, tone: CallTone, cx: &App) {
@@ -2075,11 +2054,10 @@ const CLOSED_BY_USER: u32 = 2;
 #[cfg(target_os = "linux")]
 fn parse_logical_key(key: &str) -> Option<DesktopKey> {
     let (kind, id) = key.split_once(':')?;
-    let id = id.parse().ok()?;
     match kind {
-        "message" => Some(DesktopKey::Message(id)),
-        "ring" => Some(DesktopKey::Ring(id)),
-        "meeting" => Some(DesktopKey::Meeting(id)),
+        "message" => Some(DesktopKey::Message(id.parse().ok()?)),
+        "ring" => Some(DesktopKey::Ring(id.parse().ok()?)),
+        "meeting" => Some(DesktopKey::Meeting(id.parse().ok()?)),
         _ => None,
     }
 }
@@ -2262,18 +2240,24 @@ mod tests {
     fn call_cards_while_desktop_connected_keep_rings_and_meetings() {
         use super::{CallToast, call_cards_while_desktop_connected};
 
+        let ring = |account, ring_id| {
+            CallToast::Ring(crate::call::RingKey {
+                account: crate::scope::AccountId(account),
+                ring_id,
+            })
+        };
         let toasts = vec![
-            (CallToast::Ring(7), 140.),
+            (ring(1, 7), 140.),
             (CallToast::Meeting(3), 96.),
-            (CallToast::Ring(9), 140.),
+            (ring(2, 7), 140.),
         ];
         let cards = call_cards_while_desktop_connected(&toasts);
         assert_eq!(
             cards,
             vec![
-                (CallToast::Ring(7), 140.),
+                (ring(1, 7), 140.),
                 (CallToast::Meeting(3), 96.),
-                (CallToast::Ring(9), 140.)
+                (ring(2, 7), 140.)
             ]
         );
     }
@@ -2283,7 +2267,15 @@ mod tests {
     fn ring_card_close_token_matches_the_published_ring() {
         use super::DesktopKey;
 
-        assert_eq!(DesktopKey::Ring(7).replace_token(), "ring:7");
+        let key = crate::call::RingKey {
+            account: crate::scope::AccountId(2),
+            ring_id: 7,
+        };
+        assert_eq!(DesktopKey::Ring(key).replace_token(), "ring:2-7");
+        assert_eq!(
+            super::parse_logical_key("ring:2-7"),
+            Some(DesktopKey::Ring(key))
+        );
     }
 
     fn sidebar() -> Sidebar {

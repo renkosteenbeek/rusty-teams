@@ -17,6 +17,7 @@ use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::call::{FormValues, Invitee, default_window, draft_from_form};
 use crate::i18n::tr;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const DIALOG_WIDTH: f32 = 520.;
@@ -31,6 +32,8 @@ const REPEAT_WIDTH: f32 = 180.;
 
 struct MeetingForm {
     state: Entity<AppState>,
+    /// The org the meeting is scheduled from; its account's Outlook holds it.
+    scope: ScopeKey,
     title: Entity<InputState>,
     people: Entity<NewChatDraft>,
     date: Entity<DatePickerState>,
@@ -45,6 +48,7 @@ struct MeetingForm {
 impl MeetingForm {
     fn new(
         state: Entity<AppState>,
+        scope: ScopeKey,
         when: Option<(NaiveDateTime, NaiveDateTime)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -54,7 +58,11 @@ impl MeetingForm {
             InputState::new(window, cx).placeholder(tr("calls.meeting.title_placeholder"))
         });
         let people_state = state.clone();
-        let people = cx.new(|cx| NewChatDraft::new(people_state, window, cx).compact());
+        let people = cx.new(|cx| {
+            let mut people = NewChatDraft::new(people_state, window, cx).compact();
+            people.set_scope(&scope, window, cx);
+            people
+        });
         let date = cx.new(|cx| {
             let mut picker = DatePickerState::new(window, cx).date_format(DATE_FORMAT);
             picker.set_date(start_moment.date(), window, cx);
@@ -77,6 +85,7 @@ impl MeetingForm {
         });
         MeetingForm {
             state,
+            scope,
             title,
             people,
             date,
@@ -118,7 +127,12 @@ impl MeetingForm {
             details: self.details.read(cx).value().to_string(),
             people,
         };
-        let time_zone_name = self.state.read(cx).shown().own_time_zone.clone();
+        let account = self.scope.account;
+        let time_zone_name = self
+            .state
+            .read(cx)
+            .scope(&ScopeKey::home(account))
+            .and_then(|scope| scope.own_time_zone.clone());
         let draft = match draft_from_form(values, &Local, time_zone_name) {
             Ok(draft) => draft,
             Err(message) => {
@@ -131,7 +145,7 @@ impl MeetingForm {
         self.sending = true;
         let created = self
             .state
-            .update(cx, |state, cx| state.create_meeting(draft, cx));
+            .update(cx, |state, cx| state.create_meeting(account, draft, cx));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = created
@@ -245,8 +259,10 @@ impl Render for MeetingForm {
     }
 }
 
+/// New meeting of the Calendar page, in the primary account's calendar.
 pub fn open_new_meeting(state: Entity<AppState>, window: &mut Window, cx: &mut App) {
-    open_new_meeting_with(state, Vec::new(), window, cx);
+    let primary = state.read(cx).primary().key.clone();
+    open_new_meeting_with(state, primary, Vec::new(), window, cx);
 }
 
 /// New meeting with the date and times already set, e.g. from a block picked on the grid.
@@ -259,26 +275,30 @@ pub fn open_new_meeting_at(
     cx: &mut App,
 ) {
     let when = (date.and_time(start), date.and_time(end));
-    open_meeting_form(state, Vec::new(), Some(when), window, cx);
+    let primary = state.read(cx).primary().key.clone();
+    open_meeting_form(state, primary, Vec::new(), Some(when), window, cx);
 }
 
+/// New meeting with `people` from a chat or profile of `scope`, in that account's calendar.
 pub fn open_new_meeting_with(
     state: Entity<AppState>,
+    scope: ScopeKey,
     people: Vec<Pick>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_meeting_form(state, people, None, window, cx);
+    open_meeting_form(state, scope, people, None, window, cx);
 }
 
 fn open_meeting_form(
     state: Entity<AppState>,
+    scope: ScopeKey,
     people: Vec<Pick>,
     when: Option<(NaiveDateTime, NaiveDateTime)>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let form = cx.new(|cx| MeetingForm::new(state, when, window, cx));
+    let form = cx.new(|cx| MeetingForm::new(state, scope, when, window, cx));
     if !people.is_empty() {
         let draft = form.read(cx).people.clone();
         draft.update(cx, |draft, cx| draft.set_chips(people, cx));

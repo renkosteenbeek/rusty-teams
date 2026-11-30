@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -200,19 +200,25 @@ pub struct AppState {
     pub google_connect_generation: u64,
     pub calendar_nudge: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     pub calls_list: crate::call::CallsList,
-    pub speed_dial: Vec<crate::call::SpeedDialEntry>,
+    /// The speed dial of every account loaded so far.
+    pub speed_dials: HashMap<AccountId, Vec<crate::call::SpeedDialEntry>>,
     pub forward_request: Option<ForwardSource>,
     pub forward_selection: Option<ForwardSelection>,
     pub image_viewer_request: Option<ViewerRequest>,
     pub notifications_paused_until: Option<chrono::DateTime<chrono::Utc>>,
     pub status_menu_open: bool,
-    pub status_message_request: bool,
+    /// The account whose status message the dialog edits once it opens.
+    pub status_message_request: Option<AccountId>,
     pub profile_request: Option<ProfileRequest>,
     pub call: Option<ActiveCall>,
     pub held_call: Option<ActiveCall>,
     pub call_end: Option<crate::call::end_screen::CallEndScreen>,
     pub call_media: Option<Entity<CallMedia>>,
-    pub call_launcher: Option<Arc<CallLauncher>>,
+    /// The call registration of every account that has one; an account calls and rings only
+    /// through its own.
+    pub call_launchers: HashMap<AccountId, Arc<CallLauncher>>,
+    /// A ring of another account accepted while a call still ends; answered once it has ended.
+    pub pending_answer: Option<crate::call::PendingAnswer>,
     pub call_count: u64,
     pub call_share_sound: bool,
     pub call_share_motion: bool,
@@ -321,7 +327,10 @@ pub fn target_title(sidebar: &Sidebar, target: &Target) -> String {
 
 impl AppState {
     pub fn new(scope: Scope, settings: Arc<Store>, mode: Mode) -> Self {
-        let speed_dial = crate::call::speed_dial::load(&settings);
+        let speed_dials = HashMap::from([(
+            AccountId::PRIMARY,
+            crate::call::speed_dial::load(&settings, AccountId::PRIMARY),
+        )]);
         let notifications_paused_until = crate::notify::pause::load(&settings);
         let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&settings);
         let regional_prefs = crate::regional_format::load_regional_prefs(&settings);
@@ -359,19 +368,20 @@ impl AppState {
             google_connect_generation: 0,
             calendar_nudge: None,
             calls_list: crate::call::CallsList::default(),
-            speed_dial,
+            speed_dials,
             forward_request: None,
             forward_selection: None,
             image_viewer_request: None,
             notifications_paused_until,
             status_menu_open: false,
-            status_message_request: false,
+            status_message_request: None,
             profile_request: None,
             call: None,
             call_end: None,
             held_call: None,
             call_media: None,
-            call_launcher: None,
+            call_launchers: HashMap::new(),
+            pending_answer: None,
             call_count: 0,
             call_share_sound: false,
             call_share_motion: false,
@@ -1339,10 +1349,14 @@ impl AppState {
                 cx.emit(AppEvent::Status);
                 cx.notify();
             }
-            BackendEvent::Calls(launcher) => {
+            BackendEvent::Calls(account, launcher) => {
+                if self.accounts.get(account).is_none() {
+                    launcher.stop();
+                    return;
+                }
                 launcher.set_default_camera(self.call_camera.clone());
                 launcher.set_default_mic(self.call_mic);
-                self.call_launcher = Some(launcher);
+                self.call_launchers.insert(account, launcher);
                 self.load_own_time_zone(cx);
             }
             BackendEvent::Calendar(events) => {
@@ -1350,7 +1364,11 @@ impl AppState {
                 self.refresh_visible_calendar(cx);
             }
             BackendEvent::CalendarNudge(nudge) => self.calendar_nudge = Some(nudge),
-            BackendEvent::Ring(event) => self.on_engine_event(event, cx),
+            BackendEvent::Ring(account, event) => {
+                if self.accounts.get(account).is_some() {
+                    self.on_engine_event(account, event, cx);
+                }
+            }
             BackendEvent::Orgs(account, list) => self.take_org_list(account, list, cx),
             BackendEvent::Identity(account, identity, reply) => {
                 self.take_identity(account, identity, reply, cx)

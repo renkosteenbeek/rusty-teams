@@ -408,8 +408,9 @@ impl Composer {
         command: SlashCommand,
         cx: &mut Context<Self>,
     ) {
+        let account = self.scope(self.app.read(cx)).key.account;
         self.app.update(cx, |state, cx| {
-            state.set_own_availability(forced, cx);
+            state.set_own_availability(account, forced, cx);
             if let Some(text) = command.confirmation() {
                 state.raise_notice(text.to_owned(), None, cx);
             }

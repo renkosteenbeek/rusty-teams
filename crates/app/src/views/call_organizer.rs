@@ -732,7 +732,7 @@ pub fn render_focus_stage(
 ) -> Option<AnyElement> {
     let call = state.call.as_ref()?;
     let model = &call.model;
-    let me = state.shown().directory.me.as_ref();
+    let me = state.call_scope().directory.me.as_ref();
     let (name, user_id, speaking, muted, key) = if focus.own {
         (
             "You".to_owned(),
@@ -773,7 +773,7 @@ pub fn render_focus_stage(
                 .items_center()
                 .justify_center()
                 .child(person_avatar(
-                    &state.shown().directory,
+                    &state.call_scope().directory,
                     user_id.as_deref(),
                     &name,
                     FOCUS_AVATAR,

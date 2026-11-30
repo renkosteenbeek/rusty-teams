@@ -7,6 +7,7 @@ use super::actions::NOT_CONNECTED_NOTICE;
 use super::agenda::demo_join_url;
 use crate::app_state::AppState;
 use crate::runtime;
+use crate::scope::{AccountId, ScopeKey};
 
 const AGENDA_KEYS: [&str; 4] = ["body", "bodyContent", "bodyContentType", "bodyPreview"];
 const HALF_HOUR_MINUTES: i64 = 30;
@@ -138,36 +139,46 @@ fn demo_event(draft: &MeetingDraft, serial: u64) -> CalendarEvent {
 }
 
 impl AppState {
+    /// Reads the mailbox time zone of every account with a call registration, which new meetings
+    /// of that account are written in.
     pub fn load_own_time_zone(&mut self, cx: &mut Context<Self>) {
-        let Some(launcher) = self.call_launcher.clone() else {
-            return;
-        };
-        let key = self.shown.clone();
-        let scope = self.shown_mut();
-        if scope.own_time_zone.is_some()
-            || scope.own_time_zone_requested
-            || scope.own_email.is_empty()
-        {
-            return;
-        }
-        scope.own_time_zone_requested = true;
-        let mail = scope.own_email.clone();
-        let looked_up = runtime::spawn(async move { launcher.time_zone_name(&mail).await });
-        cx.spawn(async move |this, cx| {
-            let time_zone_name = looked_up.await.ok().flatten();
-            this.update(cx, |state, _| {
-                if let Some(scope) = state.scope_mut(&key) {
-                    scope.own_time_zone_requested = time_zone_name.is_some();
-                    scope.own_time_zone = time_zone_name;
-                }
+        let launchers: Vec<_> = self
+            .call_launchers
+            .iter()
+            .map(|(account, launcher)| (ScopeKey::home(*account), launcher.clone()))
+            .collect();
+        for (key, launcher) in launchers {
+            let Some(scope) = self.scope_mut(&key) else {
+                continue;
+            };
+            if scope.own_time_zone.is_some()
+                || scope.own_time_zone_requested
+                || scope.own_email.is_empty()
+            {
+                continue;
+            }
+            scope.own_time_zone_requested = true;
+            let mail = scope.own_email.clone();
+            let looked_up = runtime::spawn(async move { launcher.time_zone_name(&mail).await });
+            cx.spawn(async move |this, cx| {
+                let time_zone_name = looked_up.await.ok().flatten();
+                this.update(cx, |state, _| {
+                    if let Some(scope) = state.scope_mut(&key) {
+                        scope.own_time_zone_requested = time_zone_name.is_some();
+                        scope.own_time_zone = time_zone_name;
+                    }
+                })
+                .ok();
             })
-            .ok();
-        })
-        .detach();
+            .detach();
+        }
     }
 
+    /// Creates a meeting in the Outlook calendar of `account`. The primary account also writes
+    /// to the calendars picked in Settings; another account writes to its own Outlook only.
     pub fn create_meeting(
         &mut self,
+        account: AccountId,
         draft: MeetingDraft,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<(), String>> {
@@ -183,14 +194,19 @@ impl AppState {
             let _ = sender.send(Err(READ_ONLY_MESSAGE.to_owned()));
             return receiver;
         }
-        let Some(launcher) = self.call_launcher.clone() else {
+        let Some(launcher) = self.launcher(account) else {
             let _ = sender.send(Err(NOT_CONNECTED_NOTICE.to_owned()));
             return receiver;
         };
         let accounts = store::load_calendar_accounts(&self.settings);
         let settings = self.settings.clone();
         let created = runtime::spawn(async move {
-            super::meeting_create::create_across_targets(launcher, draft, accounts, settings).await
+            if account.is_primary() {
+                super::meeting_create::create_across_targets(launcher, draft, accounts, settings)
+                    .await
+            } else {
+                launcher.create_meeting(draft).await
+            }
         });
         cx.spawn(async move |this, cx| {
             let outcome = created
@@ -294,7 +310,7 @@ impl AppState {
         let occurrence_start = event.start;
         self.remove_calendar_event(&event_id);
         cx.notify();
-        let launcher = self.call_launcher.clone().filter(|_| !self.mode.demo);
+        let launcher = self.primary_launcher().filter(|_| !self.mode.demo);
         let Some(launcher) = launcher else {
             return;
         };
@@ -405,7 +421,7 @@ impl AppState {
         if event.source != chatsvc::CalendarSource::Outlook {
             return;
         }
-        let launcher = self.call_launcher.clone().filter(|_| !self.mode.demo);
+        let launcher = self.primary_launcher().filter(|_| !self.mode.demo);
         let Some(launcher) = launcher else {
             return;
         };
@@ -481,7 +497,7 @@ impl AppState {
                 return;
             };
             let Some(launcher) = this
-                .update(cx, |state, _| state.call_launcher.clone())
+                .update(cx, |state, _| state.primary_launcher())
                 .ok()
                 .flatten()
             else {
@@ -533,7 +549,7 @@ impl AppState {
         let calendar_id = event.calendar_id.clone();
         self.set_event_response(&event_id, response_for(reply));
         cx.notify();
-        let launcher = self.call_launcher.clone().filter(|_| !self.mode.demo);
+        let launcher = self.primary_launcher().filter(|_| !self.mode.demo);
         let Some(launcher) = launcher else {
             return;
         };

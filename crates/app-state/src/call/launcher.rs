@@ -24,40 +24,78 @@ pub(super) const NOT_READY: &str =
     "Could not reach the Teams calling service. Check your connection and try again.";
 const READY_WAIT: Duration = Duration::from_secs(30);
 
+/// The call registration of one account: its call engine, started in the background and retried
+/// until the calling service answers.
 pub struct CallLauncher {
     engine: watch::Sender<Option<CallEngine>>,
+    stopped: watch::Sender<bool>,
     default_camera: Mutex<DeviceChoice>,
     default_mic: Mutex<MicSettings>,
 }
 
 impl CallLauncher {
+    pub(crate) fn unstarted() -> CallLauncher {
+        CallLauncher {
+            engine: watch::channel(None).0,
+            stopped: watch::channel(false).0,
+            default_camera: Mutex::new(DeviceChoice::SystemDefault),
+            default_mic: Mutex::new(MicSettings::default()),
+        }
+    }
+
     pub fn start(
         transport: Arc<dyn Transport>,
         ringable: bool,
         on_event: impl Fn(EngineEvent) + Send + 'static,
     ) -> Arc<CallLauncher> {
-        let launcher = Arc::new(CallLauncher {
-            engine: watch::channel(None).0,
-            default_camera: Mutex::new(DeviceChoice::SystemDefault),
-            default_mic: Mutex::new(MicSettings::default()),
-        });
+        let launcher = Arc::new(CallLauncher::unstarted());
         let running = launcher.clone();
         crate::runtime::handle().spawn(async move {
-            let (engine, mut events) = start_with_retry(
-                || start_engine(transport.clone(), ringable),
-                &START_RETRY_STEPS,
-                START_RETRY_STEADY,
-            )
-            .await;
+            let mut stopped = running.stopped.subscribe();
+            let started = tokio::select! {
+                started = start_with_retry(
+                    || start_engine(transport.clone(), ringable),
+                    &START_RETRY_STEPS,
+                    START_RETRY_STEADY,
+                ) => started,
+                _ = stopped.wait_for(|stopped| *stopped) => return,
+            };
+            let (engine, mut events) = started;
             crate::diagnostics::record("calls: engine ready, registered with the registrar");
             engine.set_default_camera(running.default_camera.lock().expect("camera lock").clone());
             engine.set_default_mic(*running.default_mic.lock().expect("mic lock"));
             running.engine.send_replace(Some(engine));
-            while let Some(event) = events.recv().await {
-                on_event(event);
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Some(event) => on_event(event),
+                        None => return,
+                    },
+                    _ = stopped.wait_for(|stopped| *stopped) => break,
+                }
+            }
+            if let Some(engine) = running.engine.send_replace(None) {
+                engine.stop().await;
             }
         });
         launcher
+    }
+
+    /// A launcher that was stopped before its engine started, for tests of what the window
+    /// offers per account and which account a call goes through.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stopped() -> Arc<CallLauncher> {
+        let launcher = CallLauncher::unstarted();
+        launcher.stopped.send_replace(true);
+        Arc::new(launcher)
+    }
+
+    /// Unregisters the account from the calling service and ends a call it still runs.
+    pub fn stop(&self) {
+        self.stopped.send_replace(true);
+        if let Some(engine) = self.engine.send_replace(None) {
+            crate::runtime::handle().spawn(async move { engine.stop().await });
+        }
     }
 
     fn engine(&self) -> Option<CallEngine> {
@@ -70,6 +108,12 @@ impl CallLauncher {
 
     fn start_when_ready(&self, spec: CallSpec, kind: OutgoingKind) -> CallHandle {
         let (handle, control) = call_channel();
+        if *self.stopped.borrow() {
+            control.send(CallUpdate::State(CallState::Ended {
+                reason: EndReason::Failed(NOT_READY.to_owned()),
+            }));
+            return handle;
+        }
         let ready = self.engine.subscribe();
         crate::runtime::handle().spawn(queue_outgoing(ready, READY_WAIT, spec, kind, control));
         handle
@@ -367,7 +411,9 @@ where
     let mut last_failure = String::new();
     let mut failures = 0usize;
     loop {
-        let failure = match tokio::spawn(start()).await {
+        let attempt = tokio::spawn(start());
+        let _abort = AbortOnDrop(attempt.abort_handle());
+        let failure = match attempt.await {
             Ok(Ok(started)) => return started,
             Ok(Err(error)) => error.to_string(),
             Err(join_error) => format!("start task panicked: {join_error}"),
@@ -382,6 +428,15 @@ where
             last_failure = failure;
         }
         tokio::time::sleep(delay).await;
+    }
+}
+
+/// Stops an engine start that is still running when the launcher stops waiting for it.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -475,6 +530,44 @@ mod tests {
         ));
         assert_eq!(started, 2);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_launcher_ends_a_new_call_at_once() {
+        let launcher = CallLauncher::unstarted();
+        launcher.stop();
+        let mut handle = launcher.start_call(CallSpec::Echo);
+        assert_eq!(
+            handle.updates.recv().await,
+            Some(CallUpdate::State(CallState::Ended {
+                reason: EndReason::Failed(NOT_READY.to_owned())
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_engine_start_still_running_stops_with_the_wait() {
+        let (held, mut closed) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let waiting = start_with_retry(
+            move || {
+                let held = held.clone();
+                async move {
+                    let _held = held;
+                    std::future::pending::<Result<u32, String>>().await
+                }
+            },
+            &[Duration::ZERO],
+            Duration::ZERO,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), closed.recv()).await,
+            Ok(None)
+        );
     }
 
     #[tokio::test]

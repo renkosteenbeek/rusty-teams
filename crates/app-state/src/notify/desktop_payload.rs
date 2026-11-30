@@ -1,7 +1,7 @@
 use super::stack::{MENTION_DURATION, MESSAGE_DURATION, ToastModel};
 use super::text::describe;
-use crate::call::ReminderPhase;
 use crate::call::reminder::MeetingToast;
+use crate::call::{ReminderPhase, RingKey};
 
 pub mod action {
     pub const DEFAULT: &str = "default";
@@ -24,7 +24,7 @@ pub enum Urgency {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DesktopKey {
     Message(u64),
-    Ring(u64),
+    Ring(RingKey),
     Meeting(u64),
 }
 
@@ -142,10 +142,12 @@ pub fn message_payload(
     }
 }
 
+/// The ring as a desktop notification; `org` names the account's org where several accounts ring.
 pub fn ring_payload(
-    ring_id: u64,
+    key: RingKey,
     caller_name: &str,
     subtitle: &str,
+    org: Option<&str>,
     video: bool,
     labels: &RingLabels,
 ) -> DesktopPayload {
@@ -171,10 +173,13 @@ pub fn ring_payload(
         });
     }
     DesktopPayload {
-        key: DesktopKey::Ring(ring_id),
-        replace_key: format!("ring:{ring_id}"),
+        key: DesktopKey::Ring(key),
+        replace_key: format!("ring:{key}"),
         summary: caller_name.to_owned(),
-        body: subtitle.to_owned(),
+        body: match org {
+            Some(org) => format!("{subtitle} \u{b7} {org}"),
+            None => subtitle.to_owned(),
+        },
         actions,
         timeout_ms: 0,
         urgency: Urgency::Critical,
@@ -318,10 +323,45 @@ mod tests {
         assert_ne!(a.key, b.key);
     }
 
+    fn ring(ring_id: u64) -> RingKey {
+        RingKey {
+            account: crate::scope::AccountId::PRIMARY,
+            ring_id,
+        }
+    }
+
+    #[test]
+    fn a_ring_of_one_of_several_accounts_names_its_org_and_keeps_its_account() {
+        let key = RingKey {
+            account: crate::scope::AccountId(2),
+            ring_id: 3,
+        };
+        let payload = ring_payload(
+            key,
+            "Alex",
+            "Incoming audio call",
+            Some("Fabrikam"),
+            false,
+            &ring_labels(),
+        );
+        assert_eq!(payload.body, "Incoming audio call \u{b7} Fabrikam");
+        assert_eq!(payload.key, DesktopKey::Ring(key));
+        assert_eq!(payload.replace_key, "ring:2-3");
+        assert_eq!(DesktopKey::Ring(key).replace_token(), "ring:2-3");
+    }
+
     #[test]
     fn audio_ring_has_no_timeout_and_no_video_action() {
-        let payload = ring_payload(3, "Alex", "Incoming audio call", false, &ring_labels());
+        let payload = ring_payload(
+            ring(3),
+            "Alex",
+            "Incoming audio call",
+            None,
+            false,
+            &ring_labels(),
+        );
         assert_eq!(payload.timeout_ms, 0);
+        assert_eq!(payload.body, "Incoming audio call");
         assert_eq!(payload.urgency, Urgency::Critical);
         let ids: Vec<_> = payload.actions.iter().map(|a| a.id).collect();
         assert_eq!(ids, vec![action::DECLINE, action::ACCEPT_AUDIO]);
@@ -330,7 +370,14 @@ mod tests {
 
     #[test]
     fn video_ring_offers_audio_and_video() {
-        let payload = ring_payload(3, "Alex", "Incoming video call", true, &ring_labels());
+        let payload = ring_payload(
+            ring(3),
+            "Alex",
+            "Incoming video call",
+            None,
+            true,
+            &ring_labels(),
+        );
         let ids: Vec<_> = payload.actions.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,

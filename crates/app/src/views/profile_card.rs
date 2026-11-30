@@ -352,6 +352,7 @@ impl ProfileCard {
                             move |this, _, window, cx| {
                                 open_new_meeting_with(
                                     this.app.clone(),
+                                    this.scope.clone(),
                                     vec![invitee.clone()],
                                     window,
                                     cx,

@@ -149,10 +149,10 @@ impl AppState {
         self.backends.as_ref().is_some_and(Backends::hosts_several)
     }
 
-    /// Calls and new meetings go through the primary account, its call registration and its
-    /// Outlook calendar, so only the chats and people of its orgs offer them.
+    /// Calls and new meetings of an org go through its account's call registration; until that
+    /// has started, its chats and people offer none.
     pub fn calls_available(&self, key: &ScopeKey) -> bool {
-        key.account.is_primary()
+        self.mode.demo || self.call_launchers.contains_key(&key.account)
     }
 
     /// Registers a new account and starts its browser with the sign-in window. Its orgs appear
@@ -204,6 +204,24 @@ impl AppState {
         } else if self.shown.account == id {
             self.show_scope(&ScopeKey::home(AccountId::PRIMARY), cx);
         }
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.scope.account == id)
+        {
+            self.leave_call(cx);
+        }
+        self.call_launchers.remove(&id);
+        self.rings.forget_account(id);
+        if self
+            .pending_answer
+            .as_ref()
+            .is_some_and(|answer| answer.key.account == id)
+        {
+            self.pending_answer = None;
+        }
+        crate::call::speed_dial::save(&self.settings, id, &[]);
+        self.speed_dials.remove(&id);
         self.accounts.remove(id);
         self.save_accounts();
         if let Some(backends) = self.backends.as_mut() {
@@ -222,7 +240,12 @@ impl AppState {
             self.pending_account = None;
         }
         self.refresh_connection_banner(cx);
-        for event in [AppEvent::Sidebar, AppEvent::Activity, AppEvent::Status] {
+        for event in [
+            AppEvent::Sidebar,
+            AppEvent::Activity,
+            AppEvent::Status,
+            AppEvent::Ring,
+        ] {
             cx.emit(event);
         }
         cx.notify();
@@ -311,6 +334,7 @@ mod tests {
     use crate::app_state::Mode;
     use crate::backend::{BackendEvent, ConnectionState, ScopeEvent};
     use crate::browser_sign_in::BrowserSignInState;
+    use crate::call::CallLauncher;
     use crate::scope::Scope;
     use crate::store_set::HOME_DATABASE;
 
@@ -571,23 +595,46 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn calls_stay_with_the_primary_account(cx: &mut TestAppContext) {
+    fn every_account_calls_through_its_own_launcher_once_it_has_one(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let app = app(cx, directory.path(), Arc::new(Browsers::default()));
+        let second = ScopeKey::home(AccountId(2));
         cx.update(|cx| {
             app.update(cx, |state, cx| {
+                assert!(!state.calls_available(&primary()), "no registration yet");
+                state.apply(
+                    BackendEvent::Calls(AccountId::PRIMARY, CallLauncher::stopped()),
+                    cx,
+                );
                 assert!(state.calls_available(&primary()));
                 assert!(state.calls_available(&ScopeKey::guest(AccountId::PRIMARY, GUEST)));
-                assert!(!state.calls_available(&ScopeKey::home(AccountId(2))));
                 assert!(state.calendar_available());
                 assert!(sign_in_new(state, "u2", cx));
-                online(state, ScopeKey::home(AccountId(2)), cx);
-                state.start_chat_call("unknown-chat", cx);
-                assert!(state.notice.is_none() && state.call.is_none());
-                assert!(!state.calendar_available());
-                state.show_scope(&primary(), cx);
-                state.start_chat_call("unknown-chat", cx);
-                assert!(state.notice.is_some(), "the primary account tries the call");
+                online(state, second.clone(), cx);
+                assert!(!state.calls_available(&second));
+                assert!(!state.calls_tab_available(), "no dead Calls tab");
+                state.start_chat_call(&second, "unknown-chat", cx);
+                assert!(state.notice.is_none(), "nothing tried without a launcher");
+                state.apply(
+                    BackendEvent::Calls(AccountId(2), CallLauncher::stopped()),
+                    cx,
+                );
+                assert!(state.calls_available(&second));
+                assert!(state.calls_tab_available());
+                assert!(!state.calendar_available(), "the calendar stays primary");
+                state.start_chat_call(&second, "unknown-chat", cx);
+                assert!(state.notice.is_some(), "account 2 tries the call itself");
+                state.remove_account(AccountId(2), cx);
+                assert!(!state.call_launchers.contains_key(&AccountId(2)));
+                assert!(state.call_launchers.contains_key(&AccountId::PRIMARY));
+                state.apply(
+                    BackendEvent::Calls(AccountId(2), CallLauncher::stopped()),
+                    cx,
+                );
+                assert!(
+                    !state.call_launchers.contains_key(&AccountId(2)),
+                    "a late registration of a removed account is dropped"
+                );
             })
         });
     }

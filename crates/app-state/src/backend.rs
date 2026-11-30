@@ -75,10 +75,11 @@ pub enum BackendEvent {
     /// Who an account's browser signed in as; the reply says whether its orgs may start.
     Identity(AccountId, Identity, oneshot::Sender<bool>),
     BrowserSignIn(AccountId, BrowserSignInState),
-    Calls(Arc<CallLauncher>),
+    /// The call registration of an account, on its home session.
+    Calls(AccountId, Arc<CallLauncher>),
     Calendar(Vec<CalendarEvent>),
     CalendarNudge(mpsc::UnboundedSender<()>),
-    Ring(EngineEvent),
+    Ring(AccountId, EngineEvent),
 }
 
 /// What the backend of one scope reports about its account in its org.
@@ -101,10 +102,10 @@ impl BackendEvent {
             BackendEvent::Orgs(..) => "Orgs".into(),
             BackendEvent::Identity(..) => "Identity".into(),
             BackendEvent::BrowserSignIn(..) => "BrowserSignIn".into(),
-            BackendEvent::Calls(_) => "Calls".into(),
+            BackendEvent::Calls(..) => "Calls".into(),
             BackendEvent::Calendar(_) => "Calendar".into(),
             BackendEvent::CalendarNudge(_) => "CalendarNudge".into(),
-            BackendEvent::Ring(_) => "Ring".into(),
+            BackendEvent::Ring(..) => "Ring".into(),
         }
     }
 }
@@ -240,6 +241,7 @@ struct TaskSet {
     stopped: bool,
     tasks: Vec<tokio::task::AbortHandle>,
     presence: Vec<Arc<Mutex<PresenceGate>>>,
+    calls: Option<Arc<CallLauncher>>,
 }
 
 impl AccountTasks {
@@ -264,14 +266,24 @@ impl AccountTasks {
         self.lock().presence.push(gate);
     }
 
-    /// Stops every task of the account and unregisters its presence endpoints.
+    fn keep_calls(&self, launcher: Arc<CallLauncher>) {
+        let mut set = self.lock();
+        if set.stopped {
+            launcher.stop();
+            return;
+        }
+        set.calls = Some(launcher);
+    }
+
+    /// Stops every task of the account, unregisters its presence endpoints and its calls.
     pub fn stop(&self) {
-        let (tasks, presence) = {
+        let (tasks, presence, calls) = {
             let mut set = self.lock();
             set.stopped = true;
             (
                 std::mem::take(&mut set.tasks),
                 std::mem::take(&mut set.presence),
+                set.calls.take(),
             )
         };
         for task in tasks {
@@ -281,6 +293,9 @@ impl AccountTasks {
             gate.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .set_running(false);
+        }
+        if let Some(calls) = calls {
+            calls.stop();
         }
     }
 }
@@ -324,13 +339,14 @@ async fn run_account(start: AccountStart, events: EventSender, tasks: AccountTas
     if !confirm_identity(start.account, &home, &home_events).await {
         return;
     }
+    let account = start.account;
+    let ring_events = events.clone();
+    let launcher = CallLauncher::start(start.transport.clone(), start.ringable, move |event| {
+        let _ = ring_events.send(BackendEvent::Ring(account, event));
+    });
+    tasks.keep_calls(launcher.clone());
+    let _ = events.send(BackendEvent::Calls(account, launcher));
     if start.account.is_primary() {
-        // Calls stay on the primary account's home registration in every org.
-        let ring_events = events.clone();
-        let launcher = CallLauncher::start(start.transport.clone(), start.ringable, move |event| {
-            let _ = ring_events.send(BackendEvent::Ring(event));
-        });
-        let _ = events.send(BackendEvent::Calls(launcher));
         // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
         tasks.spawn(calendar_loop(
             home.clone(),
@@ -1156,6 +1172,23 @@ mod tests {
         let ended = crate::runtime::handle()
             .block_on(async { tokio::time::timeout(Duration::from_secs(5), closed.recv()).await });
         assert_eq!(ended, Ok(None));
+    }
+
+    #[test]
+    fn stopping_an_account_stops_its_call_registration() {
+        let tasks = AccountTasks::default();
+        let launcher = Arc::new(CallLauncher::unstarted());
+        tasks.keep_calls(launcher.clone());
+        tasks.stop();
+        let late = Arc::new(CallLauncher::unstarted());
+        tasks.keep_calls(late.clone());
+        for launcher in [launcher, late] {
+            let mut handle = launcher.start_call(calling::CallSpec::Echo);
+            assert!(matches!(
+                handle.updates.try_recv(),
+                Ok(calling::CallUpdate::State(calling::CallState::Ended { .. }))
+            ));
+        }
     }
 
     #[test]

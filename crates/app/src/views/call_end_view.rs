@@ -96,7 +96,10 @@ pub fn render_call_end(app: &Entity<AppState>, state: &AppState) -> Option<AnyEl
 fn badge(state: &AppState, screen: &CallEndScreen) -> AnyElement {
     match &screen.peer {
         Some(peer) => person_avatar(
-            &state.shown().directory,
+            &state
+                .scope(&screen.scope)
+                .unwrap_or_else(|| state.shown())
+                .directory,
             peer.user_id.as_deref(),
             &peer.name,
             AVATAR_SIZE,

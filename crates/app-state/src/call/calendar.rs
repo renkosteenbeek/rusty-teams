@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use gpui_kit::Context;
 
 use super::agenda::{AgendaRow, demo_events};
+use super::history::CallSource;
 use super::list::HistoryFilter;
 use crate::app_state::{AppEvent, AppState, selection_for};
 
@@ -48,18 +49,29 @@ impl AppState {
 
     pub fn rebuild_calls_list(&mut self, cx: &mut Context<Self>) {
         let now = Utc::now();
-        let key = self.calls_scope();
+        let keys = self.call_history_scopes();
+        let several = keys.len() > 1;
+        let orgs: Vec<Option<String>> = keys
+            .iter()
+            .map(|key| several.then(|| self.org_label(key)))
+            .collect();
         let AppState {
             scopes, calls_list, ..
         } = self;
-        if let Some(scope) = scopes.iter().find(|scope| scope.key == key) {
-            calls_list.rebuild(
-                &scope.call_history,
-                &scope.sidebar.chats,
-                now,
-                app_base::format::Zone::Local,
-            );
-        }
+        let sources: Vec<CallSource<'_>> = keys
+            .iter()
+            .zip(orgs)
+            .filter_map(|(key, org)| {
+                let scope = scopes.iter().find(|scope| scope.key == *key)?;
+                Some(CallSource {
+                    scope: key.clone(),
+                    org,
+                    history: &scope.call_history,
+                    chats: &scope.sidebar.chats,
+                })
+            })
+            .collect();
+        calls_list.rebuild(&sources, now, app_base::format::Zone::Local);
         cx.emit(AppEvent::CallHistory);
         cx.notify();
     }

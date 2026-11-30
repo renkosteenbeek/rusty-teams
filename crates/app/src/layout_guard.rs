@@ -689,7 +689,14 @@ mod frames {
                 })
                 .collect(),
         ));
-        ActiveCall::new(1, model, handle.commands, None, handle.video)
+        ActiveCall::new(
+            1,
+            ScopeKey::default(),
+            model,
+            handle.commands,
+            None,
+            handle.video,
+        )
     }
 
     fn consult_calls() -> (ActiveCall, ActiveCall) {
@@ -699,7 +706,14 @@ mod frames {
             model.apply(CallUpdate::State(CallState::Connected {
                 since: Instant::now(),
             }));
-            ActiveCall::new(id, model, handle.commands, None, handle.video)
+            ActiveCall::new(
+                id,
+                ScopeKey::default(),
+                model,
+                handle.commands,
+                None,
+                handle.video,
+            )
         };
         let held = connected(1, "Christopher Montgomery-Lindqvist", "8:orgid:guard-held");
         let mut consult = connected(2, "Jonas Ortega", "8:orgid:guard-consult");

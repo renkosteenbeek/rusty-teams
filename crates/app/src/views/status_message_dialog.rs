@@ -16,6 +16,7 @@ use super::widgets::symbol;
 use crate::app_state::AppState;
 use crate::i18n::tr;
 use crate::own_status::{NOTE_DURATIONS, NOTE_LIMIT, NoteDuration, clamp_note};
+use crate::scope::AccountId;
 use crate::theme::{self, ElevatedSurface as _};
 
 const CARD_WIDTH: f32 = 440.;
@@ -37,6 +38,7 @@ pub enum StatusMessageDialogEvent {
 
 pub struct StatusMessageDialog {
     app: Entity<AppState>,
+    account: AccountId,
     input: Entity<TextareaState>,
     show_when_messaged: bool,
     expiry: NoteDuration,
@@ -52,8 +54,17 @@ pub fn can_finish(length: usize) -> bool {
 }
 
 impl StatusMessageDialog {
-    pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let note = app.read(cx).shown().own_status.note.clone();
+    /// The status message of `account`, edited in its status org.
+    pub fn new(
+        app: Entity<AppState>,
+        account: AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let note = app
+            .read(cx)
+            .status_of(account)
+            .and_then(|scope| scope.own_status.note.clone());
         let text = note
             .as_ref()
             .map(|note| note.text.clone())
@@ -68,6 +79,7 @@ impl StatusMessageDialog {
         input.update(cx, |input, cx| input.focus(window, cx));
         StatusMessageDialog {
             app,
+            account,
             input,
             show_when_messaged: note.as_ref().is_some_and(|note| note.show_when_messaged),
             expiry: NoteDuration::DEFAULT,
@@ -106,14 +118,17 @@ impl StatusMessageDialog {
             show_when_messaged: self.show_when_messaged,
             expires_at: self.expiry.expires_at(Local::now()),
         };
-        self.app
-            .update(cx, |state, cx| state.set_own_status_note(Some(note), cx));
+        let account = self.account;
+        self.app.update(cx, |state, cx| {
+            state.set_own_status_note(account, Some(note), cx)
+        });
         cx.emit(StatusMessageDialogEvent::Close);
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
+        let account = self.account;
         self.app
-            .update(cx, |state, cx| state.set_own_status_note(None, cx));
+            .update(cx, |state, cx| state.set_own_status_note(account, None, cx));
         cx.emit(StatusMessageDialogEvent::Close);
     }
 

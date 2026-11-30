@@ -17,7 +17,10 @@ fn force_presence(state: &Entity<AppState>, kind: ForcedKind, cx: &mut App) {
         kind,
         expires_at: None,
     };
-    state.update(cx, |state, cx| state.set_own_availability(Some(forced), cx));
+    state.update(cx, |state, cx| {
+        let account = state.chrome_account();
+        state.set_own_availability(account, Some(forced), cx)
+    });
 }
 
 fn presence_listener<A: Action>(

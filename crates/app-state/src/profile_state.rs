@@ -159,11 +159,12 @@ impl AppState {
         if !self.calls_available(key) {
             return;
         }
+        let scope = key.clone();
         self.with_one_on_one(key, user_id, cx, move |state, chat_id, cx| {
             if with_video {
-                state.start_chat_video_call(chat_id, cx);
+                state.start_chat_video_call(&scope, chat_id, cx);
             } else {
-                state.start_chat_call(chat_id, cx);
+                state.start_chat_call(&scope, chat_id, cx);
             }
         });
     }

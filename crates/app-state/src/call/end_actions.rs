@@ -20,9 +20,11 @@ impl AppState {
         };
         cx.emit(AppEvent::Call);
         cx.notify();
+        let key = screen.scope;
         match (screen.kind, screen.meeting_target, screen.conversation_id) {
-            (CallKind::Test, _, _) => self.start_test_call(cx),
+            (CallKind::Test, _, _) => self.start_test_call_in(&key, cx),
             (CallKind::Meeting, Some(target), _) => self.join_moved_call(
+                key,
                 PendingMove {
                     target,
                     title: screen.title,
@@ -31,12 +33,14 @@ impl AppState {
                 cx,
             ),
             (CallKind::Group, _, Some(conversation_id))
-                if self.shown().running_meeting(&conversation_id).is_some() =>
+                if self
+                    .scope(&key)
+                    .is_some_and(|scope| scope.running_meeting(&conversation_id).is_some()) =>
             {
-                self.join_meeting_call(&conversation_id, cx)
+                self.join_meeting_call(&key, &conversation_id, cx)
             }
             (CallKind::Direct | CallKind::Group, _, Some(conversation_id)) => {
-                self.start_chat_call(&conversation_id, cx)
+                self.start_chat_call(&key, &conversation_id, cx)
             }
             _ => {}
         }
@@ -45,6 +49,7 @@ impl AppState {
     pub fn demo_call_end(&mut self, cause: EndCause, cx: &mut Context<Self>) {
         let screen = match cause {
             EndCause::Removed => CallEndScreen {
+                scope: self.shown.clone(),
                 cause,
                 kind: CallKind::Meeting,
                 title: "Standup".to_owned(),
@@ -58,6 +63,7 @@ impl AppState {
                 peer: None,
             },
             EndCause::Dropped => CallEndScreen {
+                scope: self.shown.clone(),
                 cause,
                 kind: CallKind::Direct,
                 title: "Mara Lindqvist".to_owned(),

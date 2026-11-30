@@ -20,9 +20,7 @@ impl AppState {
                 if let Some(scope) = state.scope_mut(&key) {
                     scope.recording_policy = policy;
                 }
-                if key == state.shown
-                    && let Some(call) = state.call.as_mut()
-                {
+                if let Some(call) = state.call.as_mut().filter(|call| call.scope == key) {
                     call.model.recording_policy = policy;
                 }
             })
@@ -36,13 +34,13 @@ impl AppState {
         conversation_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.shown();
+        let scope = self.call_scope();
         let (recording_policy, own_tenant, engine) = (
-            shown.recording_policy,
-            shown.own_tenant.clone(),
-            shown.engine.clone(),
+            scope.recording_policy,
+            scope.own_tenant.clone(),
+            scope.engine.clone(),
         );
-        let key = shown.key.clone();
+        let key = scope.key.clone();
         let Some(call) = self.call.as_mut() else {
             return;
         };

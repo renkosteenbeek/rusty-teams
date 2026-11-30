@@ -736,16 +736,16 @@ impl AppShell {
     }
 
     fn open_status_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
+        let Some(account) = self
             .state
             .update(cx, |state, _| state.take_status_message_request())
-        {
+        else {
             return;
-        }
+        };
         self.close_image_viewer(window, cx);
         self.switcher = None;
         let app = self.state.clone();
-        let dialog = cx.new(|cx| StatusMessageDialog::new(app, window, cx));
+        let dialog = cx.new(|cx| StatusMessageDialog::new(app, account, window, cx));
         cx.subscribe_in(
             &dialog,
             window,
@@ -938,14 +938,14 @@ impl AppShell {
     fn start_call_in_open_chat(&mut self, with_video: bool, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             if let Some(Selection {
+                scope,
                 target: Target::Chat(chat_id),
-                ..
             }) = state.selection.clone()
             {
                 if with_video {
-                    state.start_chat_video_call(&chat_id, cx);
+                    state.start_chat_video_call(&scope, &chat_id, cx);
                 } else {
-                    state.start_chat_call(&chat_id, cx);
+                    state.start_chat_call(&scope, &chat_id, cx);
                 }
             }
         });

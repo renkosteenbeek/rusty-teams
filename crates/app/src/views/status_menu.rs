@@ -51,33 +51,51 @@ struct MenuContext {
     email: String,
     note: Option<String>,
     status: PresenceStatus,
+    own: StatusRow,
+}
+
+/// The status of one account, as its status row shows and sets it.
+#[derive(Clone)]
+struct StatusRow {
+    app: Entity<AppState>,
+    account: AccountId,
+    status: PresenceStatus,
     summary: StateSummary,
 }
 
+impl StatusRow {
+    fn of(app: &Entity<AppState>, state: &AppState, account: AccountId) -> StatusRow {
+        let status = state
+            .status_of(account)
+            .map(|scope| scope.own_status.clone())
+            .unwrap_or_default();
+        let summary = state_summary(&status, state.own_presence_kind(account), &Local::now());
+        StatusRow {
+            app: app.clone(),
+            account,
+            status,
+            summary,
+        }
+    }
+}
+
+/// The avatar of the account the window chrome belongs to, with that account's status.
 pub fn own_status_button(app: &Entity<AppState>, state: &AppState) -> Option<AnyElement> {
-    let person = state.shown().directory.me.clone()?;
-    let presence = state.shown().directory.presence_of(&person.user_id);
-    let summary = state_summary(
-        &state.shown().own_status,
-        state.own_presence_kind(),
-        &Local::now(),
-    );
+    let account = state.chrome_account();
+    let scope = state.status_of(account)?;
+    let person = scope.directory.me.clone()?;
+    let presence = scope.directory.presence_of(&person.user_id);
     let context = MenuContext {
         app: app.clone(),
-        email: state.shown().own_email.clone(),
-        note: state
-            .shown()
-            .own_status
-            .note
-            .as_ref()
-            .map(|note| note.text.clone()),
-        status: state.shown().own_status.clone(),
-        summary,
+        email: scope.own_email.clone(),
+        note: scope.own_status.note.as_ref().map(|note| note.text.clone()),
+        status: scope.own_status.clone(),
+        own: StatusRow::of(app, state, account),
         person: person.clone(),
     };
     let avatar = with_presence_badge(
         person_avatar(
-            &state.shown().directory,
+            &scope.directory,
             Some(&person.user_id),
             &person.display_name,
             TITLE_AVATAR_SIZE,
@@ -134,10 +152,14 @@ fn status_icon(kind: PresenceKind) -> gpui_kit::component::Icon {
 
 fn header(context: &MenuContext, cx: &App) -> Div {
     let state = context.app.read(cx);
-    let presence = state.shown().directory.presence_of(&context.person.user_id);
+    let directory = &state
+        .status_of(context.own.account)
+        .unwrap_or_else(|| state.shown())
+        .directory;
+    let presence = directory.presence_of(&context.person.user_id);
     let avatar = with_presence(
         person_avatar(
-            &state.shown().directory,
+            directory,
             Some(&context.person.user_id),
             &context.person.display_name,
             HEADER_AVATAR_SIZE,
@@ -197,6 +219,8 @@ fn header(context: &MenuContext, cx: &App) -> Div {
         )
 }
 
+/// One account keeps the status row of Teams under its orgs. Several accounts each get their own
+/// status and status message rows in their section, as each account has its own presence.
 fn status_menu(
     popup: PopupMenu,
     window: &mut Window,
@@ -204,57 +228,74 @@ fn status_menu(
     context: &MenuContext,
 ) -> PopupMenu {
     let header_context = context.clone();
-    let message_app = context.app.clone();
-    let row_label = match &context.summary.until {
-        Some(until) => format!("{} {until}", context.summary.label),
-        None => context.summary.label.to_owned(),
-    };
-    let submenu_context = context.clone();
+    let several = context.app.read(cx).accounts.list.len() > 1;
     let popup = popup
         .min_w(px(MENU_WIDTH))
         .item(PopupMenuItem::element(move |_, cx| {
             header(&header_context, cx)
         }))
         .separator();
-    account_items(popup, &context.app, cx)
-        .submenu_with_icon(
-            Some(status_icon(context.summary.presence)),
-            row_label,
-            window,
-            cx,
-            move |submenu, window, cx| state_menu(submenu, window, cx, &submenu_context),
-        )
+    let popup = account_items(popup, &context.app, several, window, cx);
+    if several {
+        return popup
+            .item(pause_item(&context.app, window, cx))
+            .item(work_location_item(context, window, cx));
+    }
+    popup
+        .item(status_item(&context.own, window, cx))
         .item(pause_item(&context.app, window, cx))
         .item(work_location_item(context, window, cx))
-        .item(
-            PopupMenuItem::new(tr("status_menu.set_status_message"))
-                .icon(menu_icon(IconName::Pencil))
-                .on_click(move |_, _, cx| {
-                    message_app.update(cx, |state, cx| state.request_status_message(cx));
-                }),
-        )
+        .item(status_message_item(&context.app, context.own.account))
+}
+
+/// The status of one account, opening its choices.
+fn status_item(row: &StatusRow, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenuItem {
+    let label = match &row.summary.until {
+        Some(until) => format!("{} {until}", row.summary.label),
+        None => row.summary.label.to_owned(),
+    };
+    let submenu_row = row.clone();
+    let submenu = PopupMenu::build(window, cx, move |menu, window, cx| {
+        state_menu(menu, window, cx, &submenu_row)
+    });
+    PopupMenuItem::submenu(label, submenu).icon(status_icon(row.summary.presence))
+}
+
+fn status_message_item(app: &Entity<AppState>, account: AccountId) -> PopupMenuItem {
+    let app = app.clone();
+    PopupMenuItem::new(tr("status_menu.set_status_message"))
+        .icon(menu_icon(IconName::Pencil))
+        .on_click(move |_, _, cx| {
+            app.update(cx, |state, cx| state.request_status_message(account, cx));
+        })
 }
 
 /// "All accounts" first while the window holds more than one org, then one section per account,
 /// headed by its email when there are several, with a row per org: the shown one checked, the
 /// others with their count of chats with unread messages or the sign-in they wait for. Picking one
-/// shows it in place. "Add account" ends the list where every account can get a browser of its
-/// own.
+/// shows it in place. With several accounts each section also holds that account's status rows.
+/// "Add account" ends the list where every account can get a browser of its own.
 fn account_items(
     popup: PopupMenu,
     app: &Entity<AppState>,
+    several: bool,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let state = app.read(cx);
     let sections = state.account_sections();
     let can_add = state.can_add_account();
     let all = state.offers_all_view().then(|| state.view.is_all());
+    let rows: Vec<Option<StatusRow>> = sections
+        .iter()
+        .map(|section| several.then(|| StatusRow::of(app, state, section.account)))
+        .collect();
     let mut popup = popup;
     if let Some(shown) = all {
         popup = popup.item(all_accounts_item(app, shown)).separator();
     }
     let mut listed = false;
-    for section in sections {
+    for (section, row) in sections.into_iter().zip(rows) {
         if listed && section.title.is_some() {
             popup = popup.separator();
         }
@@ -262,7 +303,7 @@ fn account_items(
             || section.other_user
             || section.removable
             || !section.orgs.is_empty();
-        popup = account_section(popup, app, section);
+        popup = account_section(popup, app, section, row, window, cx);
     }
     if can_add {
         if listed {
@@ -281,7 +322,14 @@ fn account_items(
     if listed { popup.separator() } else { popup }
 }
 
-fn account_section(popup: PopupMenu, app: &Entity<AppState>, section: AccountSection) -> PopupMenu {
+fn account_section(
+    popup: PopupMenu,
+    app: &Entity<AppState>,
+    section: AccountSection,
+    status: Option<StatusRow>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
     let mut popup = match &section.title {
         Some(title) => popup.item(PopupMenuItem::label(title.clone())),
         None => popup,
@@ -291,6 +339,11 @@ fn account_section(popup: PopupMenu, app: &Entity<AppState>, section: AccountSec
     }
     for row in section.orgs {
         popup = popup.item(org_item(app, row));
+    }
+    if let Some(status) = status {
+        popup = popup
+            .item(status_item(&status, window, cx))
+            .item(status_message_item(app, section.account));
     }
     if section.removable {
         let app = app.clone();
@@ -593,12 +646,13 @@ fn state_menu(
     popup: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
-    context: &MenuContext,
+    row: &StatusRow,
 ) -> PopupMenu {
-    let current = context.status.forced.map(|forced| forced.kind);
+    let account = row.account;
+    let current = row.status.forced.map(|forced| forced.kind);
     let mut popup = popup.check_side(Side::Right);
     for kind in STATUS_CHOICES {
-        let app = context.app.clone();
+        let app = row.app.clone();
         popup = popup.item(
             PopupMenuItem::new(choice_label(kind))
                 .icon(status_icon(presence_kind_for(kind)))
@@ -608,18 +662,20 @@ fn state_menu(
                         kind,
                         expires_at: None,
                     };
-                    app.update(cx, |state, cx| state.set_own_availability(Some(forced), cx));
+                    app.update(cx, |state, cx| {
+                        state.set_own_availability(account, Some(forced), cx)
+                    });
                 }),
         );
     }
-    let target = duration_target(&context.status);
-    let app = context.app.clone();
+    let target = duration_target(&row.status);
+    let app = row.app.clone();
     let durations = PopupMenu::build(window, cx, move |menu, _, _| {
         STATUS_DURATIONS.iter().fold(menu, |menu, duration| {
-            menu.item(duration_item(&app, target, *duration))
+            menu.item(duration_item(&app, account, target, *duration))
         })
     });
-    let reset_app = context.app.clone();
+    let reset_app = row.app.clone();
     popup
         .separator()
         .item(
@@ -631,13 +687,16 @@ fn state_menu(
             PopupMenuItem::new(tr("status_menu.reset_status"))
                 .icon(menu_icon(IconName::RotateCcw))
                 .on_click(move |_, _, cx| {
-                    reset_app.update(cx, |state, cx| state.set_own_availability(None, cx));
+                    reset_app.update(cx, |state, cx| {
+                        state.set_own_availability(account, None, cx)
+                    });
                 }),
         )
 }
 
 fn duration_item(
     app: &Entity<AppState>,
+    account: AccountId,
     target: Option<ForcedKind>,
     duration: StatusDuration,
 ) -> PopupMenuItem {
@@ -652,6 +711,8 @@ fn duration_item(
                 kind,
                 expires_at: Some(duration.expires_at(Local::now())),
             };
-            app.update(cx, |state, cx| state.set_own_availability(Some(forced), cx));
+            app.update(cx, |state, cx| {
+                state.set_own_availability(account, Some(forced), cx)
+            });
         })
 }

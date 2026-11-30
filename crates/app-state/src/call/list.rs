@@ -2,10 +2,9 @@ use std::ops::Range;
 
 use app_base::format::Zone;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
-use store::ChatRecord;
 use teams_core::{CallDirection, CallLogEntry};
 
-use super::history::{CallRow, call_rows};
+use super::history::{CallRow, CallSource, call_rows};
 
 pub const CALL_ROW_HEIGHT: f32 = 54.;
 pub const EMPTY_HEIGHT: f32 = 56.;
@@ -126,18 +125,26 @@ impl CallsList {
         &self.entries
     }
 
+    /// Builds the rows of every source; several sources merge by time, newest first.
     pub fn rebuild(
         &mut self,
-        history: &[CallLogEntry],
-        chats: &[ChatRecord],
+        sources: &[CallSource<'_>],
         now: DateTime<Utc>,
         zone: impl Into<Zone>,
     ) {
         let zone = zone.into();
         let mut entries = Vec::new();
         let filter = self.filter;
-        let admitted = history.iter().filter(|entry| filter.admits(entry));
-        let calls = call_rows(admitted, chats, now, zone);
+        let mut calls: Vec<CallRow> = sources
+            .iter()
+            .flat_map(|source| {
+                let admitted = source.history.iter().filter(|entry| filter.admits(entry));
+                call_rows(source, admitted, now, zone)
+            })
+            .collect();
+        if sources.len() > 1 {
+            calls.sort_by(|first, second| second.started_at.cmp(&first.started_at));
+        }
         if calls.is_empty() {
             entries.push(ListEntry::Empty(self.filter.empty_text()));
         }
@@ -190,6 +197,16 @@ mod tests {
     use teams_core::{CallDirection, CallOutcome};
 
     use super::*;
+    use crate::scope::{AccountId, ScopeKey};
+
+    fn source(history: &[CallLogEntry]) -> CallSource<'_> {
+        CallSource {
+            scope: ScopeKey::default(),
+            org: None,
+            history,
+            chats: &[],
+        }
+    }
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 10, 12, 8, 0, 0).unwrap()
@@ -217,7 +234,7 @@ mod tests {
         let history: Vec<CallLogEntry> =
             (0..calls).map(|index| call(&format!("c{index}"))).collect();
         let mut list = CallsList::default();
-        list.rebuild(&history, &[], now(), zero());
+        list.rebuild(&[source(&history)], now(), zero());
         list
     }
 
@@ -241,7 +258,7 @@ mod tests {
         let keys = |filter: HistoryFilter| -> Vec<String> {
             let mut list = CallsList::default();
             list.set_filter(filter);
-            list.rebuild(&history, &[], now(), zero());
+            list.rebuild(&[source(&history)], now(), zero());
             list.entries()
                 .iter()
                 .filter_map(|entry| match entry {
@@ -256,7 +273,7 @@ mod tests {
         assert_eq!(keys(HistoryFilter::Outgoing), ["outgoing"]);
         let mut list = CallsList::default();
         list.set_filter(HistoryFilter::Missed);
-        list.rebuild(&[call("outgoing")], &[], now(), zero());
+        list.rebuild(&[source(&[call("outgoing")])], now(), zero());
         assert_eq!(
             list.entries().last(),
             Some(&ListEntry::Empty("No missed calls"))
@@ -264,10 +281,61 @@ mod tests {
     }
 
     #[test]
+    fn the_history_of_several_accounts_merges_by_time_and_names_each_org() {
+        let older = CallLogEntry {
+            started_at: now() - Duration::hours(5),
+            ..call("older")
+        };
+        let newest = CallLogEntry {
+            started_at: now() - Duration::hours(1),
+            ..call("newest")
+        };
+        let middle = call("middle");
+        let first = [newest, older];
+        let second = [middle];
+        let sources = [
+            CallSource {
+                scope: ScopeKey::home(AccountId::PRIMARY),
+                org: Some("Contoso".into()),
+                history: &first,
+                chats: &[],
+            },
+            CallSource {
+                scope: ScopeKey::home(AccountId(2)),
+                org: Some("Fabrikam".into()),
+                history: &second,
+                chats: &[],
+            },
+        ];
+        let mut list = CallsList::default();
+        list.rebuild(&sources, now(), zero());
+        let rows: Vec<(&str, &str, AccountId)> = list
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Call(row) => Some((
+                    row.key.as_str(),
+                    row.org.as_deref().unwrap_or_default(),
+                    row.scope.account,
+                )),
+                ListEntry::Empty(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("newest", "Contoso", AccountId::PRIMARY),
+                ("middle", "Fabrikam", AccountId(2)),
+                ("older", "Contoso", AccountId::PRIMARY),
+            ]
+        );
+    }
+
+    #[test]
     fn a_fresh_list_needs_a_rebuild_until_built() {
         let mut list = CallsList::default();
         assert!(list.needs_rebuild(now(), zero()));
-        list.rebuild(&[], &[], now(), zero());
+        list.rebuild(&[source(&[])], now(), zero());
         assert!(!list.needs_rebuild(now() + Duration::seconds(30), zero()));
     }
 
@@ -276,7 +344,7 @@ mod tests {
         let mut list = built(0);
         list.invalidate();
         assert!(list.needs_rebuild(now(), zero()));
-        list.rebuild(&[], &[], now(), zero());
+        list.rebuild(&[source(&[])], now(), zero());
         assert!(list.needs_rebuild(now() + Duration::seconds(61), zero()));
         assert!(list.needs_rebuild(now() + Duration::hours(17), zero()));
     }

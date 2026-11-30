@@ -463,10 +463,11 @@ impl RenderEnv {
         let joinable = call.started
             && app.read(cx).calls_available(&scope.key)
             && scope.running_meeting(&conversation_id).is_some();
+        let key = scope.key.clone();
         let join = joinable.then(|| {
             boxed(move |cx| {
                 app.update(cx, |state, cx| {
-                    state.join_meeting_call(&conversation_id, cx)
+                    state.join_meeting_call(&key, &conversation_id, cx)
                 });
             })
         });

@@ -5,6 +5,7 @@ use super::demo::{DemoCall, demo_guests};
 use super::end_screen::join_tone;
 use super::model::CallModel;
 use crate::app_state::{AppEvent, AppState};
+use crate::scope::ScopeKey;
 
 const OPTIONS_META_KEY: &str = "prejoin_options";
 
@@ -92,6 +93,8 @@ pub struct DemoMeeting {
 
 #[derive(Debug, Clone)]
 pub struct MeetingJoin {
+    /// The org the meeting is joined from; its account's registration joins it.
+    pub scope: ScopeKey,
     pub target: MeetingTarget,
     pub title: String,
     pub organizer: bool,
@@ -152,16 +155,20 @@ impl AppState {
             organizer: join.demo.organizer,
         };
         let with_video = options.is_some_and(|options| options.camera_on);
-        let Some(handle) =
-            self.place_call(CallSpec::Meeting(join.target.clone()), demo, with_video, cx)
-        else {
+        let Some(handle) = self.place_call(
+            &join.scope,
+            CallSpec::Meeting(join.target.clone()),
+            demo,
+            with_video,
+            cx,
+        ) else {
             return;
         };
         let model = CallModel::meeting(&join.title, join.organizer);
         if let Some(tone) = join_tone(model.kind) {
             cx.emit(AppEvent::CallTone(tone));
         }
-        self.begin_call(handle, model, join.conversation_id, cx);
+        self.begin_call(join.scope, handle, model, join.conversation_id, cx);
         if let Some(call) = self.call.as_mut() {
             call.meeting_target = Some(join.target);
             call.model.audio_off =

@@ -9,6 +9,7 @@ use super::recording_menu::RecordAction;
 use super::target::plan_for_chat;
 use crate::app_state::{AppEvent, AppState};
 use crate::data::is_one_on_one;
+use crate::scope::ScopeKey;
 
 const DEMO_ROOM_GUESTS: usize = 3;
 
@@ -181,13 +182,14 @@ impl AppState {
             .call
             .as_ref()
             .and_then(|call| call.model.tiles.first().map(|tile| tile.mri.clone()));
-        self.shown()
+        let scope = self.call_scope();
+        scope
             .sidebar
             .chats
             .iter()
             .filter(|chat| is_one_on_one(chat))
             .filter_map(|chat| {
-                let plan = plan_for_chat(chat, self.shown().directory.me.as_ref())?;
+                let plan = plan_for_chat(chat, scope.directory.me.as_ref())?;
                 let (mri, name) = plan.callees.into_iter().next()?;
                 Some(TransferCandidate {
                     user_id: mri.strip_prefix("8:orgid:").map(str::to_owned),
@@ -304,20 +306,29 @@ impl AppState {
         self.send_call_command(CallCommand::Hangup);
     }
 
-    pub(super) fn join_moved_call(&mut self, moved: PendingMove, cx: &mut Context<Self>) {
+    pub(super) fn join_moved_call(
+        &mut self,
+        key: ScopeKey,
+        moved: PendingMove,
+        cx: &mut Context<Self>,
+    ) {
         let demo = DemoCall::Meeting {
             guests: super::demo::demo_guests(DEMO_ROOM_GUESTS),
             lobby: false,
             organizer: false,
         };
-        let Some(handle) =
-            self.place_call(CallSpec::Meeting(moved.target.clone()), demo, false, cx)
-        else {
+        let Some(handle) = self.place_call(
+            &key,
+            CallSpec::Meeting(moved.target.clone()),
+            demo,
+            false,
+            cx,
+        ) else {
             return;
         };
         let mut model = CallModel::meeting(&moved.title, false);
         model.breakout = moved.breakout;
-        self.begin_call(handle, model, Some(moved.target.thread_id.clone()), cx);
+        self.begin_call(key, handle, model, Some(moved.target.thread_id.clone()), cx);
         if let Some(call) = self.call.as_mut() {
             call.meeting_target = Some(moved.target);
         }

@@ -1768,12 +1768,11 @@ impl Composer {
 
     fn render_meeting_chip(&self) -> Option<Div> {
         let url = self.link.meeting.clone()?;
-        Some(
-            h_flex()
-                .w_full()
-                .mb(px(6.))
-                .child(meeting_join_chip("composer-meeting-join".to_owned(), url)),
-        )
+        Some(h_flex().w_full().mb(px(6.)).child(meeting_join_chip(
+            "composer-meeting-join".to_owned(),
+            url,
+            self.scope_key.clone(),
+        )))
     }
 
     fn render_link_preview(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1925,7 +1924,7 @@ impl Composer {
     fn scope<'a>(&self, state: &'a AppState) -> &'a Scope {
         state
             .scope(&self.scope_key)
-            .unwrap_or_else(|| self.scope(state))
+            .unwrap_or_else(|| state.shown())
     }
 
     /// The draft's images follow the user into this chat; any other switch clears the tray.
