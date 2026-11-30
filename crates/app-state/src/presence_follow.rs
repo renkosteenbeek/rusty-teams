@@ -4,6 +4,7 @@ use store::Store;
 
 use crate::app_state::{AppEvent, AppState};
 use crate::data::{Presence, PresenceKind};
+use crate::scope::{Scope, ScopeKey};
 
 const FOLLOWED_META_KEY: &str = "presence.followed";
 pub const NOTIFY_WHEN_AVAILABLE: &str = "Notify when available";
@@ -59,7 +60,7 @@ pub fn follow_notice(name: &str, follow: bool) -> String {
     }
 }
 
-impl AppState {
+impl Scope {
     pub fn one_on_one_partner(&self, chat_id: &str) -> Option<FollowedPerson> {
         if teams_core::is_notes_chat(chat_id) {
             return None;
@@ -75,65 +76,60 @@ impl AppState {
                 Some(FollowedPerson { user_id, name })
             })
     }
+}
 
-    pub fn is_presence_followed(&self, user_id: &str) -> bool {
-        self.followed_presence
-            .iter()
-            .any(|person| person.user_id == user_id)
-    }
-
+impl AppState {
     pub fn set_presence_followed(
         &mut self,
+        key: &ScopeKey,
         user_id: &str,
         name: &str,
         follow: bool,
         cx: &mut Context<Self>,
     ) {
-        if follow == self.is_presence_followed(user_id) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        if follow == scope.is_presence_followed(user_id) {
             return;
         }
         if follow {
-            self.followed_presence.push(FollowedPerson {
+            scope.followed_presence.push(FollowedPerson {
                 user_id: user_id.to_owned(),
                 name: name.to_owned(),
             });
-            self.request_presence(vec![user_id.to_owned()], cx);
         } else {
-            self.followed_presence
+            scope
+                .followed_presence
                 .retain(|person| person.user_id != user_id);
         }
-        save_followed(&self.store, &self.followed_presence);
+        save_followed(&scope.store, &scope.followed_presence);
+        if follow {
+            self.request_presence(key, vec![user_id.to_owned()], cx);
+        }
         self.raise_notice(follow_notice(name, follow), None, cx);
         cx.notify();
     }
 
-    pub fn watch_followed_presence(&mut self, cx: &mut Context<Self>) {
-        let user_ids: Vec<String> = self
+    pub fn watch_followed_presence(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let user_ids: Vec<String> = scope
             .followed_presence
             .iter()
             .map(|person| person.user_id.clone())
             .collect();
         if !user_ids.is_empty() {
-            self.request_presence(user_ids, cx);
+            self.request_presence(key, user_ids, cx);
         }
     }
 
-    pub(crate) fn note_followed_change(
-        &mut self,
-        user_id: &str,
-        previous: Presence,
-        next: PresenceKind,
-    ) {
-        if !self.is_presence_followed(user_id) {
+    pub(crate) fn announce_followed_changes(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope_mut(key) else {
             return;
-        }
-        if let Some(text) = status_change_text(previous, next) {
-            self.followed_changes.push((user_id.to_owned(), text));
-        }
-    }
-
-    pub(crate) fn announce_followed_changes(&mut self, cx: &mut Context<Self>) {
-        for (user_id, text) in std::mem::take(&mut self.followed_changes) {
+        };
+        for (user_id, text) in std::mem::take(&mut scope.followed_changes) {
             cx.emit(AppEvent::FollowedStatus { user_id, text });
         }
     }

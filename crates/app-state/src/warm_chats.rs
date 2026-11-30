@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::app_state::AppState;
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 const RECENT_CHAT_COUNT: usize = 15;
 
@@ -30,24 +31,31 @@ pub fn recent_chat_ids(chats: &[store::ChatRecord], count: usize) -> Vec<String>
 }
 
 impl AppState {
-    pub(crate) fn warm_recent_chats(&mut self) {
-        let chat_ids = recent_chat_ids(&self.sidebar.chats, RECENT_CHAT_COUNT);
-        self.warm(chat_ids);
-    }
-
-    pub fn warm_chat(&mut self, chat_id: &str) {
-        self.warm(vec![chat_id.to_owned()]);
-    }
-
-    fn warm(&mut self, chat_ids: Vec<String>) {
-        let Some(engine) = self.engine.clone().filter(|_| !self.mode.demo) else {
+    pub(crate) fn warm_recent_chats(&mut self, key: &ScopeKey) {
+        let Some(scope) = self.scope(key) else {
             return;
         };
-        let chat_ids = self.warm_chats.take_new(chat_ids);
+        let chat_ids = recent_chat_ids(&scope.sidebar.chats, RECENT_CHAT_COUNT);
+        self.warm(key, chat_ids);
+    }
+
+    pub fn warm_chat(&mut self, key: &ScopeKey, chat_id: &str) {
+        self.warm(key, vec![chat_id.to_owned()]);
+    }
+
+    fn warm(&mut self, key: &ScopeKey, chat_ids: Vec<String>) {
+        let demo = self.mode.demo;
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let Some(engine) = scope.engine.clone().filter(|_| !demo) else {
+            return;
+        };
+        let chat_ids = scope.warm_chats.take_new(chat_ids);
         if chat_ids.is_empty() {
             return;
         }
-        let store = self.store.clone();
+        let store = scope.store.clone();
         runtime::handle().spawn(async move {
             for chat_id in chat_ids {
                 let cached = store

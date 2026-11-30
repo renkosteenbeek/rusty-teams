@@ -10,6 +10,7 @@ use crate::data::existing_one_on_one;
 use crate::demo_profiles;
 use crate::notice::short_error;
 use crate::profile_model::is_stale;
+use crate::scope::ScopeKey;
 
 #[derive(Default)]
 pub struct ProfileEntry {
@@ -26,6 +27,7 @@ impl ProfileEntry {
 }
 
 pub struct ProfileRequest {
+    pub scope: ScopeKey,
     pub user_id: String,
     pub anchor: Point<Pixels>,
 }
@@ -35,16 +37,18 @@ pub type ProfileCache = HashMap<String, ProfileEntry>;
 impl AppState {
     pub fn open_profile_card(
         &mut self,
+        key: &ScopeKey,
         user_id: &str,
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.profile_request = Some(ProfileRequest {
+            scope: key.clone(),
             user_id: user_id.to_owned(),
             anchor,
         });
-        self.request_profile(user_id, false, cx);
-        self.request_avatars(vec![user_id.to_owned()], cx);
+        self.request_profile(key, user_id, false, cx);
+        self.request_avatars(key, vec![user_id.to_owned()], cx);
         cx.emit(AppEvent::Profile);
         cx.notify();
     }
@@ -53,16 +57,27 @@ impl AppState {
         self.profile_request.take()
     }
 
-    pub fn request_profile(&mut self, user_id: &str, force: bool, cx: &mut Context<Self>) {
+    pub fn request_profile(
+        &mut self,
+        key: &ScopeKey,
+        user_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
-        let entry = self.profiles.entry(user_id.to_owned()).or_default();
+        let demo = self.mode.demo;
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let engine = scope.engine.clone();
+        let entry = scope.profiles.entry(user_id.to_owned()).or_default();
         if entry.fetching || (!force && entry.is_fresh(now)) {
             return;
         }
         let owned_id = user_id.to_owned();
-        let receiver = if self.mode.demo {
+        let receiver = if demo {
             crate::runtime::spawn(demo_profiles::load(owned_id.clone()))
-        } else if let Some(engine) = self.engine.clone() {
+        } else if let Some(engine) = engine {
             let id = owned_id.clone();
             crate::runtime::spawn(async move {
                 engine
@@ -78,23 +93,30 @@ impl AppState {
         entry.fetching = true;
         entry.failed = false;
         cx.notify();
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let result = receiver
                 .await
                 .unwrap_or_else(|_| Err("cancelled".to_owned()));
-            this.update(cx, |state, cx| state.finish_profile(&owned_id, result, cx))
-                .ok();
+            this.update(cx, |state, cx| {
+                state.finish_profile(&key, &owned_id, result, cx)
+            })
+            .ok();
         })
         .detach();
     }
 
     fn finish_profile(
         &mut self,
+        key: &ScopeKey,
         user_id: &str,
         result: Result<PersonProfile, String>,
         cx: &mut Context<Self>,
     ) {
-        let entry = self.profiles.entry(user_id.to_owned()).or_default();
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let entry = scope.profiles.entry(user_id.to_owned()).or_default();
         entry.fetching = false;
         match result {
             Ok(profile) => {
@@ -107,7 +129,7 @@ impl AppState {
                 entry.profile = Some(Arc::new(profile));
                 entry.failed = false;
                 entry.fetched_at = Some(Instant::now());
-                self.request_avatars(related, cx);
+                self.request_avatars(key, related, cx);
             }
             Err(_) => entry.failed = true,
         }
@@ -119,15 +141,22 @@ impl AppState {
         self.raise_notice("Email copied".to_owned(), None, cx);
     }
 
-    pub fn open_chat_with(&mut self, user_id: &str, cx: &mut Context<Self>) {
-        self.with_one_on_one(user_id, cx, |state, chat_id, cx| {
-            state.select(Selection::Chat(chat_id.to_owned()), cx)
+    pub fn open_chat_with(&mut self, key: &ScopeKey, user_id: &str, cx: &mut Context<Self>) {
+        let scope = key.clone();
+        self.with_one_on_one(key, user_id, cx, move |state, chat_id, cx| {
+            state.select(Selection::chat(scope, chat_id), cx)
         });
     }
 
     /// Teams starts a 1:1 call from the profile card; the 1:1 chat is the call thread.
-    pub fn call_person(&mut self, user_id: &str, with_video: bool, cx: &mut Context<Self>) {
-        self.with_one_on_one(user_id, cx, move |state, chat_id, cx| {
+    pub fn call_person(
+        &mut self,
+        key: &ScopeKey,
+        user_id: &str,
+        with_video: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_one_on_one(key, user_id, cx, move |state, chat_id, cx| {
             if with_video {
                 state.start_chat_video_call(chat_id, cx);
             } else {
@@ -138,13 +167,18 @@ impl AppState {
 
     fn with_one_on_one(
         &mut self,
+        key: &ScopeKey,
         user_id: &str,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &str, &mut Context<Self>) + 'static,
     ) {
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
         let existing =
-            existing_one_on_one(&self.sidebar.chats, self.directory.me.as_ref(), user_id)
+            existing_one_on_one(&scope.sidebar.chats, scope.directory.me.as_ref(), user_id)
                 .map(|chat| chat.id.clone());
+        let engine = scope.engine.clone();
         if let Some(chat_id) = existing {
             then(self, &chat_id, cx);
             return;
@@ -153,7 +187,7 @@ impl AppState {
             self.raise_notice("Read-only mode: chat not created".to_owned(), None, cx);
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = engine else {
             self.raise_notice("No chat with this person yet".to_owned(), None, cx);
             return;
         };
@@ -164,13 +198,14 @@ impl AppState {
                 .await
                 .map_err(|error| short_error(&error))
         });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let outcome = receiver
                 .await
                 .unwrap_or_else(|_| Err("cancelled".to_owned()));
             this.update(cx, |state, cx| match outcome {
                 Ok(chat_id) => {
-                    state.reload_sidebar(cx);
+                    state.reload_sidebar(&key, cx);
                     then(state, &chat_id, cx);
                 }
                 Err(reason) => {

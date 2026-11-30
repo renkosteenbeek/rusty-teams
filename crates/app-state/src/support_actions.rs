@@ -13,7 +13,7 @@ impl AppState {
         ClientInfo::capture(
             env!("CARGO_PKG_VERSION"),
             locale,
-            self.directory.me.is_some(),
+            self.shown().directory.me.is_some(),
             self.call_report_enabled,
             device_label(&self.call_input),
             device_label(&self.call_output),
@@ -82,7 +82,7 @@ impl AppState {
             app_base::support::record_startup_client_line(
                 env!("CARGO_PKG_VERSION"),
                 app_base::ui_locale::effective_locale(app_base::ui_locale::load(&self.settings)),
-                self.directory.me.is_some(),
+                self.shown().directory.me.is_some(),
                 self.call_report_enabled,
             );
         }

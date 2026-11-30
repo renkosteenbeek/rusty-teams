@@ -21,6 +21,7 @@ use crate::profile_model::{
     ContactKind, ContactRow, StatusBox, contact_rows, has_organization, local_time_label,
     mailto_url, status_box, status_line, work_location_label,
 };
+use crate::scope::{Scope, ScopeKey};
 use crate::theme::{self, ElevatedSurface as _};
 
 const CARD_WIDTH: f32 = 340.;
@@ -45,6 +46,7 @@ pub enum ProfileCardEvent {
 
 pub struct ProfileCard {
     app: Entity<AppState>,
+    scope: ScopeKey,
     user_id: String,
     history: Vec<String>,
     anchor: Point<Pixels>,
@@ -63,7 +65,8 @@ pub fn open_profile(user_id: &str, position: Point<Pixels>, cx: &mut App) {
     };
     let (app, user_id) = (handle.0.clone(), user_id.to_owned());
     app.update(cx, |state, cx| {
-        state.open_profile_card(&user_id, position, cx)
+        let shown = state.shown.clone();
+        state.open_profile_card(&shown, &user_id, position, cx)
     });
 }
 
@@ -94,6 +97,7 @@ pub fn opens_profile(element: Stateful<Div>, user_id: Option<&str>) -> Stateful<
 impl ProfileCard {
     pub fn new(
         app: Entity<AppState>,
+        scope: ScopeKey,
         user_id: String,
         anchor: Point<Pixels>,
         window: &mut Window,
@@ -104,6 +108,7 @@ impl ProfileCard {
         let observation = cx.observe(&app, |_, _, cx| cx.notify());
         ProfileCard {
             app,
+            scope,
             user_id,
             history: Vec::new(),
             anchor,
@@ -115,10 +120,22 @@ impl ProfileCard {
         }
     }
 
-    pub fn move_to(&mut self, user_id: String, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn move_to(
+        &mut self,
+        scope: ScopeKey,
+        user_id: String,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.history.clear();
+        self.scope = scope;
         self.anchor = anchor;
         self.show(user_id, false, cx);
+    }
+
+    fn owner<'a>(&self, cx: &'a App) -> &'a Scope {
+        let state = self.app.read(cx);
+        state.scope(&self.scope).unwrap_or_else(|| state.shown())
     }
 
     fn show(&mut self, user_id: String, remember: bool, cx: &mut Context<Self>) {
@@ -129,10 +146,10 @@ impl ProfileCard {
             self.user_id = user_id;
         }
         self.reports_open = false;
-        let id = self.user_id.clone();
+        let (scope, id) = (self.scope.clone(), self.user_id.clone());
         self.app.update(cx, |state, cx| {
-            state.request_profile(&id, false, cx);
-            state.request_avatars(vec![id.clone()], cx);
+            state.request_profile(&scope, &id, false, cx);
+            state.request_avatars(&scope, vec![id.clone()], cx);
         });
         cx.notify();
     }
@@ -153,14 +170,14 @@ impl ProfileCard {
         profile
             .and_then(|profile| profile.display_name.clone())
             .or_else(|| {
-                resolve_names(self.app.read(cx), std::slice::from_ref(&self.user_id))
+                resolve_names(self.owner(cx), std::slice::from_ref(&self.user_id))
                     .remove(&self.user_id)
             })
             .unwrap_or_else(|| "Unknown person".to_owned())
     }
 
     fn presence(&self, profile: Option<&PersonProfile>, cx: &App) -> Presence {
-        let directory = self.app.read(cx).directory.presence_of(&self.user_id);
+        let directory = self.owner(cx).directory.presence_of(&self.user_id);
         match (directory, profile.and_then(|profile| profile.availability)) {
             (Presence::Live(kind), _) if kind != PresenceKind::Unknown => directory,
             (_, Some(availability)) => Presence::Live(presence_kind_of(availability)),
@@ -171,7 +188,7 @@ impl ProfileCard {
     fn header(&self, profile: Option<&PersonProfile>, failed: bool, cx: &App) -> Div {
         let name = self.display_name(profile, cx);
         let presence = self.presence(profile, cx);
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.owner(cx).directory;
         let photo = with_presence(
             person_avatar(directory, Some(&self.user_id), &name, PHOTO_SIZE),
             presence,
@@ -256,15 +273,13 @@ impl ProfileCard {
 
     fn actions(&self, email: Option<String>, cx: &mut Context<Self>) -> Div {
         let is_me = self
-            .app
-            .read(cx)
+            .owner(cx)
             .directory
             .me
             .as_ref()
             .is_some_and(|me| me.user_id == self.user_id);
         let profile = self
-            .app
-            .read(cx)
+            .owner(cx)
             .profiles
             .get(&self.user_id)
             .and_then(|entry| entry.profile.clone());
@@ -279,7 +294,7 @@ impl ProfileCard {
         };
         let chat_id = user_id.clone();
         let (video_id, audio_id) = (user_id.clone(), user_id.clone());
-        let followed = self.app.read(cx).is_presence_followed(&user_id);
+        let followed = self.owner(cx).is_presence_followed(&user_id);
         let (follow_id, follow_name) = (user_id.clone(), name.clone());
         h_flex()
             .gap(px(8.))
@@ -288,8 +303,9 @@ impl ProfileCard {
                     action_button("profile-chat", "Chat", IconName::MessageSquare, true).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let user_id = chat_id.clone();
+                            let scope = this.scope.clone();
                             this.app
-                                .update(cx, |state, cx| state.open_chat_with(&user_id, cx));
+                                .update(cx, |state, cx| state.open_chat_with(&scope, &user_id, cx));
                             cx.emit(ProfileCardEvent::Close);
                         }),
                     ),
@@ -302,8 +318,10 @@ impl ProfileCard {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let user_id = video_id.clone();
-                        this.app
-                            .update(cx, |state, cx| state.call_person(&user_id, true, cx));
+                        let scope = this.scope.clone();
+                        this.app.update(cx, |state, cx| {
+                            state.call_person(&scope, &user_id, true, cx)
+                        });
                         cx.emit(ProfileCardEvent::Close);
                     })),
                 )
@@ -315,8 +333,10 @@ impl ProfileCard {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let user_id = audio_id.clone();
-                        this.app
-                            .update(cx, |state, cx| state.call_person(&user_id, false, cx));
+                        let scope = this.scope.clone();
+                        this.app.update(cx, |state, cx| {
+                            state.call_person(&scope, &user_id, false, cx)
+                        });
                         cx.emit(ProfileCardEvent::Close);
                     })),
                 )
@@ -348,8 +368,9 @@ impl ProfileCard {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let (user_id, name) = (follow_id.clone(), follow_name.clone());
+                        let scope = this.scope.clone();
                         this.app.update(cx, |state, cx| {
-                            state.set_presence_followed(&user_id, &name, !followed, cx)
+                            state.set_presence_followed(&scope, &user_id, &name, !followed, cx)
                         });
                     })),
                 )
@@ -433,7 +454,7 @@ impl ProfileCard {
             .or_else(|| person.job_title.clone())
             .filter(|text| !text.is_empty());
         let target = person.id.clone();
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.owner(cx).directory;
         h_flex()
             .id(ElementId::Name(id.into()))
             .gap(px(8.))
@@ -556,9 +577,9 @@ impl ProfileCard {
                     .text_color(theme::red_tint())
                     .child("Retry")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let id = this.user_id.clone();
+                        let (scope, id) = (this.scope.clone(), this.user_id.clone());
                         this.app
-                            .update(cx, |state, cx| state.request_profile(&id, true, cx));
+                            .update(cx, |state, cx| state.request_profile(&scope, &id, true, cx));
                     })),
             )
     }
@@ -696,8 +717,7 @@ fn action_button(
 impl Render for ProfileCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entry_state = self
-            .app
-            .read(cx)
+            .owner(cx)
             .profiles
             .get(&self.user_id)
             .map(|entry| EntryState {

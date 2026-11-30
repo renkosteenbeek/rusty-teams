@@ -14,6 +14,7 @@ use gpui_kit::*;
 use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::i18n::tr;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 pub const GROUP_NAME_FORM: &str = "shell/islands/main/group-name-form";
@@ -40,6 +41,7 @@ pub fn problem_text(problem: TopicProblem) -> String {
 
 struct GroupNameForm {
     app: Entity<AppState>,
+    scope: ScopeKey,
     chat_id: String,
     input: Entity<InputState>,
     popover: WeakEntity<PopoverState>,
@@ -49,6 +51,7 @@ struct GroupNameForm {
 impl GroupNameForm {
     fn new(
         app: Entity<AppState>,
+        scope: ScopeKey,
         chat_id: String,
         title: String,
         popover: WeakEntity<PopoverState>,
@@ -64,6 +67,7 @@ impl GroupNameForm {
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         GroupNameForm {
             app,
+            scope,
             chat_id,
             input,
             popover,
@@ -100,9 +104,10 @@ impl GroupNameForm {
             return;
         }
         let topic = self.input.read(cx).value().trim().to_owned();
-        let chat_id = self.chat_id.clone();
-        self.app
-            .update(cx, |state, cx| state.rename_chat(&chat_id, &topic, cx));
+        let (scope, chat_id) = (self.scope.clone(), self.chat_id.clone());
+        self.app.update(cx, |state, cx| {
+            state.rename_chat(&scope, &chat_id, &topic, cx)
+        });
         self.close(window, cx);
     }
 }
@@ -156,10 +161,12 @@ pub struct GroupNameSlot(Rc<RefCell<Option<Entity<GroupNameForm>>>>);
 pub fn group_name_button(
     app: &Entity<AppState>,
     slot: &GroupNameSlot,
+    scope: &ScopeKey,
     chat_id: &str,
     title: &str,
 ) -> AnyElement {
-    let (app, chat_id, title) = (app.clone(), chat_id.to_owned(), title.to_owned());
+    let (app, scope) = (app.clone(), scope.clone());
+    let (chat_id, title) = (chat_id.to_owned(), title.to_owned());
     let form = slot.0.clone();
     let reset = form.clone();
     Popover::new("group-name")
@@ -180,13 +187,17 @@ pub fn group_name_button(
         })
         .content(move |_, window, cx| {
             let existing = form.borrow().clone();
-            if let Some(existing) = existing.filter(|existing| existing.read(cx).chat_id == chat_id)
-            {
+            if let Some(existing) = existing.filter(|existing| {
+                let form = existing.read(cx);
+                form.scope == scope && form.chat_id == chat_id
+            }) {
                 return existing;
             }
             let popover = cx.entity().downgrade();
-            let (app, chat_id, title) = (app.clone(), chat_id.clone(), title.clone());
-            let created = cx.new(|cx| GroupNameForm::new(app, chat_id, title, popover, window, cx));
+            let (app, scope, chat_id, title) =
+                (app.clone(), scope.clone(), chat_id.clone(), title.clone());
+            let created =
+                cx.new(|cx| GroupNameForm::new(app, scope, chat_id, title, popover, window, cx));
             *form.borrow_mut() = Some(created.clone());
             created
         })

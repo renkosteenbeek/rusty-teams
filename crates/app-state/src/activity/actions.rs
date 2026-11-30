@@ -25,7 +25,8 @@ impl AppState {
     }
 
     pub fn mark_all_activity_read(&mut self, cx: &mut Context<Self>) {
-        let Some(Some(engine)) = self.chat_action_engine(cx) else {
+        let shown = self.shown.clone();
+        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
             return;
         };
         self.run_chat_action(
@@ -38,6 +39,6 @@ impl AppState {
     }
 
     fn activity_engine(&self) -> Option<Arc<Engine>> {
-        self.engine.clone().filter(|_| !self.mode.read_only)
+        self.shown().engine.clone().filter(|_| !self.mode.read_only)
     }
 }

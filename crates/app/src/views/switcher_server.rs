@@ -119,6 +119,7 @@ pub fn merge_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scope::{AccountId, ScopeKey};
 
     fn person(user_id: &str, name: &str) -> SearchPerson {
         SearchPerson {
@@ -140,7 +141,10 @@ mod tests {
 
     fn message(id: &str, conversation_id: &str) -> MessageResult {
         MessageResult {
-            selection: Selection::Chat(conversation_id.to_owned()),
+            selection: Selection::chat(
+                ScopeKey::home(AccountId::PRIMARY),
+                conversation_id.to_owned(),
+            ),
             message_id: id.to_owned(),
             author: "Ada".to_owned(),
             conversation: "Chat".to_owned(),
@@ -187,7 +191,10 @@ mod tests {
     fn server_messages_need_a_known_conversation_and_keep_highlights() {
         let conversations = HashMap::from([(
             "19:a".to_owned(),
-            ("Ada".to_owned(), Selection::Chat("19:a".to_owned())),
+            (
+                "Ada".to_owned(),
+                Selection::chat(ScopeKey::home(AccountId::PRIMARY), "19:a"),
+            ),
         )]);
         let hit = |conversation_id: &str| SearchMessage {
             conversation_id: conversation_id.to_owned(),

@@ -255,7 +255,10 @@ fn speed_dial_row(
                 .child(entry.name.clone()),
         )
         .on_click(move |_, _, cx| {
-            click_state.update(cx, |state, cx| state.call_person(&user_id, false, cx));
+            click_state.update(cx, |state, cx| {
+                let shown = state.shown.clone();
+                state.call_person(&shown, &user_id, false, cx)
+            });
         })
         .context_menu(move |popup, _, _| {
             let video_state = menu_state.clone();
@@ -268,7 +271,8 @@ fn speed_dial_row(
                         .icon(menu_icon(IconName::Video))
                         .on_click(move |_, _, cx| {
                             video_state.update(cx, |state, cx| {
-                                state.call_person(&video_user_id, true, cx)
+                                let shown = state.shown.clone();
+                                state.call_person(&shown, &video_user_id, true, cx)
                             });
                         }),
                 )
@@ -335,8 +339,10 @@ impl CallsPage {
             return;
         };
         let user_id = person.user_id.clone();
-        self.app
-            .update(cx, |state, cx| state.call_person(&user_id, false, cx));
+        let scope_key = self.app.read(cx).shown.clone();
+        self.app.update(cx, |state, cx| {
+            state.call_person(&scope_key, &user_id, false, cx)
+        });
         self.people
             .update(cx, |people, cx| people.reset(window, cx));
     }
@@ -419,7 +425,7 @@ impl CallsPage {
         let rows = state
             .speed_dial
             .iter()
-            .map(|entry| speed_dial_row(&self.app, entry, &state.directory))
+            .map(|entry| speed_dial_row(&self.app, entry, &state.shown().directory))
             .collect::<Vec<_>>();
         let body = if self.adding_speed_dial {
             div().p(px(PAGE_PADDING)).child(self.speed_dial_adder(cx))
@@ -542,7 +548,7 @@ impl CallsPage {
                     row.user_id
                         .as_deref()
                         .is_some_and(|user_id| state.on_speed_dial(user_id)),
-                    &state.directory,
+                    &state.shown().directory,
                 ),
             });
         }

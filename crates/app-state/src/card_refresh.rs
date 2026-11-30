@@ -6,10 +6,12 @@ use crate::app_state::AppState;
 use crate::card_actions::CardAnswer;
 use crate::card_state::{CardScope, short_reason};
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 impl AppState {
     pub fn request_card_refreshes(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         cards: &[AdaptiveCard],
@@ -25,17 +27,20 @@ impl AppState {
         else {
             return;
         };
-        let member_count = self
+        let Some(owner) = self.scope(key) else {
+            return;
+        };
+        let member_count = owner
             .sidebar
             .chats
             .iter()
             .find(|chat| chat.id == conversation_id)
             .map(|chat| chat.members.len());
-        let my_user_id = self.directory.me.as_ref().map(|me| me.user_id.as_str());
+        let my_user_id = owner.directory.me.as_ref().map(|me| me.user_id.as_str());
         if !refresh.runs_automatically(member_count, my_user_id) {
             return;
         }
-        let scope = CardScope::message(conversation_id, message_id, card_index);
+        let scope = CardScope::message(key, conversation_id, message_id, card_index);
         self.start_card_refresh(scope, refresh.action.clone(), ExecuteTrigger::Automatic, cx);
     }
 
@@ -56,15 +61,19 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let manual = trigger == ExecuteTrigger::Manual;
-        if !self
+        let Some(owner) = self.scope_mut(&scope.key) else {
+            return;
+        };
+        if !owner
             .cards
             .begin_refresh(&scope.conversation_id, &scope.message_id, manual)
         {
             return;
         }
         let Some(receiver) = self.refresh_answer(&scope, action, trigger) else {
-            self.cards
-                .cancel_refresh(&scope.conversation_id, &scope.message_id);
+            self.with_cards(&scope.key, |cards| {
+                cards.cancel_refresh(&scope.conversation_id, &scope.message_id)
+            });
             return;
         };
         cx.spawn(async move |this, cx| {
@@ -88,7 +97,7 @@ impl AppState {
         if self.mode.demo {
             return Some(runtime::spawn(crate::demo::refresh_answer()));
         }
-        let engine = self.engine.clone()?;
+        let engine = self.engine_for(&scope.key)?;
         let (conversation_id, message_id) =
             (scope.conversation_id.clone(), scope.message_id.clone());
         Some(runtime::spawn(async move {
@@ -106,7 +115,9 @@ impl AppState {
         answer: CardAnswer,
         cx: &mut Context<Self>,
     ) {
-        let was_full = self.cards.finish_refresh();
+        let was_full = self
+            .scope_mut(&scope.key)
+            .is_some_and(|owner| owner.cards.finish_refresh());
         let replaced = match answer {
             Ok((CardActionOutcome::ReplaceCard(json), _)) => self.replace_card(scope, &json, cx),
             Ok((CardActionOutcome::Failed(reason), _)) | Err(reason) => {

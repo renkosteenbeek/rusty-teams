@@ -12,6 +12,7 @@ use crate::backend::Engine;
 use crate::notice::short_error;
 use crate::outgoing::Outgoing;
 use crate::runtime;
+use crate::scope::ScopeKey;
 use crate::stored_outgoing::{decode, encode};
 
 const RETRY_BACKOFF: [Duration; 3] = [
@@ -255,14 +256,17 @@ async fn resend_record(engine: &Arc<Engine>, record: OutboxRecord) {
 }
 
 impl AppState {
-    pub fn resend_outbox(&mut self, cx: &mut Context<Self>) {
+    pub fn resend_outbox(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
         if self.mode.demo || self.mode.read_only {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(scope) = self.scope(key) else {
             return;
         };
-        let Ok(records) = self.store.sending_outbox() else {
+        let Some(engine) = scope.engine.clone() else {
+            return;
+        };
+        let Ok(records) = scope.store.sending_outbox() else {
             return;
         };
         let mut by_conversation: Vec<(String, Vec<OutboxRecord>)> = Vec::new();
@@ -287,17 +291,25 @@ impl AppState {
             });
         }
         drop(finished);
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             while let Some(conversation_id) = finished_conversations.recv().await {
-                this.update(cx, |state, cx| state.outbox_changed(conversation_id, cx))
-                    .ok();
+                this.update(cx, |state, cx| {
+                    state.outbox_changed(&key, conversation_id, cx)
+                })
+                .ok();
             }
         })
         .detach();
     }
 
-    pub fn outbox_changed(&mut self, conversation_id: String, cx: &mut Context<Self>) {
-        self.refresh_local_previews(cx);
+    pub fn outbox_changed(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_local_previews(key, cx);
         cx.emit(AppEvent::Outbox(conversation_id));
     }
 }

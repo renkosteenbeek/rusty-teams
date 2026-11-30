@@ -9,12 +9,13 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 
-use crate::app_state::{AppState, Selection, selection_title};
+use crate::app_state::{AppState, Selection, Target, selection_title};
 use crate::channel_menu::post_pin_dialog;
 use crate::i18n::tr;
 use crate::post_follow::post_followed;
 use crate::rows::{Row, reply_excerpt};
 use crate::runtime;
+use crate::scope::ScopeKey;
 use crate::views::message_actions::Action;
 use crate::views::pin_banner::{PinBannerActions, PinBannerData, cycle_pin, render_pin_banner};
 
@@ -34,6 +35,7 @@ impl PinPreview {
 
 fn confirm_post_pin(
     state: &Entity<AppState>,
+    key: ScopeKey,
     channel_id: &str,
     message_id: &str,
     pin: bool,
@@ -44,8 +46,12 @@ fn confirm_post_pin(
     let (state, channel_id, message_id) =
         (state.clone(), channel_id.to_owned(), message_id.to_owned());
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let (state, channel_id, message_id) =
-            (state.clone(), channel_id.clone(), message_id.clone());
+        let (state, key, channel_id, message_id) = (
+            state.clone(),
+            key.clone(),
+            channel_id.clone(),
+            message_id.clone(),
+        );
         let cancel = Button::new("post-pin-cancel")
             .label(tr("common.cancel"))
             .on_click(|_, window, cx| window.close_dialog(cx));
@@ -54,7 +60,7 @@ fn confirm_post_pin(
             .primary()
             .on_click(move |_, window, cx| {
                 state.update(cx, |state, cx| {
-                    state.set_pinned(&channel_id, &message_id, pin, cx)
+                    state.set_pinned(&key, &channel_id, &message_id, pin, cx)
                 });
                 window.close_dialog(cx);
             });
@@ -69,8 +75,14 @@ fn confirm_post_pin(
 impl ConversationView {
     pub(super) fn chat_id(&self) -> Option<String> {
         match self.current.as_ref()?.selection {
-            Selection::Chat(ref chat_id) => Some(chat_id.clone()),
-            Selection::Channel(_) => None,
+            Selection {
+                target: Target::Chat(ref chat_id),
+                ..
+            } => Some(chat_id.clone()),
+            Selection {
+                target: Target::Channel(_),
+                ..
+            } => None,
         }
     }
 
@@ -102,12 +114,14 @@ impl ConversationView {
 
     fn update_pin_previews(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let ids: Vec<String> = state
+        let ids: Vec<String> = self
+            .scope(state)
             .pinned_messages(conversation_id)
             .iter()
             .map(|pin| pin.message_id.clone())
             .collect();
-        let records = state
+        let records = self
+            .scope(state)
             .store
             .messages_by_id(conversation_id, &ids)
             .unwrap_or_default();
@@ -140,7 +154,7 @@ impl ConversationView {
         message_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
             return;
         };
         if self.chat_id().is_none() || !self.pin_fetches.insert(message_id.clone()) {
@@ -182,7 +196,9 @@ impl ConversationView {
 
     pub(super) fn render_pin_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let conversation_id = self.chat_id()?;
-        let pins = self.app.read(cx).pinned_messages(&conversation_id);
+        let pins = self
+            .scope(self.app.read(cx))
+            .pinned_messages(&conversation_id);
         let pin = pins.get(self.pin_index)?;
         let preview = self.pin_previews.get(&pin.message_id);
         let data = PinBannerData {
@@ -203,8 +219,7 @@ impl ConversationView {
 
     fn shown_pin_id(&self, cx: &App) -> Option<String> {
         let conversation_id = self.pin_conversation_id()?;
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .pinned_messages(&conversation_id)
             .get(self.pin_index)
             .map(|pin| pin.message_id.clone())
@@ -223,7 +238,10 @@ impl ConversationView {
         let Some(conversation_id) = self.pin_conversation_id() else {
             return;
         };
-        let total = self.app.read(cx).pinned_messages(&conversation_id).len();
+        let total = self
+            .scope(self.app.read(cx))
+            .pinned_messages(&conversation_id)
+            .len();
         self.pin_index = cycle_pin(self.pin_index, total, delta);
         cx.notify();
     }
@@ -234,23 +252,26 @@ impl ConversationView {
         else {
             return;
         };
+        let scope_key = self.active_scope(cx);
         self.app.update(cx, |state, cx| {
-            state.set_pinned(&conversation_id, &message_id, false, cx)
+            state.set_pinned(&scope_key, &conversation_id, &message_id, false, cx)
         });
     }
 
     pub(super) fn forward_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
         if let Some(conversation_id) = self.conversation_id() {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.request_forward(&conversation_id, message_id, cx)
+                state.request_forward(&scope_key, &conversation_id, message_id, cx)
             });
         }
     }
 
     pub(super) fn copy_link(&mut self, message_id: &str, cx: &mut Context<Self>) {
         if let Some(conversation_id) = self.conversation_id() {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.copy_message_link(&conversation_id, message_id, cx)
+                state.copy_message_link(&scope_key, &conversation_id, message_id, cx)
             });
         }
     }
@@ -260,16 +281,18 @@ impl ConversationView {
             return;
         };
         let conversation_id = current.selection.conversation_id().to_owned();
-        let title = selection_title(&self.app.read(cx).sidebar, &current.selection);
+        let title = selection_title(&self.scope(self.app.read(cx)).sidebar, &current.selection);
+        let scope_key = self.active_scope(cx);
         self.app.update(cx, |state, cx| {
-            state.share_to_outlook(&conversation_id, message_id, &title, cx)
+            state.share_to_outlook(&scope_key, &conversation_id, message_id, &title, cx)
         });
     }
 
     pub(super) fn toggle_saved(&mut self, message_id: &str, cx: &mut Context<Self>) {
         if let Some(conversation_id) = self.conversation_id() {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.toggle_saved(&conversation_id, message_id, cx)
+                state.toggle_saved(&scope_key, &conversation_id, message_id, cx)
             });
         }
     }
@@ -284,18 +307,34 @@ impl ConversationView {
             return;
         };
         if self.chat_id().is_some() {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.toggle_pinned(&conversation_id, message_id, cx)
+                state.toggle_pinned(&scope_key, &conversation_id, message_id, cx)
             });
             return;
         }
-        let pin = !self.app.read(cx).is_pinned(&conversation_id, message_id);
-        confirm_post_pin(&self.app, &conversation_id, message_id, pin, window, cx);
+        let pin = !self
+            .scope(self.app.read(cx))
+            .is_pinned(&conversation_id, message_id);
+        let scope_key = self.active_scope(cx);
+        confirm_post_pin(
+            &self.app,
+            scope_key,
+            &conversation_id,
+            message_id,
+            pin,
+            window,
+            cx,
+        );
     }
 
     /// `Some(followed)` for a channel root post, `None` for everything else.
     pub(super) fn post_follow(&self, message_id: &str, cx: &App) -> Option<bool> {
-        let Selection::Channel(ref channel_id) = self.current.as_ref()?.selection else {
+        let Selection {
+            target: Target::Channel(ref channel_id),
+            ..
+        } = self.current.as_ref()?.selection
+        else {
             return None;
         };
         let participated = self.rows.borrow().iter().find_map(|row| match row {
@@ -304,19 +343,25 @@ impl ConversationView {
             }
             _ => None,
         })?;
-        let state = self.app.read(cx).post_follow_state(channel_id, message_id);
+        let state = self
+            .scope(self.app.read(cx))
+            .post_follow_state(channel_id, message_id);
         Some(post_followed(state, participated))
     }
 
     pub(super) fn request_post_follow(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        if let Some(Selection::Channel(channel_id)) = self
+        if let Some(Selection {
+            target: Target::Channel(channel_id),
+            ..
+        }) = self
             .current
             .as_ref()
             .map(|current| current.selection.clone())
             && self.post_follow(message_id, cx).is_some()
         {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.request_post_follow_state(&channel_id, message_id, cx)
+                state.request_post_follow_state(&scope_key, &channel_id, message_id, cx)
             });
         }
     }
@@ -328,15 +373,17 @@ impl ConversationView {
         let Some(channel_id) = self.pin_conversation_id() else {
             return;
         };
+        let scope_key = self.active_scope(cx);
         self.app.update(cx, |state, cx| {
-            state.set_post_followed(&channel_id, message_id, !followed, cx)
+            state.set_post_followed(&scope_key, &channel_id, message_id, !followed, cx)
         });
     }
 
     pub(super) fn mark_unread_from(&mut self, message_id: &str, cx: &mut Context<Self>) {
         if let Some(chat_id) = self.chat_id() {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.mark_unread_from_message(&chat_id, message_id, cx)
+                state.mark_unread_from_message(&scope_key, &chat_id, message_id, cx)
             });
         }
     }

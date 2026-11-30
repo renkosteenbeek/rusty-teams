@@ -5,6 +5,7 @@ use teams_core::FolderChange;
 
 use crate::app_state::{AppEvent, AppState};
 use crate::data::{Directory, PENDING_FOLDER_PREFIX};
+use crate::scope::ScopeKey;
 
 pub const READ_ONLY_SECTIONS: &str = "Read-only mode: sections not changed";
 
@@ -99,52 +100,59 @@ impl AppState {
             self.raise_notice(READ_ONLY_SECTIONS.to_owned(), None, cx);
             return;
         }
-        if self.engine.is_none() {
-            if self.mode.demo {
+        let key = self.shown.clone();
+        let demo = self.mode.demo;
+        let scope = self.shown_mut();
+        if scope.engine.is_none() {
+            if demo {
                 let demo_id = uuid::Uuid::new_v4().to_string();
-                self.directory.apply_folder_change(&change, &demo_id);
+                scope.directory.apply_folder_change(&change, &demo_id);
                 self.notify_sections(cx);
             }
             return;
         }
-        let starts_now = self.section_changes.in_flight().is_none();
-        let queued = self.section_changes.push(change, label);
-        self.directory
+        let starts_now = scope.section_changes.in_flight().is_none();
+        let queued = scope.section_changes.push(change, label);
+        scope
+            .directory
             .apply_folder_change(&queued.change, &queued.created_id);
         self.notify_sections(cx);
         if starts_now {
-            self.run_next_section_change(cx);
+            self.run_next_section_change(&key, cx);
         }
     }
 
-    fn run_next_section_change(&mut self, cx: &mut Context<Self>) {
-        let Some(queued) = self.section_changes.in_flight().cloned() else {
+    fn run_next_section_change(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope_mut(key) else {
             return;
         };
-        let Some(engine) = self.engine.clone() else {
-            self.section_changes.clear();
+        let Some(queued) = scope.section_changes.in_flight().cloned() else {
             return;
         };
+        let Some(engine) = scope.engine.clone() else {
+            scope.section_changes.clear();
+            return;
+        };
+        let (failed_key, done_key) = (key.clone(), key.clone());
         self.run_chat_action(
             queued.label,
             async move { engine.change_folders(queued.change).await },
-            Self::finish_section_change,
-            Self::finish_section_change,
+            move |state, cx| state.finish_section_change(&failed_key, cx),
+            move |state, cx| state.finish_section_change(&done_key, cx),
             cx,
         );
     }
 
-    fn finish_section_change(&mut self, cx: &mut Context<Self>) {
-        let has_next = self.section_changes.finish().is_some();
-        self.reload_directory();
+    fn finish_section_change(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let has_next = scope.section_changes.finish().is_some();
+        scope.reload_directory();
         self.notify_sections(cx);
         if has_next {
-            self.run_next_section_change(cx);
+            self.run_next_section_change(key, cx);
         }
-    }
-
-    pub fn reapply_section_changes(&mut self) {
-        self.section_changes.reapply(&mut self.directory);
     }
 
     fn notify_sections(&mut self, cx: &mut Context<Self>) {

@@ -3,6 +3,7 @@ use std::future::Future;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
+use crate::scope::ScopeKey;
 use crate::sidebar_model::channel_shown;
 use crate::team_admin::ChannelAdmin;
 
@@ -212,6 +213,7 @@ impl AppState {
         ChannelMenuState {
             pinned: self.channel_pinned(channel_id),
             shown: self
+                .shown()
                 .sidebar
                 .teams
                 .iter()
@@ -222,7 +224,8 @@ impl AppState {
     }
 
     pub fn channel_pinned(&self, channel_id: &str) -> bool {
-        self.directory
+        self.shown()
+            .directory
             .pinned_channels
             .iter()
             .any(|id| id == channel_id)
@@ -232,16 +235,17 @@ impl AppState {
         if self.channel_pinned(channel_id) == pinned {
             return;
         }
-        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+        let key = self.shown.clone();
+        let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let previous = self.directory.pinned_channels.clone();
+        let previous = self.shown().directory.pinned_channels.clone();
         let mut changed = previous.clone();
         changed.retain(|id| id != channel_id);
         if pinned {
             changed.push(channel_id.to_owned());
         }
-        self.apply_pinned_channels(changed, cx);
+        self.apply_pinned_channels(&key, changed, cx);
         let Some(engine) = engine_or_demo else {
             return;
         };
@@ -249,15 +253,23 @@ impl AppState {
         self.run_channel_action(
             pin_failure(pinned),
             async move { engine.set_channel_pinned(&owned_id, pinned).await },
-            move |state, cx| state.apply_pinned_channels(previous, cx),
+            move |state, cx| state.apply_pinned_channels(&key, previous, cx),
             None,
             cx,
         );
     }
 
-    fn apply_pinned_channels(&mut self, channel_ids: Vec<String>, cx: &mut Context<Self>) {
-        let _ = self.store.replace_pinned_channels(&channel_ids);
-        self.directory.pinned_channels = channel_ids;
+    fn apply_pinned_channels(
+        &mut self,
+        key: &ScopeKey,
+        channel_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let _ = scope.store.replace_pinned_channels(&channel_ids);
+        scope.directory.pinned_channels = channel_ids;
         cx.emit(crate::app_state::AppEvent::Sidebar);
         cx.notify();
     }
@@ -267,11 +279,13 @@ impl AppState {
             self.raise_notice(PINNED_CHANNEL_CANNOT_HIDE.to_owned(), None, cx);
             return;
         }
-        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+        let key = self.shown.clone();
+        let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let _ = self.store.set_channel_hidden(channel_id, !shown);
-        self.reload_sidebar(cx);
+        let store = self.shown().store.clone();
+        let _ = store.set_channel_hidden(channel_id, !shown);
+        self.reload_sidebar(&key, cx);
         let Some(engine) = engine_or_demo else {
             return;
         };
@@ -281,8 +295,8 @@ impl AppState {
             channel_visibility_failure(shown),
             async move { engine.set_channel_shown(&owned_id, shown).await },
             move |state, cx| {
-                let _ = state.store.set_channel_hidden(&revert_id, shown);
-                state.reload_sidebar(cx);
+                let _ = store.set_channel_hidden(&revert_id, shown);
+                state.reload_sidebar(&key, cx);
             },
             None,
             cx,
@@ -290,11 +304,13 @@ impl AppState {
     }
 
     pub fn set_team_shown(&mut self, team_id: &str, shown: bool, cx: &mut Context<Self>) {
-        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+        let key = self.shown.clone();
+        let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let _ = self.store.set_team_hidden(team_id, !shown);
-        self.reload_sidebar(cx);
+        let store = self.shown().store.clone();
+        let _ = store.set_team_hidden(team_id, !shown);
+        self.reload_sidebar(&key, cx);
         let Some(engine) = engine_or_demo else {
             return;
         };
@@ -304,8 +320,8 @@ impl AppState {
             team_visibility_failure(shown),
             async move { engine.set_team_shown(&owned_id, shown).await },
             move |state, cx| {
-                let _ = state.store.set_team_hidden(&revert_id, shown);
-                state.reload_sidebar(cx);
+                let _ = store.set_team_hidden(&revert_id, shown);
+                state.reload_sidebar(&key, cx);
             },
             None,
             cx,
@@ -321,13 +337,13 @@ impl AppState {
     }
 
     fn with_channel_link(&mut self, channel_id: &str, link_use: LinkUse, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.shown().engine.clone() else {
             if self.mode.demo {
                 let link = teams_core::channel_link(&teams_core::ChannelAddress {
                     tenant_id: crate::demo::DEMO_TENANT_ID.to_owned(),
                     group_id: self.channel_team_id(channel_id).unwrap_or_default(),
                     channel_id: channel_id.to_owned(),
-                    channel_name: self.channel_name(channel_id).unwrap_or_default(),
+                    channel_name: self.shown().channel_name(channel_id).unwrap_or_default(),
                     membership_type: None,
                 });
                 self.use_link(link, link_use, cx);
@@ -351,9 +367,9 @@ impl AppState {
     }
 
     fn with_team_link(&mut self, team_id: &str, link_use: LinkUse, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.shown().engine.clone() else {
             if self.mode.demo {
-                let team_thread_id = self.store.team_thread_id(team_id).ok().flatten();
+                let team_thread_id = self.shown().store.team_thread_id(team_id).ok().flatten();
                 let link = teams_core::team_link(
                     team_thread_id.as_deref().unwrap_or(team_id),
                     team_id,
@@ -372,21 +388,12 @@ impl AppState {
     }
 
     pub fn channel_team_id(&self, channel_id: &str) -> Option<String> {
-        self.sidebar.teams.iter().find_map(|team| {
+        self.shown().sidebar.teams.iter().find_map(|team| {
             team.channels
                 .iter()
                 .any(|channel| channel.id == channel_id)
                 .then(|| team.team.id.clone())
         })
-    }
-
-    pub fn channel_name(&self, channel_id: &str) -> Option<String> {
-        self.sidebar
-            .teams
-            .iter()
-            .flat_map(|team| &team.channels)
-            .find(|channel| channel.id == channel_id)
-            .map(|channel| channel.name.clone())
     }
 
     fn use_link(&mut self, link: String, link_use: LinkUse, cx: &mut Context<Self>) {

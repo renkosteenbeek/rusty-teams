@@ -8,11 +8,12 @@ use tokio::sync::oneshot;
 
 use crate::app_state::{AppEvent, AppState};
 use crate::card_state::{
-    ActionPhase, BotIdentity, CardOverride, CardScope, DONE_HOLD, Surface, TaskDialogState,
-    short_reason,
+    ActionPhase, BotIdentity, CardOverride, CardScope, CardState, DONE_HOLD, Surface,
+    TaskDialogState, short_reason,
 };
 use crate::data::{is_one_on_one, others};
 use crate::runtime;
+use crate::scope::{Scope, ScopeKey};
 use crate::task_dialog::{UrlDialog, UrlDialogNext, open_url_dialog};
 
 const NOT_CONNECTED: &str = "Not connected";
@@ -36,14 +37,19 @@ impl AppState {
         inputs: Vec<CardInput>,
         cx: &mut Context<Self>,
     ) {
-        if self.cards.is_busy(&action_key) {
+        if self
+            .scope(&scope.key)
+            .is_some_and(|owner| owner.cards.is_busy(&action_key))
+        {
             return;
         }
         let Some(task) = self.card_task(&scope, action, &inputs, cx) else {
             return;
         };
-        self.cards.set_phase(&action_key, ActionPhase::Busy);
-        self.cards.clear_note(&scope.card_key());
+        self.with_cards(&scope.key, |cards| {
+            cards.set_phase(&action_key, ActionPhase::Busy);
+            cards.clear_note(&scope.card_key());
+        });
         self.announce_cards(&scope, cx);
         let answer = self.card_answer(&scope, task);
         cx.spawn(async move |this, cx| {
@@ -70,7 +76,7 @@ impl AppState {
         if self.mode.read_only {
             return Some(runtime::spawn(async { Err(READ_ONLY.to_owned()) }));
         }
-        let engine = self.engine.clone()?;
+        let engine = self.engine_for(&scope.key)?;
         let (conversation_id, message_id) =
             (scope.conversation_id.clone(), scope.message_id.clone());
         Some(runtime::spawn(async move {
@@ -191,7 +197,7 @@ impl AppState {
     }
 
     fn note_card(&mut self, scope: &CardScope, text: String, cx: &mut Context<Self>) {
-        self.cards.set_note(&scope.card_key(), text);
+        self.with_cards(&scope.key, |cards| cards.set_note(&scope.card_key(), text));
         self.announce_cards(scope, cx);
     }
 
@@ -202,19 +208,22 @@ impl AppState {
         reason: String,
         cx: &mut Context<Self>,
     ) {
-        self.cards
-            .set_phase(action_key, ActionPhase::Failed(short_reason(&reason)));
+        self.with_cards(&scope.key, |cards| {
+            cards.set_phase(action_key, ActionPhase::Failed(short_reason(&reason)))
+        });
         self.announce_cards(scope, cx);
     }
 
     fn mark_done(&mut self, scope: &CardScope, action_key: &str, cx: &mut Context<Self>) {
-        self.cards.set_phase(action_key, ActionPhase::Done);
+        self.with_cards(&scope.key, |cards| {
+            cards.set_phase(action_key, ActionPhase::Done)
+        });
         self.announce_cards(scope, cx);
         let (scope, action_key) = (scope.clone(), action_key.to_owned());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DONE_HOLD).await;
             this.update(cx, |state, cx| {
-                state.cards.clear_done(&action_key);
+                state.with_cards(&scope.key, |cards| cards.clear_done(&action_key));
                 state.announce_cards(&scope, cx);
             })
             .ok();
@@ -231,7 +240,7 @@ impl AppState {
         let Some(card) = AdaptiveCard::parse(json) else {
             return false;
         };
-        self.cards.clear_card(&scope.card_key());
+        self.with_cards(&scope.key, |cards| cards.clear_card(&scope.card_key()));
         if scope.surface == Surface::Dialog {
             if let Some(dialog) = self.task_dialog.as_mut() {
                 dialog.card = card;
@@ -239,8 +248,10 @@ impl AppState {
             self.announce_cards(scope, cx);
             return true;
         }
-        let Some(record) = self
-            .store
+        let Some(store) = self.store_for(&scope.key) else {
+            return false;
+        };
+        let Some(record) = store
             .messages_by_id(
                 &scope.conversation_id,
                 std::slice::from_ref(&scope.message_id),
@@ -255,14 +266,16 @@ impl AppState {
             Some(slot) => *slot = card,
             None => cards.push(card),
         }
-        self.cards.set_override(
-            &scope.conversation_id,
-            &scope.message_id,
-            CardOverride {
-                basis: record.attachments_json,
-                cards,
-            },
-        );
+        self.with_cards(&scope.key, |state| {
+            state.set_override(
+                &scope.conversation_id,
+                &scope.message_id,
+                CardOverride {
+                    basis: record.attachments_json,
+                    cards,
+                },
+            )
+        });
         self.announce_cards(scope, cx);
         true
     }
@@ -282,7 +295,9 @@ impl AppState {
                 let Some(card) = AdaptiveCard::parse(&json) else {
                     return;
                 };
-                self.cards.clear_card(&CardScope::dialog_key());
+                self.with_cards(&scope.key, |cards| {
+                    cards.clear_card(&CardScope::dialog_key())
+                });
                 self.task_dialog = Some(TaskDialogState {
                     title,
                     card,
@@ -330,7 +345,7 @@ impl AppState {
                         web_application_resource,
                         valid_domains,
                     },
-                    self.engine.clone(),
+                    self.engine_for(&scope.key),
                     cx,
                 );
                 if in_dialog {
@@ -341,8 +356,10 @@ impl AppState {
     }
 
     pub fn close_task_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.task_dialog.take().is_some() {
-            self.cards.clear_card(&CardScope::dialog_key());
+        if let Some(dialog) = self.task_dialog.take() {
+            self.with_cards(&dialog.scope.key, |cards| {
+                cards.clear_card(&CardScope::dialog_key())
+            });
             cx.emit(AppEvent::TaskDialog);
             cx.notify();
         }
@@ -364,10 +381,11 @@ impl AppState {
         elements: Vec<(String, bool, Option<bool>)>,
         cx: &mut Context<Self>,
     ) {
-        for (element_id, initial, forced) in elements {
-            self.cards
-                .toggle_visibility(&format!("{root_key}/{element_id}"), initial, forced);
-        }
+        self.with_cards(&scope.key, |cards| {
+            for (element_id, initial, forced) in elements {
+                cards.toggle_visibility(&format!("{root_key}/{element_id}"), initial, forced);
+            }
+        });
         self.announce_cards(scope, cx);
     }
 
@@ -378,7 +396,9 @@ impl AppState {
         index: usize,
         cx: &mut Context<Self>,
     ) {
-        self.cards.toggle_open_card(actions_key, index);
+        self.with_cards(&scope.key, |cards| {
+            cards.toggle_open_card(actions_key, index)
+        });
         self.announce_cards(scope, cx);
     }
 
@@ -389,10 +409,63 @@ impl AppState {
         value: usize,
         cx: &mut Context<Self>,
     ) {
-        self.cards.set_slot(slot_key, value);
+        self.with_cards(&scope.key, |cards| cards.set_slot(slot_key, value));
         self.announce_cards(scope, cx);
     }
 
+    pub fn cards_of(&self, key: &ScopeKey) -> Option<&CardState> {
+        self.scope(key).map(|scope| &scope.cards)
+    }
+
+    pub(crate) fn with_cards(&mut self, key: &ScopeKey, change: impl FnOnce(&mut CardState)) {
+        if let Some(scope) = self.scope_mut(key) {
+            change(&mut scope.cards);
+        }
+    }
+
+    pub fn request_chat_apps(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        if scope.bot_apps.contains_key(conversation_id)
+            || scope.bot_apps_pending.contains(conversation_id)
+        {
+            return;
+        }
+        let Some(engine) = scope.engine.clone() else {
+            return;
+        };
+        scope.bot_apps_pending.insert(conversation_id.to_owned());
+        let conversation_id = conversation_id.to_owned();
+        let receiver = {
+            let conversation_id = conversation_id.clone();
+            runtime::spawn(async move { engine.chat_apps(&conversation_id).await })
+        };
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            let apps = receiver.await.ok().and_then(Result::ok).unwrap_or_default();
+            this.update(cx, |state, cx| {
+                if let Some(scope) = state.scope_mut(&key) {
+                    scope.bot_apps_pending.remove(&conversation_id);
+                    scope.bot_apps.insert(conversation_id, apps);
+                    scope.apply_bot_titles();
+                }
+                cx.emit(AppEvent::Sidebar);
+                cx.emit(AppEvent::Directory);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Scope {
     pub fn bot_identity(&self, conversation_id: &str, application_id: &str) -> Option<BotIdentity> {
         let apps = self.bot_apps.get(conversation_id)?;
         let matched = apps
@@ -407,36 +480,6 @@ impl AppState {
             name: app.name.clone(),
             icon_url: app.small_image_url.clone(),
         })
-    }
-
-    pub fn request_chat_apps(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        if self.bot_apps.contains_key(conversation_id)
-            || self.bot_apps_pending.contains(conversation_id)
-        {
-            return;
-        }
-        let Some(engine) = self.engine.clone() else {
-            return;
-        };
-        self.bot_apps_pending.insert(conversation_id.to_owned());
-        let conversation_id = conversation_id.to_owned();
-        let receiver = {
-            let conversation_id = conversation_id.clone();
-            runtime::spawn(async move { engine.chat_apps(&conversation_id).await })
-        };
-        cx.spawn(async move |this, cx| {
-            let apps = receiver.await.ok().and_then(Result::ok).unwrap_or_default();
-            this.update(cx, |state, cx| {
-                state.bot_apps_pending.remove(&conversation_id);
-                state.bot_apps.insert(conversation_id, apps);
-                state.apply_bot_titles();
-                cx.emit(AppEvent::Sidebar);
-                cx.emit(AppEvent::Directory);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     pub fn apply_bot_titles(&mut self) {
@@ -458,6 +501,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
 
     use gpui_kit::{AppContext as _, TestAppContext};
@@ -472,12 +516,32 @@ mod tests {
     fn finish(cx: &mut TestAppContext, answer: CardAnswer) -> (UrlDialogNext, Option<String>) {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
-        let scope = CardScope::message("19:chat@thread.v2", "m1", 0);
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
+        let scope = CardScope::message(
+            &ScopeKey::home(AccountId::PRIMARY),
+            "19:chat@thread.v2",
+            "m1",
+            0,
+        );
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 let next = state.finish_url_dialog_submit(&scope, answer, cx);
-                (next, state.cards.note(&scope.card_key()).map(str::to_owned))
+                (
+                    next,
+                    state
+                        .shown()
+                        .cards
+                        .note(&scope.card_key())
+                        .map(str::to_owned),
+                )
             })
         })
     }

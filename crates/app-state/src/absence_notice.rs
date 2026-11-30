@@ -1,6 +1,7 @@
 use gpui_kit::*;
 
 use crate::app_state::AppState;
+use crate::scope::ScopeKey;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbsenceNotice {
@@ -33,35 +34,52 @@ fn notice_for(
 }
 
 impl AppState {
-    pub fn refresh_partner_absence(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+    pub fn refresh_partner_absence(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.mode.demo {
             return;
         }
-        if let Some(partner) = self.one_on_one_partner(conversation_id) {
-            self.request_profile(&partner.user_id, false, cx);
+        if let Some(partner) = self
+            .scope(key)
+            .and_then(|scope| scope.one_on_one_partner(conversation_id))
+        {
+            self.request_profile(key, &partner.user_id, false, cx);
         }
     }
 
-    pub fn absence_notice(&self, conversation_id: &str) -> Option<AbsenceNotice> {
-        let partner = self.one_on_one_partner(conversation_id)?;
+    pub fn absence_notice(&self, key: &ScopeKey, conversation_id: &str) -> Option<AbsenceNotice> {
+        let scope = self.scope(key)?;
+        let partner = scope.one_on_one_partner(conversation_id)?;
         let demo_profile;
         let profile = if self.mode.demo {
             demo_profile = crate::demo_profiles::profile(&partner.user_id)?;
             &demo_profile
         } else {
-            self.profiles.get(&partner.user_id)?.profile.as_deref()?
+            scope.profiles.get(&partner.user_id)?.profile.as_deref()?
         };
         notice_for(
-            self.dismissed_absence_notices.contains(conversation_id),
+            scope.dismissed_absence_notices.contains(conversation_id),
             profile.out_of_office.as_deref(),
             profile.display_name.as_deref(),
             &partner.name,
         )
     }
 
-    pub fn dismiss_absence_notice(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        self.dismissed_absence_notices
-            .insert(conversation_id.to_owned());
+    pub fn dismiss_absence_notice(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(scope) = self.scope_mut(key) {
+            scope
+                .dismissed_absence_notices
+                .insert(conversation_id.to_owned());
+        }
         cx.notify();
     }
 }

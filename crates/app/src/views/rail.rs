@@ -233,8 +233,8 @@ impl Render for RailView {
         let (unread_chats, channel_dot, calendar) = {
             let state = self.state.read(cx);
             (
-                unread_chat_count(&state.sidebar.chats),
-                any_unread_channel(&state.sidebar),
+                unread_chat_count(&state.shown().sidebar.chats),
+                any_unread_channel(&state.shown().sidebar),
                 state.calendar_available(),
             )
         };

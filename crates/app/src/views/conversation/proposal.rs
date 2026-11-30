@@ -95,7 +95,7 @@ impl ConversationView {
         let state = self.app.read(cx);
         let refusal = if state.mode.read_only || state.mode.demo {
             Some("read-only mode")
-        } else if state.engine.is_none() {
+        } else if self.scope(state).engine.is_none() {
             Some("not connected yet")
         } else {
             None

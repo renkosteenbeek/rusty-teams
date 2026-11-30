@@ -170,9 +170,11 @@ mod frames {
     use gpui_kit::Entity;
 
     use crate::app_state::{AppHandle, AppState, Mode, Selection};
+    use crate::backend::ScopeEvent;
     use crate::call::{ActiveCall, CallModel, ConsultCall};
     use crate::demo;
     use crate::render::{CODE_BLOCK_TAG, CODE_LINE_TAG};
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use crate::settings::select_selector;
     use crate::settings::{item_selector, label, label_selector, metrics};
     use crate::settings_section::SettingsSection;
@@ -760,7 +762,13 @@ mod frames {
                 read_only: false,
                 demo_sync: None,
             };
-            let state = cx.new(|_| AppState::new(store, settings, mode));
+            let state = cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                    settings,
+                    mode,
+                )
+            });
             install_globals(&state, UserInput::new(), cx);
             crate::agents::install(state.clone(), cx);
             demo::start_session(&state, cx);
@@ -1374,7 +1382,10 @@ mod frames {
         visual.simulate_resize(size(px(1280.), px(520.)));
         visual.update(|_, cx| {
             app.update(cx, |state, cx| {
-                state.select(Selection::Chat(REACTION_CHAT.to_owned()), cx)
+                state.select(
+                    Selection::chat(ScopeKey::home(AccountId::PRIMARY), REACTION_CHAT.to_owned()),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(TYPING_TAG));
@@ -1399,10 +1410,11 @@ mod frames {
                     ..Default::default()
                 };
                 state
+                    .shown()
                     .store
                     .upsert_messages(&[record])
                     .expect("store message");
-                state.typing.start(
+                state.shown_mut().typing.start(
                     REACTION_CHAT,
                     demo::MARA_ID,
                     "Mara Lindqvist",
@@ -1410,9 +1422,12 @@ mod frames {
                     chrono::Utc::now() + chrono::Duration::days(1),
                 );
                 state.apply(
-                    crate::backend::BackendEvent::Core(teams_core::CoreEvent::MessagesChanged {
-                        conversation_id: REACTION_CHAT.to_owned(),
-                    }),
+                    crate::backend::BackendEvent::Scope(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        ScopeEvent::Core(teams_core::CoreEvent::MessagesChanged {
+                            conversation_id: REACTION_CHAT.to_owned(),
+                        }),
+                    ),
                     cx,
                 );
             })
@@ -1452,10 +1467,14 @@ mod frames {
         visual.update(|_, cx| {
             app.update(cx, |state, cx| {
                 state
+                    .shown_mut()
                     .directory
                     .external
                     .insert(demo::MARA_ID.to_owned(), Some("Example Corp".to_owned()));
-                state.select(Selection::Chat(REACTION_CHAT.to_owned()), cx)
+                state.select(
+                    Selection::chat(ScopeKey::home(AccountId::PRIMARY), REACTION_CHAT.to_owned()),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(TIMELINE_TAG));
@@ -1497,10 +1516,14 @@ mod frames {
                     ..Default::default()
                 };
                 state
+                    .shown()
                     .store
                     .upsert_messages(&[record])
                     .expect("store message");
-                state.select(Selection::Chat(SHORT_CHAT.to_owned()), cx)
+                state.select(
+                    Selection::chat(ScopeKey::home(AccountId::PRIMARY), SHORT_CHAT.to_owned()),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(TIMELINE_TAG));
@@ -1531,7 +1554,10 @@ mod frames {
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             app.update(cx, |state, cx| {
-                state.select(Selection::Chat(GAP_CHAT.to_owned()), cx)
+                state.select(
+                    Selection::chat(ScopeKey::home(AccountId::PRIMARY), GAP_CHAT.to_owned()),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(TIMELINE_TAG));
@@ -1564,13 +1590,17 @@ mod frames {
                     ..Default::default()
                 };
                 state
+                    .shown()
                     .store
                     .upsert_messages(&[record])
                     .expect("store message");
                 state.apply(
-                    crate::backend::BackendEvent::Core(teams_core::CoreEvent::MessagesChanged {
-                        conversation_id: GAP_CHAT.to_owned(),
-                    }),
+                    crate::backend::BackendEvent::Scope(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        ScopeEvent::Core(teams_core::CoreEvent::MessagesChanged {
+                            conversation_id: GAP_CHAT.to_owned(),
+                        }),
+                    ),
                     cx,
                 );
             })
@@ -1679,7 +1709,13 @@ mod frames {
             };
             visual.update(|_, cx| {
                 state.update(cx, |state, cx| {
-                    state.select(Selection::Chat(RECAP_MEETING_CHAT.to_owned()), cx)
+                    state.select(
+                        Selection::chat(
+                            ScopeKey::home(AccountId::PRIMARY),
+                            RECAP_MEETING_CHAT.to_owned(),
+                        ),
+                        cx,
+                    )
                 })
             });
             let tags = collect(&mut visual, Some(RECAP_TAB));
@@ -1715,7 +1751,13 @@ mod frames {
             };
             visual.update(|_, cx| {
                 state.update(cx, |state, cx| {
-                    state.select(Selection::Chat(RECAP_MEETING_CHAT.to_owned()), cx)
+                    state.select(
+                        Selection::chat(
+                            ScopeKey::home(AccountId::PRIMARY),
+                            RECAP_MEETING_CHAT.to_owned(),
+                        ),
+                        cx,
+                    )
                 })
             });
             collect(&mut visual, Some(RECAP_TAB));
@@ -1904,7 +1946,13 @@ mod frames {
             };
             visual.update(|_, cx| {
                 state.update(cx, |state, cx| {
-                    state.select(Selection::Chat(MEMBERS_CHAT.to_owned()), cx)
+                    state.select(
+                        Selection::chat(
+                            ScopeKey::home(AccountId::PRIMARY),
+                            MEMBERS_CHAT.to_owned(),
+                        ),
+                        cx,
+                    )
                 })
             });
             collect(&mut visual, Some(MEMBERS_BUTTON));
@@ -1933,6 +1981,7 @@ mod frames {
         visual.update(|_, cx| {
             state.update(cx, |state, cx| {
                 if let Some(chat) = state
+                    .shown_mut()
                     .sidebar
                     .chats
                     .iter_mut()
@@ -1945,7 +1994,10 @@ mod frames {
                         })
                         .collect();
                 }
-                state.select(Selection::Chat(MEMBERS_CHAT.to_owned()), cx)
+                state.select(
+                    Selection::chat(ScopeKey::home(AccountId::PRIMARY), MEMBERS_CHAT.to_owned()),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(MEMBERS_BUTTON));
@@ -1980,7 +2032,10 @@ mod frames {
         let mut visual = VisualTestContext::from_window(handle, cx);
         visual.update(|_, cx| {
             state.update(cx, |state, cx| {
-                state.select(Selection::Chat(MEMBERS_CHAT.to_owned()), cx)
+                state.select(
+                    Selection::chat(ScopeKey::home(AccountId::PRIMARY), MEMBERS_CHAT.to_owned()),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(GROUP_NAME_BUTTON));
@@ -1998,6 +2053,7 @@ mod frames {
         let title = visual.update(|_, cx| {
             state
                 .read(cx)
+                .shown()
                 .sidebar
                 .chats
                 .iter()
@@ -2025,6 +2081,7 @@ mod frames {
         visual.update(|_, cx| {
             let mut records = state
                 .read(cx)
+                .shown()
                 .store
                 .messages(FORWARD_CHAT, None, 50)
                 .expect("demo messages");
@@ -2051,7 +2108,13 @@ mod frames {
             };
             visual.update(|_, cx| {
                 state.update(cx, |state, cx| {
-                    state.select(Selection::Chat(FORWARD_CHAT.to_owned()), cx)
+                    state.select(
+                        Selection::chat(
+                            ScopeKey::home(AccountId::PRIMARY),
+                            FORWARD_CHAT.to_owned(),
+                        ),
+                        cx,
+                    )
                 })
             });
             collect(&mut visual, Some(COMPOSER_BOX_TAG));
@@ -2059,7 +2122,8 @@ mod frames {
             let ids = forward_message_ids(&state, &mut visual);
             visual.update(|_, cx| {
                 state.update(cx, |state, cx| {
-                    state.start_forward_selection(FORWARD_CHAT, &ids[0], cx);
+                    let shown = state.shown.clone();
+                    state.start_forward_selection(&shown, FORWARD_CHAT, &ids[0], cx);
                     state.toggle_forward_selected(&ids[1], cx);
                 })
             });
@@ -2513,7 +2577,10 @@ mod frames {
             visual.simulate_resize(size(px(width), px(height)));
             visual.update(|_, cx| {
                 state.update(cx, |state, cx| {
-                    state.select(Selection::Chat(PINNED_CHAT.to_owned()), cx)
+                    state.select(
+                        Selection::chat(ScopeKey::home(AccountId::PRIMARY), PINNED_CHAT.to_owned()),
+                        cx,
+                    )
                 })
             });
             collect(&mut visual, Some(PIN_BANNER_TAG));
@@ -2549,7 +2616,13 @@ mod frames {
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             state.update(cx, |state, cx| {
-                state.select(Selection::Channel(PINNED_CHANNEL.to_owned()), cx)
+                state.select(
+                    Selection::channel(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        PINNED_CHANNEL.to_owned(),
+                    ),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(TIMELINE_TAG));
@@ -2562,7 +2635,13 @@ mod frames {
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             state.update(cx, |state, cx| {
-                state.select(Selection::Channel(PINNED_CHANNEL.to_owned()), cx)
+                state.select(
+                    Selection::channel(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        PINNED_CHANNEL.to_owned(),
+                    ),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(awaited));
@@ -2738,7 +2817,13 @@ mod frames {
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             state.update(cx, |state, cx| {
-                state.select(Selection::Channel(PINNED_CHANNEL.to_owned()), cx)
+                state.select(
+                    Selection::channel(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        PINNED_CHANNEL.to_owned(),
+                    ),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(CHANNEL_DETAILS_BUTTON));
@@ -2769,7 +2854,13 @@ mod frames {
         visual.simulate_resize(size(px(1280.), px(800.)));
         visual.update(|_, cx| {
             state.update(cx, |state, cx| {
-                state.select(Selection::Channel(PINNED_CHANNEL.to_owned()), cx)
+                state.select(
+                    Selection::channel(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        PINNED_CHANNEL.to_owned(),
+                    ),
+                    cx,
+                )
             })
         });
         collect(&mut visual, Some(CHANNEL_DETAILS_BUTTON));
@@ -3024,7 +3115,10 @@ mod frames {
             for chat in IMPORTANCE_CHATS {
                 visual.update(|_, cx| {
                     state.update(cx, |state, cx| {
-                        state.select(Selection::Chat(chat.to_owned()), cx)
+                        state.select(
+                            Selection::chat(ScopeKey::home(AccountId::PRIMARY), chat.to_owned()),
+                            cx,
+                        )
                     })
                 });
                 collect(&mut visual, Some(TIMELINE_TAG));
@@ -3071,7 +3165,10 @@ mod frames {
             ] {
                 visual.update(|_, cx| {
                     state.update(cx, |state, cx| {
-                        state.select(Selection::Chat(chat.to_owned()), cx)
+                        state.select(
+                            Selection::chat(ScopeKey::home(AccountId::PRIMARY), chat.to_owned()),
+                            cx,
+                        )
                     })
                 });
                 let tags = collect(&mut visual, Some(expected_tags[0]));

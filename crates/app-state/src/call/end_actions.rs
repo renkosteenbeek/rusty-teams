@@ -31,7 +31,7 @@ impl AppState {
                 cx,
             ),
             (CallKind::Group, _, Some(conversation_id))
-                if self.running_meeting(&conversation_id).is_some() =>
+                if self.shown().running_meeting(&conversation_id).is_some() =>
             {
                 self.join_meeting_call(&conversation_id, cx)
             }

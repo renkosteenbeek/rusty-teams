@@ -79,6 +79,7 @@ pub use crate::outgoing::{EditPreview, Outgoing, ReplyPreview};
 use crate::remote_image::RemoteImage;
 use crate::runtime;
 use crate::scheduled_rows::scheduled_label;
+use crate::scope::{Scope, ScopeKey};
 use crate::theme::{self, ElevatedSurface as _};
 use crate::typing::OutgoingTyping;
 use code_language::is_code_header_token;
@@ -226,6 +227,7 @@ type DraftDecorations = (
 pub struct Composer {
     app: Entity<AppState>,
     input: Entity<TextareaState>,
+    scope_key: ScopeKey,
     conversation_id: Option<String>,
     inline: bool,
     reply: Option<ReplyPreview>,
@@ -502,9 +504,11 @@ impl Composer {
             state.create_decorations_collection(Vec::new(), cx)
         }));
         let recent_emoji = emoji::Recent::load(&app.read(cx).settings);
+        let scope_key = app.read(cx).shown.clone();
         Composer {
             app,
             input,
+            scope_key,
             conversation_id: None,
             inline: false,
             reply: None,
@@ -680,7 +684,7 @@ impl Composer {
         }
         let typed = emoji::typed_char(&previous, self.draft.text(), cursor);
         if typed.is_some()
-            && !self.app.read(cx).markdown_mode
+            && !self.scope(self.app.read(cx)).markdown_mode
             && self.convert_markdown(cursor, window, cx)
         {
             return;
@@ -1631,7 +1635,7 @@ impl Composer {
             return;
         }
         let matches = emoji::search(&query, &self.recent_emoji.glyphs(), emoji_popup::LIMIT);
-        let skin_tone = teams_core::skin_tone(&self.app.read(cx).store);
+        let skin_tone = teams_core::skin_tone(&self.scope(self.app.read(cx)).store);
         self.emoji_popup =
             (!matches.is_empty()).then(|| EmojiPopup::new(range, query, matches, skin_tone));
     }
@@ -1655,7 +1659,7 @@ impl Composer {
         };
         let (demo, engine) = {
             let state = self.app.read(cx);
-            (state.mode.demo, state.engine.clone())
+            (state.mode.demo, self.scope(state).engine.clone())
         };
         if demo {
             let candidates = crate::demo::mention_candidates(&conversation_id, &query);
@@ -1711,7 +1715,7 @@ impl Composer {
     fn fetch_link_preview(&mut self, url: String, cx: &mut Context<Self>) {
         let (demo, engine) = {
             let state = self.app.read(cx);
-            (state.mode.demo, state.engine.clone())
+            (state.mode.demo, self.scope(state).engine.clone())
         };
         if demo {
             let preview = crate::demo::link_preview(&url);
@@ -1743,8 +1747,9 @@ impl Composer {
             return;
         }
         if let Some(image) = image {
-            self.app
-                .update(cx, |state, cx| state.request_images(vec![image], cx));
+            self.app.update(cx, |state, cx| {
+                state.request_images(&self.scope_key, vec![image], cx)
+            });
         }
         cx.notify();
     }
@@ -1753,7 +1758,12 @@ impl Composer {
         self.link
             .shown()
             .and_then(LinkPreview::image)
-            .is_some_and(|image| self.app.read(cx).directory.image(&image.url).is_none())
+            .is_some_and(|image| {
+                self.scope(self.app.read(cx))
+                    .directory
+                    .image(&image.url)
+                    .is_none()
+            })
     }
 
     fn render_meeting_chip(&self) -> Option<Div> {
@@ -1780,7 +1790,7 @@ impl Composer {
         Some(div().w_full().mb(px(6.)).child(link_preview_card(
             preview,
             "composer-link-preview".to_owned(),
-            &self.app.read(cx).directory,
+            &self.scope(self.app.read(cx)).directory,
             true,
             Some(close),
         )))
@@ -1864,17 +1874,22 @@ impl Composer {
 
     pub fn set_conversation(
         &mut self,
+        scope_key: &ScopeKey,
         conversation_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.set_placeholder(COMPOSER_PLACEHOLDER, window, cx);
-        if self.conversation_id.as_deref() != Some(conversation_id) {
+        if self.scope_key != *scope_key || self.conversation_id.as_deref() != Some(conversation_id)
+        {
             self.save_draft_now(cx);
             self.draft_save = None;
             self.saved_images = None;
             self.draft_before_edit = None;
             let carry = self.carry_images_into.take().as_deref() == Some(conversation_id);
+            self.scope_key = scope_key.clone();
+            self.fun_picker
+                .update(cx, |picker, _| picker.set_scope(scope_key.clone()));
             self.conversation_id = Some(conversation_id.to_owned());
             self.close_rewrite();
             self.close_attach_menu(window, cx);
@@ -1906,13 +1921,20 @@ impl Composer {
         }
     }
 
+    /// The scope of the conversation this composer writes into.
+    fn scope<'a>(&self, state: &'a AppState) -> &'a Scope {
+        state
+            .scope(&self.scope_key)
+            .unwrap_or_else(|| self.scope(state))
+    }
+
     /// The draft's images follow the user into this chat; any other switch clears the tray.
     pub fn carry_images_into(&mut self, conversation_id: String) {
         self.carry_images_into = Some(conversation_id);
     }
 
     fn discard_uploaded(&self, files: Vec<UploadedFile>, cx: &App) {
-        discard_uploaded(self.app.read(cx).engine.clone(), files);
+        discard_uploaded(self.scope(self.app.read(cx)).engine.clone(), files);
     }
 
     pub fn set_reply(&mut self, reply: Option<ReplyPreview>, cx: &mut Context<Self>) {
@@ -2002,7 +2024,10 @@ impl Composer {
             .filter_map(|span| self.mention_inputs.get(span.token().id().as_ref()))
             .cloned()
             .collect();
-        if self.app.read(cx).markdown_mode && mentions.is_empty() && image_ids.is_empty() {
+        if self.scope(self.app.read(cx)).markdown_mode
+            && mentions.is_empty()
+            && image_ids.is_empty()
+        {
             draft = Draft::from_markdown(draft.text());
         }
         Outgoing {
@@ -2341,7 +2366,7 @@ impl Composer {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         if demo {
             self.simulate_upload(job, cx);
             return;
@@ -2660,7 +2685,7 @@ impl Composer {
             window.request_animation_frame();
         }
         let popup_height = popup.candidates.len() as f32 * POPUP_ROW_HEIGHT + 2. * POPUP_PADDING;
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.scope(self.app.read(cx)).directory;
         let rows = popup
             .candidates
             .iter()
@@ -2794,7 +2819,7 @@ impl Composer {
         let floating = focused
             && self.toolbar_requested(cx)
             && !self.format_bar_open()
-            && !self.app.read(cx).markdown_mode;
+            && !self.scope(self.app.read(cx)).markdown_mode;
         if self.link_editor.is_none() && !floating {
             return None;
         }
@@ -3137,7 +3162,7 @@ impl Render for Composer {
                 })
         });
         let attach = can_attach.then(|| self.render_attach_button(cx));
-        let markdown_mode = self.app.read(cx).markdown_mode;
+        let markdown_mode = self.scope(self.app.read(cx)).markdown_mode;
         let post_layout = self.post_layout();
         let format_open = (self.format_bar_open() || post_layout) && !markdown_mode;
         let format_toggle = (!markdown_mode && !post_layout).then(|| {
@@ -3489,8 +3514,11 @@ impl Render for Composer {
                     cx.stop_propagation();
                 } else if this.editing.is_none()
                     && this.is_empty(cx)
-                    && let Some(event) =
-                        up_arrow_event(this.app.read(cx).account_chat_settings().up_arrow)
+                    && let Some(event) = up_arrow_event(
+                        this.scope(this.app.read(cx))
+                            .account_chat_settings()
+                            .up_arrow,
+                    )
                 {
                     cx.emit(event);
                     cx.stop_propagation();
@@ -3551,8 +3579,10 @@ impl Render for Composer {
                     cx.stop_propagation();
                 } else if enter_starts_line(
                     enter_behavior(
-                        this.app.read(cx).account_chat_settings().enter_key,
-                        this.format_bar_open() && !this.app.read(cx).markdown_mode,
+                        this.scope(this.app.read(cx))
+                            .account_chat_settings()
+                            .enter_key,
+                        this.format_bar_open() && !this.scope(this.app.read(cx)).markdown_mode,
                     ),
                     action.shift,
                     action.secondary,
@@ -4049,6 +4079,7 @@ mod tests {
     }
 
     mod keys {
+        use crate::scope::{AccountId, Scope, ScopeKey};
         use std::sync::Arc;
 
         use gpui_kit::test::TestWindowExt as _;
@@ -4070,7 +4101,13 @@ mod tests {
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, settings, mode));
+                let app = cx.new(|_| {
+                    AppState::new(
+                        Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                        settings,
+                        mode,
+                    )
+                });
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5283,7 +5320,12 @@ mod tests {
                 let composer = composer.clone();
                 typist.act(|window, cx| {
                     composer.update(cx, |composer, cx| {
-                        composer.set_conversation(id, window, cx);
+                        composer.set_conversation(
+                            &ScopeKey::home(AccountId::PRIMARY),
+                            id,
+                            window,
+                            cx,
+                        );
                         composer.focus(window, cx);
                     })
                 });
@@ -5470,7 +5512,13 @@ mod tests {
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, settings, mode));
+                let app = cx.new(|_| {
+                    AppState::new(
+                        Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                        settings,
+                        mode,
+                    )
+                });
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5481,7 +5529,12 @@ mod tests {
             std::fs::write(&path, b"%PDF-1.7").unwrap();
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("demo-chat", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "demo-chat",
+                        window,
+                        cx,
+                    );
                     composer.add_paths(vec![path], window, cx);
                 });
             })
@@ -5518,7 +5571,13 @@ mod tests {
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, settings, mode));
+                let app = cx.new(|_| {
+                    AppState::new(
+                        Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                        settings,
+                        mode,
+                    )
+                });
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5529,7 +5588,12 @@ mod tests {
             std::fs::write(&path, b"%PDF-1.7").unwrap();
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("demo-chat", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "demo-chat",
+                        window,
+                        cx,
+                    );
                     composer.add_paths(vec![path], window, cx);
                 });
             })
@@ -5537,7 +5601,12 @@ mod tests {
             cx.run_until_parked();
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("other-chat", window, cx)
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "other-chat",
+                        window,
+                        cx,
+                    )
                 });
             })
             .unwrap();
@@ -5556,7 +5625,13 @@ mod tests {
                 demo_sync: None,
             };
             let (handle, composer) = cx.update(|cx| {
-                let app = cx.new(|_| AppState::new(store, settings, mode));
+                let app = cx.new(|_| {
+                    AppState::new(
+                        Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                        settings,
+                        mode,
+                    )
+                });
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Composer::new(app, window, cx))
                 })
@@ -5581,7 +5656,12 @@ mod tests {
             std::fs::write(&path, b"%PDF-1.7").unwrap();
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("demo-chat", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "demo-chat",
+                        window,
+                        cx,
+                    );
                     composer.add_paths(vec![path], window, cx);
                 });
             })
@@ -5644,7 +5724,12 @@ mod tests {
             ] {
                 cx.update_window(handle, |_, window, cx| {
                     composer.update(cx, |composer, cx| {
-                        composer.set_conversation("", window, cx);
+                        composer.set_conversation(
+                            &ScopeKey::home(AccountId::PRIMARY),
+                            "",
+                            window,
+                            cx,
+                        );
                         composer.add_paths(vec![path.clone()], window, cx);
                     });
                 })
@@ -5655,7 +5740,12 @@ mod tests {
                         if let Some(chat) = carry {
                             composer.carry_images_into(chat.to_owned());
                         }
-                        composer.set_conversation(chosen, window, cx);
+                        composer.set_conversation(
+                            &ScopeKey::home(AccountId::PRIMARY),
+                            chosen,
+                            window,
+                            cx,
+                        );
                     });
                 })
                 .unwrap();
@@ -5668,9 +5758,19 @@ mod tests {
             let (handle, composer) = demo_composer(cx);
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("chat-a", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "chat-a",
+                        window,
+                        cx,
+                    );
                     composer.set_text("**hello** there", window, cx);
-                    composer.set_conversation("chat-b", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "chat-b",
+                        window,
+                        cx,
+                    );
                 });
             })
             .unwrap();
@@ -5680,6 +5780,7 @@ mod tests {
                 let stored = composer
                     .app
                     .read(cx)
+                    .shown()
                     .store
                     .draft("chat-a")
                     .unwrap()
@@ -5689,7 +5790,12 @@ mod tests {
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
                     composer.set_text("other", window, cx);
-                    composer.set_conversation("chat-a", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "chat-a",
+                        window,
+                        cx,
+                    );
                 });
             })
             .unwrap();
@@ -5701,6 +5807,7 @@ mod tests {
                     composer
                         .app
                         .read(cx)
+                        .shown()
                         .store
                         .draft("chat-b")
                         .unwrap()
@@ -5731,15 +5838,30 @@ mod tests {
                 let subject = cx.new(|cx| InputState::new(window, cx));
                 subject.update(cx, |input, cx| input.set_value("Code freeze", window, cx));
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("channel-a", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "channel-a",
+                        window,
+                        cx,
+                    );
                     composer.set_post_layout(Some(subject), cx);
                     composer.toggle_announcement(window, cx);
                     let headline = composer.announcement.as_ref().unwrap().headline.clone();
                     headline.update(cx, |input, cx| input.set_value("Release 43", window, cx));
                     composer.leave_conversation("channel-b", cx);
                     composer.set_post_layout(None, cx);
-                    composer.set_conversation("channel-b", window, cx);
-                    composer.set_conversation("channel-a", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "channel-b",
+                        window,
+                        cx,
+                    );
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "channel-a",
+                        window,
+                        cx,
+                    );
                 });
             })
             .unwrap();
@@ -5759,7 +5881,12 @@ mod tests {
             let (handle, composer) = demo_composer(cx);
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("chat-a", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "chat-a",
+                        window,
+                        cx,
+                    );
                     composer.set_text("hi", window, cx);
                     composer.save_draft_now(cx);
                 });
@@ -5771,6 +5898,7 @@ mod tests {
                         .read(cx)
                         .app
                         .read(cx)
+                        .shown()
                         .store
                         .draft("chat-a")
                         .unwrap()
@@ -5787,6 +5915,7 @@ mod tests {
                         .read(cx)
                         .app
                         .read(cx)
+                        .shown()
                         .store
                         .draft("chat-a")
                         .unwrap()
@@ -5806,7 +5935,12 @@ mod tests {
             std::fs::write(&pdf, b"%PDF-1.7").unwrap();
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
-                    composer.set_conversation("bob-chat", window, cx);
+                    composer.set_conversation(
+                        &ScopeKey::home(AccountId::PRIMARY),
+                        "bob-chat",
+                        window,
+                        cx,
+                    );
                     composer.add_paths(vec![png, pdf], window, cx);
                 });
             })
@@ -5816,7 +5950,7 @@ mod tests {
             cx.update_window(handle, |_, window, cx| {
                 composer.update(cx, |composer, cx| {
                     composer.carry_images_into(String::new());
-                    composer.set_conversation("", window, cx);
+                    composer.set_conversation(&ScopeKey::home(AccountId::PRIMARY), "", window, cx);
                 });
             })
             .unwrap();

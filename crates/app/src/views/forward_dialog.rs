@@ -183,7 +183,7 @@ impl ForwardDialog {
             target: target.selection.clone(),
             title: target.title.clone(),
         };
-        let Some(engine) = state.engine.clone() else {
+        let Some(engine) = state.engine_for(&target.selection.scope) else {
             if state.mode.demo {
                 let source = self.source.clone();
                 self.app.update(cx, |state, cx| {
@@ -311,7 +311,7 @@ impl ForwardDialog {
     }
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         let selected_id = self
             .target
             .as_ref()
@@ -546,6 +546,7 @@ mod tests {
         visible_candidates,
     };
     use crate::app_state::Selection;
+    use crate::scope::{AccountId, ScopeKey};
     use crate::views::switcher::{Candidate, CandidateAvatar};
 
     fn candidates(titles: &[&str]) -> Vec<(String, Candidate)> {
@@ -561,7 +562,10 @@ mod tests {
                             name: (*title).to_owned(),
                             key: (*title).to_owned(),
                         },
-                        selection: Selection::Chat(format!("id-{title}")),
+                        selection: Selection::chat(
+                            ScopeKey::home(AccountId::PRIMARY),
+                            format!("id-{title}"),
+                        ),
                     },
                 )
             })

@@ -5,6 +5,7 @@ use teams_core::NOTES_CHAT_ID;
 use crate::app_state::AppState;
 use crate::data::is_one_on_one;
 use crate::runtime;
+use crate::scope::{Scope, ScopeKey};
 
 pub const DELIVERY_BUTTON_TITLE: &str = "Set delivery options";
 pub const URGENT_MAX_MEMBERS: usize = 20;
@@ -79,7 +80,7 @@ pub fn urgent_availability(context: &DeliveryContext) -> UrgentAvailability {
     }
 }
 
-impl AppState {
+impl Scope {
     pub fn urgent_availability(&self, conversation_id: &str, editing: bool) -> UrgentAvailability {
         let chat = self
             .sidebar
@@ -103,18 +104,23 @@ impl AppState {
             policy_allows_urgent: self.allow_priority_messages,
         })
     }
+}
 
-    pub fn refresh_messaging_policy(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone() else {
+impl AppState {
+    pub fn refresh_messaging_policy(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine_for(key) else {
             return;
         };
         let read = runtime::spawn(async move { engine.allow_priority_messages().await.ok() });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let Some(allowed) = read.await.ok().flatten() else {
                 return;
             };
             this.update(cx, |state, cx| {
-                state.allow_priority_messages = allowed;
+                if let Some(scope) = state.scope_mut(&key) {
+                    scope.allow_priority_messages = allowed;
+                }
                 cx.notify();
             })
             .ok();

@@ -27,6 +27,7 @@ use super::widgets::symbol;
 use crate::app_state::{AppHandle, AppState};
 use crate::card_state::{ActionPhase, CardScope, CardState};
 use crate::render::{layout_card_blocks, render_blocks};
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const CARD_WIDTH: f32 = 480.;
@@ -79,7 +80,7 @@ impl<'a> CardContext<'a> {
         CardContext {
             cx,
             scope,
-            state: &cx.global::<AppHandle>().0.read(cx).cards,
+            state: card_state(&scope.key, cx),
             root_key: scope.card_key(),
             initial_visibility: Rc::new(card.element_visibility()),
             inputs: card.own_inputs(),
@@ -111,8 +112,14 @@ impl<'a> CardContext<'a> {
     }
 }
 
+fn card_state<'a>(key: &ScopeKey, cx: &'a App) -> &'a CardState {
+    let state = cx.global::<AppHandle>().0.read(cx);
+    state.cards_of(key).unwrap_or_else(|| &state.shown().cards)
+}
+
 pub fn cards_view(
     cards: &[AdaptiveCard],
+    key: &ScopeKey,
     conversation_id: &str,
     message_id: &str,
     cx: &App,
@@ -121,7 +128,7 @@ pub fn cards_view(
         .iter()
         .enumerate()
         .map(|(index, card)| {
-            let scope = CardScope::message(conversation_id, message_id, index);
+            let scope = CardScope::message(key, conversation_id, message_id, index);
             card_view(card, &scope, cx)
         })
         .collect()
@@ -129,6 +136,7 @@ pub fn cards_view(
 
 pub fn ensure_cards_inputs(
     app: &Entity<AppState>,
+    key: &ScopeKey,
     cards: &[AdaptiveCard],
     conversation_id: &str,
     message_id: &str,
@@ -140,7 +148,7 @@ pub fn ensure_cards_inputs(
     }
     app.update(cx, |state, cx| {
         for (index, card) in cards.iter().enumerate() {
-            let scope = CardScope::message(conversation_id, message_id, index);
+            let scope = CardScope::message(key, conversation_id, message_id, index);
             state.ensure_card_inputs(&scope, card, window, cx);
         }
     });
@@ -148,6 +156,7 @@ pub fn ensure_cards_inputs(
 
 pub fn request_card_refreshes(
     app: &Entity<AppState>,
+    key: &ScopeKey,
     cards: &[AdaptiveCard],
     conversation_id: &str,
     message_id: &str,
@@ -157,7 +166,7 @@ pub fn request_card_refreshes(
         return;
     }
     app.update(cx, |state, cx| {
-        state.request_card_refreshes(conversation_id, message_id, cards, cx)
+        state.request_card_refreshes(key, conversation_id, message_id, cards, cx)
     });
 }
 

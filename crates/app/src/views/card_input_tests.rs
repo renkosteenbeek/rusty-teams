@@ -12,6 +12,7 @@ use crate::app_state::{AppHandle, AppState, Mode};
 use crate::card_actions::CardTask;
 use crate::card_inputs::InputField;
 use crate::card_state::{CardScope, Surface};
+use crate::scope::{AccountId, Scope, ScopeKey};
 use crate::views::adaptive_card::card_view;
 
 struct Harness {
@@ -82,11 +83,24 @@ fn open_card(
     cx.update(gpui_kit::init);
     let store = Arc::new(Store::open_in_memory().unwrap());
     let settings = Arc::new(Store::open_in_memory().unwrap());
-    let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+    let app = cx.update(|cx| {
+        cx.new(|_| {
+            AppState::new(
+                Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                settings,
+                Mode::default(),
+            )
+        })
+    });
     cx.update(|cx| cx.set_global(AppHandle(app.clone())));
     let scope = CardScope {
         surface,
-        ..CardScope::message("19:chat@thread.v2", "m1", 0)
+        ..CardScope::message(
+            &ScopeKey::home(AccountId::PRIMARY),
+            "19:chat@thread.v2",
+            "m1",
+            0,
+        )
     };
     let (_, window_cx) = cx.add_window_view({
         let (app, scope, card) = (app.clone(), scope.clone(), card.clone());
@@ -98,7 +112,7 @@ fn open_card(
 
 fn focus_name_field(cx: &mut VisualTestContext, app: &Entity<AppState>, scope: &CardScope) {
     let key = scope.input_key("name");
-    let field = cx.update(|_, cx| app.read(cx).cards.input_field(&key).cloned());
+    let field = cx.update(|_, cx| app.read(cx).shown().cards.input_field(&key).cloned());
     let Some(InputField::Line(line)) = field else {
         panic!("name is a single line field");
     };
@@ -127,7 +141,13 @@ fn object(pairs: &[(&str, &str)]) -> serde_json::Value {
 }
 
 fn error_of(cx: &mut VisualTestContext, app: &Entity<AppState>, key: &str) -> Option<String> {
-    cx.update(|_, cx| app.read(cx).cards.input_error(key).map(str::to_owned))
+    cx.update(|_, cx| {
+        app.read(cx)
+            .shown()
+            .cards
+            .input_error(key)
+            .map(str::to_owned)
+    })
 }
 
 fn type_name(cx: &mut VisualTestContext, app: &Entity<AppState>, scope: &CardScope, text: &str) {
@@ -197,14 +217,14 @@ fn a_dialog_submit_carries_the_collected_values(cx: &mut TestAppContext) {
 fn typing_past_the_max_length_is_ignored(cx: &mut TestAppContext) {
     let (cx, app, scope, _) = open_card(cx, Surface::Message, typed_card());
     let key = scope.input_key("code");
-    let field = cx.update(|_, cx| app.read(cx).cards.input_field(&key).cloned());
+    let field = cx.update(|_, cx| app.read(cx).shown().cards.input_field(&key).cloned());
     let Some(InputField::Line(line)) = field else {
         panic!("code is a single line field");
     };
     cx.update(|window, cx| line.update(cx, |state, cx| state.focus(window, cx)));
     cx.simulate_input("abcdef");
     assert_eq!(
-        cx.update(|_, cx| app.read(cx).cards.input_text(&key, cx)),
+        cx.update(|_, cx| app.read(cx).shown().cards.input_text(&key, cx)),
         "abc"
     );
 }
@@ -213,7 +233,7 @@ fn typing_past_the_max_length_is_ignored(cx: &mut TestAppContext) {
 fn blur_validation_shows_the_error_message(cx: &mut TestAppContext) {
     let (cx, app, scope, card) = open_card(cx, Surface::Message, typed_card());
     let key = scope.input_key("code");
-    let field = cx.update(|_, cx| app.read(cx).cards.input_field(&key).cloned());
+    let field = cx.update(|_, cx| app.read(cx).shown().cards.input_field(&key).cloned());
     let Some(InputField::Line(line)) = field else {
         panic!("code is a single line field");
     };

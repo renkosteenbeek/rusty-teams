@@ -69,6 +69,7 @@ fn team_member(member: graph::Member) -> TeamMember {
 impl AppState {
     pub fn open_manage_team(&mut self, team_id: &str, cx: &mut Context<Self>) {
         let Some(team_name) = self
+            .shown()
             .sidebar
             .teams
             .iter()
@@ -89,7 +90,7 @@ impl AppState {
             self.finish_member_load(team_id, Ok(crate::demo::team_members()), cx);
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.shown().engine.clone() else {
             self.finish_member_load(team_id, Err("Not connected yet".to_owned()), cx);
             return;
         };
@@ -137,7 +138,8 @@ impl AppState {
                 MembersLoad::Failed("Couldn't load the members. Try again later.".to_owned())
             }
         };
-        self.request_avatars(user_ids, cx);
+        let shown = self.shown.clone();
+        self.request_avatars(&shown, user_ids, cx);
         cx.notify();
     }
 

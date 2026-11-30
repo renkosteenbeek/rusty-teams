@@ -41,6 +41,7 @@ pub mod release_signature;
 pub mod remote_image;
 pub mod runtime;
 pub mod schedule_time;
+pub mod scope;
 pub mod single_instance;
 pub mod spell_check;
 pub mod status_choice;

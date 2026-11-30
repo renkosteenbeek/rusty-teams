@@ -53,7 +53,7 @@ pub fn can_finish(length: usize) -> bool {
 
 impl StatusMessageDialog {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let note = app.read(cx).own_status.note.clone();
+        let note = app.read(cx).shown().own_status.note.clone();
         let text = note
             .as_ref()
             .map(|note| note.text.clone())

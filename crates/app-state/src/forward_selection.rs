@@ -2,6 +2,7 @@ use gpui_kit::*;
 
 use crate::app_state::{AppEvent, AppState};
 use crate::rows::{Delivery, MessageRow};
+use crate::scope::ScopeKey;
 
 pub const FORWARD_SELECTION_LIMIT: usize = 5;
 pub const FORWARD_IMAGE_LIMIT: usize = 5;
@@ -23,16 +24,22 @@ pub fn selected_count_label(count: usize) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardSelection {
+    scope: ScopeKey,
     conversation_id: String,
     message_ids: Vec<String>,
 }
 
 impl ForwardSelection {
-    pub fn starting_with(conversation_id: &str, message_id: &str) -> Self {
+    pub fn starting_with(scope: ScopeKey, conversation_id: &str, message_id: &str) -> Self {
         ForwardSelection {
+            scope,
             conversation_id: conversation_id.to_owned(),
             message_ids: vec![message_id.to_owned()],
         }
+    }
+
+    pub fn scope(&self) -> &ScopeKey {
+        &self.scope
     }
 
     pub fn conversation_id(&self) -> &str {
@@ -116,6 +123,7 @@ pub fn block_reason(
 impl AppState {
     pub fn start_forward_selection(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
@@ -124,7 +132,11 @@ impl AppState {
             self.raise_notice("Read-only mode: message not forwarded".to_owned(), None, cx);
             return;
         }
-        self.forward_selection = Some(ForwardSelection::starting_with(conversation_id, message_id));
+        self.forward_selection = Some(ForwardSelection::starting_with(
+            key.clone(),
+            conversation_id,
+            message_id,
+        ));
         cx.emit(AppEvent::ForwardSelection);
         cx.notify();
     }
@@ -147,15 +159,16 @@ impl AppState {
 
     /// `ordered_ids` are the selected messages, oldest first. The selection stays until the forward is sent.
     pub fn forward_selected(&mut self, ordered_ids: &[String], cx: &mut Context<Self>) {
-        let Some(conversation_id) = self
-            .forward_selection
-            .as_ref()
-            .map(|selection| selection.conversation_id().to_owned())
-        else {
+        let Some((key, conversation_id)) = self.forward_selection.as_ref().map(|selection| {
+            (
+                selection.scope().clone(),
+                selection.conversation_id().to_owned(),
+            )
+        }) else {
             return;
         };
         if !ordered_ids.is_empty() {
-            self.request_forward_messages(&conversation_id, ordered_ids, cx);
+            self.request_forward_messages(&key, &conversation_id, ordered_ids, cx);
         }
     }
 }
@@ -168,6 +181,7 @@ mod tests {
         selected_count_label,
     };
     use crate::rows::ScheduledState;
+    use crate::scope::{AccountId, ScopeKey};
     use teams_core::ImageRef;
 
     fn row(key: &str) -> MessageRow {
@@ -193,7 +207,8 @@ mod tests {
 
     #[test]
     fn the_first_message_is_selected_and_toggling_adds_or_removes() {
-        let mut selection = ForwardSelection::starting_with("chat", "m1");
+        let mut selection =
+            ForwardSelection::starting_with(ScopeKey::home(AccountId::PRIMARY), "chat", "m1");
         assert_eq!(selection.message_ids(), ["m1"]);
         assert!(selection.toggle("m2"));
         assert!(selection.contains("m2"));
@@ -205,7 +220,8 @@ mod tests {
 
     #[test]
     fn a_sixth_message_is_refused() {
-        let mut selection = ForwardSelection::starting_with("chat", "m1");
+        let mut selection =
+            ForwardSelection::starting_with(ScopeKey::home(AccountId::PRIMARY), "chat", "m1");
         for id in ["m2", "m3", "m4", "m5"] {
             assert!(selection.toggle(id));
         }
@@ -218,7 +234,8 @@ mod tests {
 
     #[test]
     fn the_order_follows_the_timeline_not_the_clicks() {
-        let mut selection = ForwardSelection::starting_with("chat", "m3");
+        let mut selection =
+            ForwardSelection::starting_with(ScopeKey::home(AccountId::PRIMARY), "chat", "m3");
         selection.toggle("m1");
         let rows = [row("m1"), row("m2"), row("m3")];
         assert_eq!(selection.ordered_ids(rows.iter()), ["m1", "m3"]);
@@ -226,7 +243,8 @@ mod tests {
 
     #[test]
     fn unsent_scheduled_deleted_and_call_rows_cannot_be_checked() {
-        let selection = ForwardSelection::starting_with("chat", "m1");
+        let selection =
+            ForwardSelection::starting_with(ScopeKey::home(AccountId::PRIMARY), "chat", "m1");
         let mut sending = row("a");
         sending.delivery = Delivery::Sending;
         assert_eq!(
@@ -252,7 +270,8 @@ mod tests {
 
     #[test]
     fn images_over_the_combined_limit_block_the_row() {
-        let selection = ForwardSelection::starting_with("chat", "m1");
+        let selection =
+            ForwardSelection::starting_with(ScopeKey::home(AccountId::PRIMARY), "chat", "m1");
         let mut pictures = row("p");
         pictures.images = vec![image(), image()];
         assert_eq!(block_reason(&pictures, &selection, 3), None);

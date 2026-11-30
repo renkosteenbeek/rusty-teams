@@ -99,7 +99,8 @@ impl AppShell {
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.show_chats(cx));
             self.state.update(cx, |state, cx| {
-                state.select(crate::app_state::Selection::Chat(chat_id), cx)
+                let shown = state.shown.clone();
+                state.select(crate::app_state::Selection::chat(shown, chat_id), cx)
             });
         }
     }

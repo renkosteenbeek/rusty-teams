@@ -21,6 +21,7 @@ use crate::chat_members::{MemberRow, can_leave, member_rows};
 use crate::data::Directory;
 use crate::i18n::tr;
 use crate::notice::truncated;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const POPUP_WIDTH: f32 = 246.;
@@ -34,8 +35,13 @@ const EDGE_PADDING: f32 = 12.;
 const ACTION_RADIUS: f32 = 6.;
 const REMOVE_BUTTON: f32 = 24.;
 
-pub fn members_popover(app: &Entity<AppState>, chat_id: &str, trigger: Div) -> AnyElement {
-    let app = app.clone();
+pub fn members_popover(
+    app: &Entity<AppState>,
+    scope: &ScopeKey,
+    chat_id: &str,
+    trigger: Div,
+) -> AnyElement {
+    let (app, scope) = (app.clone(), scope.clone());
     let chat_id = chat_id.to_owned();
     Popover::new("chat-members")
         .anchor(Anchor::TopRight)
@@ -48,21 +54,24 @@ pub fn members_popover(app: &Entity<AppState>, chat_id: &str, trigger: Div) -> A
                 .tooltip("View and add participants")
                 .child(trigger),
         )
-        .content(move |_, _, cx| members_panel(&app, &chat_id, cx))
+        .content(move |_, _, cx| members_panel(&app, &scope, &chat_id, cx))
         .into_any_element()
 }
 
 fn members_panel(
     app: &Entity<AppState>,
+    scope: &ScopeKey,
     chat_id: &str,
     cx: &mut Context<PopoverState>,
 ) -> AnyElement {
     let popover = cx.entity();
-    let state = app.read(cx);
-    let Some(chat) = state.sidebar.chats.iter().find(|chat| chat.id == chat_id) else {
+    let Some(owner) = app.read(cx).scope(scope) else {
         return div().into_any_element();
     };
-    let me = state.directory.me.as_ref();
+    let Some(chat) = owner.sidebar.chats.iter().find(|chat| chat.id == chat_id) else {
+        return div().into_any_element();
+    };
+    let me = owner.directory.me.as_ref();
     let rows = member_rows(chat, me);
     let leave_allowed = can_leave(chat, me);
     let is_member = me.is_some_and(|person| {
@@ -72,28 +81,27 @@ fn members_panel(
     });
     let title = chat.display_title();
     let member_count = chat.members.len();
-    let list =
-        v_flex()
-            .id("chat-members-list")
-            .max_h(px(LIST_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .py(px(4.))
-            .child(
-                div()
-                    .h(px(SECTION_HEIGHT))
-                    .flex_none()
-                    .px(px(EDGE_PADDING))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_muted())
-                    .child(format!("People ({})", rows.len())),
-            )
-            .children(rows.iter().enumerate().map(|(index, row)| {
-                member_row(app, &popover, &state.directory, chat_id, index, row)
-            }))
-            .debug_selector(|| "chat-members-popup/list".into());
+    let list = v_flex()
+        .id("chat-members-list")
+        .max_h(px(LIST_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .py(px(4.))
+        .child(
+            div()
+                .h(px(SECTION_HEIGHT))
+                .flex_none()
+                .px(px(EDGE_PADDING))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(format!("People ({})", rows.len())),
+        )
+        .children(rows.iter().enumerate().map(|(index, row)| {
+            member_row(app, &popover, &owner.directory, scope, chat_id, index, row)
+        }))
+        .debug_selector(|| "chat-members-popup/list".into());
     v_flex()
         .debug_selector(|| "chat-members-popup".into())
         .w(px(POPUP_WIDTH))
@@ -112,19 +120,27 @@ fn members_panel(
                         .p(MENU_LIST_PADDING)
                         .gap(MENU_ITEM_GAP)
                         .child({
-                            let (app, popover, chat_id) =
-                                (app.clone(), popover.clone(), chat_id.to_owned());
+                            let (app, popover, scope, chat_id) = (
+                                app.clone(),
+                                popover.clone(),
+                                scope.clone(),
+                                chat_id.to_owned(),
+                            );
                             action_row("chat-members-add", IconName::UserPlus, "Add people")
                                 .cursor_pointer()
                                 .hover(|row| row.bg(theme::popup_hover()))
                                 .on_click(move |_, window, cx| {
                                     popover.update(cx, |state, cx| state.dismiss(window, cx));
-                                    open_add_people(&app, &chat_id, false, window, cx);
+                                    open_add_people(&app, &scope, &chat_id, false, window, cx);
                                 })
                         })
                         .when(leave_allowed, |actions| {
-                            let (app, popover, chat_id) =
-                                (app.clone(), popover.clone(), chat_id.to_owned());
+                            let (app, popover, scope, chat_id) = (
+                                app.clone(),
+                                popover.clone(),
+                                scope.clone(),
+                                chat_id.to_owned(),
+                            );
                             actions.child(
                                 action_row("chat-members-leave", IconName::LogOut, "Leave")
                                     .cursor_pointer()
@@ -133,6 +149,7 @@ fn members_panel(
                                         popover.update(cx, |state, cx| state.dismiss(window, cx));
                                         confirm_leave(
                                             &app,
+                                            &scope,
                                             &chat_id,
                                             &title,
                                             member_count,
@@ -151,6 +168,7 @@ fn member_row(
     app: &Entity<AppState>,
     popover: &Entity<PopoverState>,
     directory: &Directory,
+    scope: &ScopeKey,
     chat_id: &str,
     index: usize,
     row: &MemberRow,
@@ -209,13 +227,15 @@ fn member_row(
                 }),
         )
         .when(row.removable, |element| {
-            element.child(remove_button(app, popover, chat_id, index, row, group))
+            element.child(remove_button(
+                app, popover, scope, chat_id, index, row, group,
+            ))
         })
         .when_some(opens_chat, |element, user_id| {
-            let (app, popover) = (app.clone(), popover.clone());
+            let (app, popover, scope) = (app.clone(), popover.clone(), scope.clone());
             element.cursor_pointer().on_click(move |_, window, cx| {
                 popover.update(cx, |state, cx| state.dismiss(window, cx));
-                app.update(cx, |state, cx| state.open_chat_with(&user_id, cx));
+                app.update(cx, |state, cx| state.open_chat_with(&scope, &user_id, cx));
             })
         })
         .into_any_element()
@@ -224,12 +244,13 @@ fn member_row(
 fn remove_button(
     app: &Entity<AppState>,
     popover: &Entity<PopoverState>,
+    scope: &ScopeKey,
     chat_id: &str,
     index: usize,
     row: &MemberRow,
     group: SharedString,
 ) -> Div {
-    let (app, popover) = (app.clone(), popover.clone());
+    let (app, popover, scope) = (app.clone(), popover.clone(), scope.clone());
     let chat_id = chat_id.to_owned();
     let user_id = row.user_id.clone().unwrap_or_default();
     let name = row.name.clone();
@@ -248,7 +269,7 @@ fn remove_button(
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     popover.update(cx, |state, cx| state.dismiss(window, cx));
-                    confirm_remove(&app, &chat_id, &user_id, &name, window, cx);
+                    confirm_remove(&app, &scope, &chat_id, &user_id, &name, window, cx);
                 }),
         )
 }
@@ -281,19 +302,22 @@ fn action_row(id: &'static str, icon_name: IconName, label: &'static str) -> Sta
 
 fn confirm_remove(
     app: &Entity<AppState>,
+    scope: &ScopeKey,
     chat_id: &str,
     user_id: &str,
     name: &str,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (app, chat_id, user_id) = (app.clone(), chat_id.to_owned(), user_id.to_owned());
+    let (app, scope) = (app.clone(), scope.clone());
+    let (chat_id, user_id) = (chat_id.to_owned(), user_id.to_owned());
     let heading = format!(
         "Remove {} from the conversation?",
         truncated(name, TITLE_LIMIT)
     );
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let (app, chat_id, user_id) = (app.clone(), chat_id.clone(), user_id.clone());
+        let (app, scope) = (app.clone(), scope.clone());
+        let (chat_id, user_id) = (chat_id.clone(), user_id.clone());
         let cancel = Button::new("remove-member-cancel")
             .label(tr("common.cancel"))
             .on_click(|_, window, cx| window.close_dialog(cx));
@@ -302,7 +326,7 @@ fn confirm_remove(
             .danger()
             .on_click(move |_, window, cx| {
                 app.update(cx, |state, cx| {
-                    state.remove_chat_member(&chat_id, &user_id, cx)
+                    state.remove_chat_member(&scope, &chat_id, &user_id, cx)
                 });
                 window.close_dialog(cx);
             });

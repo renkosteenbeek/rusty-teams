@@ -204,10 +204,12 @@ impl AppState {
             });
             return;
         }
-        let (Some(engine), Some(peer_user_id), Some(invited_user_id)) =
-            (self.engine.clone(), peer_user_id, target.user_id.clone())
-        else {
-            let notice = if self.engine.is_none() {
+        let (Some(engine), Some(peer_user_id), Some(invited_user_id)) = (
+            self.shown().engine.clone(),
+            peer_user_id,
+            target.user_id.clone(),
+        ) else {
+            let notice = if self.shown().engine.is_none() {
                 NOT_CONNECTED_NOTICE
             } else {
                 NO_PEER_NOTICE
@@ -246,6 +248,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -267,7 +270,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         let (handle, control) = call_channel();
         let mut model = CallModel::meeting("Standup", organizer);
         model.apply(CallUpdate::State(CallState::Connected {

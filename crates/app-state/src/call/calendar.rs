@@ -6,7 +6,7 @@ use gpui_kit::Context;
 
 use super::agenda::{AgendaRow, demo_events};
 use super::list::HistoryFilter;
-use crate::app_state::{AppEvent, AppState, Selection, selection_for};
+use crate::app_state::{AppEvent, AppState, selection_for};
 
 const NO_MEETING_CHAT_NOTICE: &str = "This meeting chat is not available";
 static DEMO_ANCHOR: OnceLock<DateTime<Utc>> = OnceLock::new();
@@ -48,12 +48,20 @@ impl AppState {
 
     pub fn rebuild_calls_list(&mut self, cx: &mut Context<Self>) {
         let now = Utc::now();
-        self.calls_list.rebuild(
-            &self.call_history,
-            &self.sidebar.chats,
-            now,
-            app_base::format::Zone::Local,
-        );
+        let AppState {
+            scopes,
+            shown,
+            calls_list,
+            ..
+        } = self;
+        if let Some(scope) = scopes.iter().find(|scope| scope.key == *shown) {
+            calls_list.rebuild(
+                &scope.call_history,
+                &scope.sidebar.chats,
+                now,
+                app_base::format::Zone::Local,
+            );
+        }
         cx.emit(AppEvent::CallHistory);
         cx.notify();
     }
@@ -89,8 +97,8 @@ impl AppState {
         let Some(thread_id) = thread_id else {
             return;
         };
-        match selection_for(&self.sidebar, thread_id) {
-            Some(selection @ Selection::Chat(_)) => self.select(selection, cx),
+        match selection_for(self.shown(), thread_id) {
+            Some(selection) if selection.is_chat() => self.select(selection, cx),
             _ => self.raise_notice(NO_MEETING_CHAT_NOTICE.to_owned(), None, cx),
         }
     }

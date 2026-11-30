@@ -34,8 +34,7 @@ pub const LABEL_INSET_X: f32 =
 impl Composer {
     fn urgent_availability(&self, cx: &App) -> UrgentAvailability {
         let conversation_id = self.conversation_id.as_deref().unwrap_or_default();
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .urgent_availability(conversation_id, self.editing.is_some())
     }
 
@@ -190,8 +189,7 @@ impl Composer {
             .conversation_id
             .as_deref()
             .and_then(|id| {
-                self.app
-                    .read(cx)
+                self.scope(self.app.read(cx))
                     .sidebar
                     .chats
                     .iter()

@@ -196,7 +196,7 @@ impl Composer {
             self.attach_menu.recent = Listing::Ready(demo_files());
             return;
         }
-        let Some(engine) = state.engine.clone() else {
+        let Some(engine) = self.scope(state).engine.clone() else {
             self.attach_menu.recent = Listing::Failed;
             return;
         };
@@ -242,7 +242,7 @@ impl Composer {
             cx.notify();
             return;
         }
-        let Some(engine) = state.engine.clone() else {
+        let Some(engine) = self.scope(state).engine.clone() else {
             return;
         };
         let search_session = self
@@ -286,9 +286,10 @@ impl Composer {
             cx.notify();
             return;
         }
-        let (Some(engine), Some(conversation_id)) =
-            (state.engine.clone(), self.conversation_id.clone())
-        else {
+        let (Some(engine), Some(conversation_id)) = (
+            self.scope(state).engine.clone(),
+            self.conversation_id.clone(),
+        ) else {
             return;
         };
         let task_file = file.clone();
@@ -317,8 +318,8 @@ impl Composer {
 
     fn open_cloud_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_attach_menu(window, cx);
-        let app = self.app.clone();
-        let picker = cx.new(|cx| CloudPicker::new(app, cx));
+        let (app, scope_key) = (self.app.clone(), self.scope_key.clone());
+        let picker = cx.new(|cx| CloudPicker::new(app, scope_key, cx));
         let subscription = cx.subscribe_in(
             &picker,
             window,

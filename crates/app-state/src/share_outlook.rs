@@ -6,6 +6,7 @@ use crate::app_state::AppState;
 use crate::notice::short_error;
 use crate::rows::message_text;
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 pub const SHARE_TO_OUTLOOK_LABEL: &str = "Share to Outlook";
 
@@ -45,16 +46,20 @@ fn sent_label(sent_at: DateTime<Utc>) -> String {
 impl AppState {
     pub fn share_to_outlook(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         conversation_title: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(record) = self.message_record(conversation_id, message_id) else {
+        let Some(record) = self
+            .scope(key)
+            .and_then(|scope| scope.message_record(conversation_id, message_id))
+        else {
             return;
         };
         let subject = share_subject(&record, conversation_title);
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.engine_for(key) else {
             if self.mode.demo {
                 let link = teams_core::chat_message_link(conversation_id, message_id, None);
                 let body = share_body(&record, Some(&link));

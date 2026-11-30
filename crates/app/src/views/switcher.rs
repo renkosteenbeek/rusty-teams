@@ -20,7 +20,7 @@ use super::switcher_server::{
     PersonResult, merge_messages, people_results, server_message_results,
 };
 use super::widgets::icon;
-use crate::app_state::{AppState, Selection, chat_title};
+use crate::app_state::{AppState, Selection, Target, chat_title};
 use crate::data::{Directory, is_one_on_one};
 use crate::format;
 use crate::fuzzy;
@@ -122,8 +122,14 @@ pub struct Candidate {
 impl Candidate {
     fn group(&self) -> &'static str {
         match self.selection {
-            Selection::Chat(_) => "Chats",
-            Selection::Channel(_) => "Channels",
+            Selection {
+                target: Target::Chat(_),
+                ..
+            } => "Chats",
+            Selection {
+                target: Target::Channel(_),
+                ..
+            } => "Channels",
         }
     }
 }
@@ -147,8 +153,9 @@ pub struct Switcher {
 impl EventEmitter<SwitcherEvent> for Switcher {}
 
 pub fn candidates_from(state: &AppState) -> Vec<(String, Candidate)> {
-    let me = state.directory.me.as_ref();
-    let chats = state.sidebar.chats.iter().map(|chat| {
+    let scope = state.shown();
+    let me = scope.directory.me.as_ref();
+    let chats = scope.sidebar.chats.iter().map(|chat| {
         let title = chat_title(chat);
         (
             title.clone(),
@@ -160,11 +167,11 @@ pub fn candidates_from(state: &AppState) -> Vec<(String, Candidate)> {
                     format!("Group chat, {} participants", chat.members.len())
                 },
                 avatar: CandidateAvatar::Chat(avatar_for(chat, me)),
-                selection: Selection::Chat(chat.id.clone()),
+                selection: Selection::chat(scope.key.clone(), chat.id.clone()),
             },
         )
     });
-    let channels = state.sidebar.teams.iter().flat_map(|team| {
+    let channels = scope.sidebar.teams.iter().flat_map(|team| {
         team.channels.iter().map(|channel| {
             (
                 format!("{} / {}", team.team.name, channel.name),
@@ -175,7 +182,7 @@ pub fn candidates_from(state: &AppState) -> Vec<(String, Candidate)> {
                         name: team.team.name.clone(),
                         key: team.team.id.clone(),
                     },
-                    selection: Selection::Channel(channel.id.clone()),
+                    selection: Selection::channel(scope.key.clone(), channel.id.clone()),
                 },
             )
         })
@@ -274,7 +281,7 @@ impl Switcher {
     }
 
     fn schedule_local_search(&mut self, query: String, cx: &mut Context<Self>) {
-        let store = self.app.read(cx).store.clone();
+        let store = self.app.read(cx).shown().store.clone();
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let hits = cx
@@ -311,7 +318,7 @@ impl Switcher {
     }
 
     fn schedule_server_search(&mut self, query: String, cx: &mut Context<Self>) {
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.app.read(cx).shown().engine.clone() else {
             return;
         };
         let generation = self.generation;
@@ -357,6 +364,7 @@ impl Switcher {
         let my_user_id = self
             .app
             .read(cx)
+            .shown()
             .directory
             .me
             .as_ref()
@@ -481,7 +489,7 @@ fn group_header(label: &'static str) -> AnyElement {
 impl Render for Switcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let highlighted = self.highlighted;
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_group = "";
         for (index, candidate) in self.results.iter().enumerate() {
@@ -492,8 +500,14 @@ impl Render for Switcher {
             let selection = candidate.selection.clone();
             let avatar = candidate_avatar(directory, &candidate.avatar, 28., theme::popup());
             let kind_icon = match candidate.selection {
-                Selection::Chat(_) => IconName::MessageCircle,
-                Selection::Channel(_) => IconName::Hash,
+                Selection {
+                    target: Target::Chat(_),
+                    ..
+                } => IconName::MessageCircle,
+                Selection {
+                    target: Target::Channel(_),
+                    ..
+                } => IconName::Hash,
             };
             rows.push(
                 h_flex()
@@ -739,6 +753,7 @@ impl Render for Switcher {
 mod tests {
     use super::{Candidate, CandidateAvatar, clamp_highlight, parse_snippet, row_position};
     use crate::app_state::Selection;
+    use crate::scope::{AccountId, ScopeKey};
     use teams_core::{HIGHLIGHT_END, HIGHLIGHT_START};
 
     #[test]
@@ -778,9 +793,9 @@ mod tests {
     #[test]
     fn row_positions_count_the_group_headers() {
         let results = [
-            candidate(Selection::Chat("a".into())),
-            candidate(Selection::Chat("b".into())),
-            candidate(Selection::Channel("c".into())),
+            candidate(Selection::chat(ScopeKey::home(AccountId::PRIMARY), "a")),
+            candidate(Selection::chat(ScopeKey::home(AccountId::PRIMARY), "b")),
+            candidate(Selection::channel(ScopeKey::home(AccountId::PRIMARY), "c")),
         ];
         assert_eq!(row_position(&results, 2, 0), 1);
         assert_eq!(row_position(&results, 2, 2), 4);

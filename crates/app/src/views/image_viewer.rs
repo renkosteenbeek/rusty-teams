@@ -265,7 +265,7 @@ impl ImageViewer {
             .end
             .saturating_sub(1)
             .max((self.index + 1).min(last_index));
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         let full_size = self.full_sizes.get(self.index).cloned().flatten();
         let missing: Vec<_> = self
             .items
@@ -277,8 +277,10 @@ impl ImageViewer {
             .filter(|image| directory.image(&image.url).is_none())
             .collect();
         if !missing.is_empty() {
-            self.app
-                .update(cx, |state, cx| state.request_images(missing, cx));
+            let scope_key = self.app.read(cx).shown.clone();
+            self.app.update(cx, |state, cx| {
+                state.request_images(&scope_key, missing, cx)
+            });
         }
     }
 
@@ -305,14 +307,19 @@ impl ImageViewer {
     }
 
     fn current_failed(&self, cx: &App) -> bool {
-        self.current()
-            .is_some_and(|item| self.app.read(cx).directory.image_failed(&item.image.url))
+        self.current().is_some_and(|item| {
+            self.app
+                .read(cx)
+                .shown()
+                .directory
+                .image_failed(&item.image.url)
+        })
     }
 
     /// Cache key of what is drawn for the current picture: its full-size view once downloaded, until then the inline one.
     fn shown_key(&self, cx: &App) -> Option<&str> {
         let item = self.current()?;
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         let full_size = self
             .full_sizes
             .get(self.index)
@@ -323,7 +330,12 @@ impl ImageViewer {
     }
 
     fn current_path(&self, cx: &App) -> Option<PathBuf> {
-        let entry = self.app.read(cx).directory.image(self.shown_key(cx)?)?;
+        let entry = self
+            .app
+            .read(cx)
+            .shown()
+            .directory
+            .image(self.shown_key(cx)?)?;
         Some(entry.path.clone())
     }
 
@@ -336,6 +348,7 @@ impl ImageViewer {
         let size = self
             .app
             .read(cx)
+            .shown()
             .directory
             .image(&key)
             .and_then(|entry| entry.size);
@@ -374,7 +387,12 @@ impl ImageViewer {
 
     fn layout(&self, window: &Window, cx: &App) -> Option<Layout> {
         let item = self.current()?;
-        let entry = self.app.read(cx).directory.image(self.shown_key(cx)?)?;
+        let entry = self
+            .app
+            .read(cx)
+            .shown()
+            .directory
+            .image(self.shown_key(cx)?)?;
         let stage = Self::stage_size(window);
         let declared = item.image.width.zip(item.image.height);
         let source = entry
@@ -676,8 +694,9 @@ impl ImageViewer {
             return;
         }
         let conversation_id = self.conversation_id.clone();
+        let scope_key = self.app.read(cx).shown.clone();
         self.app.update(cx, |state, cx| {
-            state.request_forward(&conversation_id, &message_key, cx)
+            state.request_forward(&scope_key, &conversation_id, &message_key, cx)
         });
     }
 
@@ -735,7 +754,7 @@ impl ImageViewer {
                     .gap(px(10.))
                     .items_center()
                     .child(div().size(px(AVATAR_SIZE)).flex_none().child(person_avatar(
-                        &self.app.read(cx).directory,
+                        &self.app.read(cx).shown().directory,
                         sender_id.as_deref(),
                         &author,
                         AVATAR_SIZE,
@@ -918,6 +937,7 @@ impl ImageViewer {
         let path = self
             .app
             .read(cx)
+            .shown()
             .directory
             .image(&item.image.url)
             .map(|entry| entry.path.clone());

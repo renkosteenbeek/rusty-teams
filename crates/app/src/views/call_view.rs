@@ -1211,7 +1211,7 @@ fn person_tile_body(
     }
     let waiting = remote.state == TileState::Invited;
     let avatar = person_avatar(
-        &state.directory,
+        &state.shown().directory,
         remote.user_id.as_deref(),
         &remote.name,
         size.avatar,
@@ -1281,7 +1281,7 @@ fn own_tile_body(
     now: Instant,
     extras: &TileExtras,
 ) -> AnyElement {
-    let me = state.directory.me.as_ref();
+    let me = state.shown().directory.me.as_ref();
     let self_view = state
         .call
         .as_ref()
@@ -1298,7 +1298,7 @@ fn own_tile_body(
         .into_any_element();
     }
     let avatar = person_avatar(
-        &state.directory,
+        &state.shown().directory,
         me.map(|person| person.user_id.as_str()),
         me.map_or("You", |person| person.display_name.as_str()),
         size.avatar,

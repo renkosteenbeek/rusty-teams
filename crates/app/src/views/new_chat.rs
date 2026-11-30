@@ -320,11 +320,11 @@ impl NewChatDraft {
 
     fn results(&self, cx: &App) -> Vec<Pick> {
         let state = self.app.read(cx);
-        let me = state.directory.me.as_ref();
+        let me = state.shown().directory.me.as_ref();
         let query = self.query_text(cx);
         if query.is_empty() {
             let suggested = suggested_people(
-                &state.sidebar.chats,
+                &state.shown().sidebar.chats,
                 me,
                 &self.chips,
                 SUGGESTED_LIMIT + self.excluded.len(),
@@ -334,7 +334,10 @@ impl NewChatDraft {
             return suggested;
         }
         search_results(
-            without_excluded(people_in(&state.sidebar.chats, me, false), &self.excluded),
+            without_excluded(
+                people_in(&state.shown().sidebar.chats, me, false),
+                &self.excluded,
+            ),
             without_excluded(self.remote.clone(), &self.excluded),
             &query,
             me,
@@ -394,7 +397,7 @@ impl NewChatDraft {
         let query = self.query_text(cx);
         let (demo, engine) = {
             let state = self.app.read(cx);
-            (state.mode.demo, state.engine.clone())
+            (state.mode.demo, state.shown().engine.clone())
         };
         if !query.is_empty() {
             if demo {
@@ -446,7 +449,7 @@ impl NewChatDraft {
             .into_iter()
             .nth(self.highlighted)
             .map(|pick| pick.user_id);
-        let engine = self.app.read(cx).engine.clone();
+        let engine = self.app.read(cx).shown().engine.clone();
         match result {
             Ok((Ok(users), suggestions)) => {
                 self.search_failed = false;
@@ -540,7 +543,7 @@ impl NewChatDraft {
     }
 
     fn render_chip(&self, index: usize, chip: &Pick, cx: &mut Context<Self>) -> impl IntoElement {
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         h_flex()
             .id(ElementId::Name(format!("new-chat-chip-{index}").into()))
             .h(px(26.))
@@ -587,7 +590,7 @@ impl NewChatDraft {
         }
         let results = self.results(cx);
         let query = self.query_text(cx);
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         let label = if query.is_empty() {
             "Suggested"
         } else {
@@ -874,7 +877,8 @@ impl Render for NewChatDraft {
             .collect();
         let app = self.app.clone();
         cx.defer(move |cx| {
-            app.update(cx, |state, cx| state.request_avatars(faces, cx));
+            let scope_key = app.read(cx).shown.clone();
+            app.update(cx, |state, cx| state.request_avatars(&scope_key, faces, cx));
         });
         v_flex()
             .w_full()
@@ -1064,6 +1068,7 @@ mod tests {
     }
 
     mod keys {
+        use crate::scope::{AccountId, Scope, ScopeKey};
         use std::sync::Arc;
 
         use gpui_kit::test::TestWindowExt as _;
@@ -1085,7 +1090,11 @@ mod tests {
             };
             cx.update(|cx| {
                 let app = cx.new(|_| {
-                    let mut state = AppState::new(store, settings, mode);
+                    let mut state = AppState::new(
+                        Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                        settings,
+                        mode,
+                    );
                     crate::demo::seed_directory(&mut state);
                     state
                 });

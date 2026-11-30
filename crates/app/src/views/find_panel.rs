@@ -13,7 +13,7 @@ use store::Store;
 use teams_core::substrate_search::{QueryRequest, QueryResults, QueryScope, SearchSession};
 
 use super::widgets::icon;
-use crate::app_state::{AppState, Selection};
+use crate::app_state::{AppState, Selection, Target};
 use crate::find_in_chat::{
     DATE_LABEL, DateRange, EMPTY_HINT, FIND_IN_CHANNEL, FIND_IN_CHAT, FROM_LABEL, FindFilters,
     FindHit, HAS_ATTACHMENT_LABEL, LOAD_ERROR, LOADING, MENTIONS_LABEL, NO_RESULTS_CHANNEL,
@@ -22,6 +22,7 @@ use crate::find_in_chat::{
 };
 use crate::format;
 use crate::runtime;
+use crate::scope::Scope;
 use crate::theme;
 
 pub const FIND_PANEL_TAG: &str = "shell/islands/main/find";
@@ -80,7 +81,11 @@ impl FindPanel {
         let title = panel_title(&selection);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(title));
         let subscription = cx.subscribe_in(&input, window, Self::on_input);
-        let senders = senders_of(app.read(cx), selection.conversation_id());
+        let senders = app
+            .read(cx)
+            .scope(&selection.scope)
+            .map(|scope| senders_of(scope, selection.conversation_id()))
+            .unwrap_or_default();
         FindPanel {
             app,
             selection,
@@ -170,13 +175,16 @@ impl FindPanel {
             cx.notify();
             return;
         }
-        let (store, engine, my_id) = {
-            let state = self.app.read(cx);
-            (
-                state.store.clone(),
-                state.engine.clone(),
-                state.directory.me.as_ref().map(|me| me.user_id.clone()),
-            )
+        let Some((store, engine, my_id)) =
+            self.app.read(cx).scope(&self.selection.scope).map(|scope| {
+                (
+                    scope.store.clone(),
+                    scope.engine.clone(),
+                    scope.directory.me.as_ref().map(|me| me.user_id.clone()),
+                )
+            })
+        else {
+            return;
         };
         let (today, offset) = today_and_offset();
         let conversation_id = self.selection.conversation_id().to_owned();
@@ -187,7 +195,7 @@ impl FindPanel {
                 .collect();
         self.local_hits = local;
         self.hits = merge(self.local_hits.clone(), Vec::new());
-        let server_engine = engine.filter(|_| matches!(self.selection, Selection::Chat(_)));
+        let server_engine = engine.filter(|_| self.selection.is_chat());
         let Some(engine) = server_engine else {
             self.status = Status::Ready;
             cx.notify();
@@ -417,8 +425,14 @@ impl FindPanel {
                 no_results_with_filters(&self.query)
             } else {
                 match self.selection {
-                    Selection::Chat(_) => NO_RESULTS_CHAT.to_owned(),
-                    Selection::Channel(_) => NO_RESULTS_CHANNEL.to_owned(),
+                    Selection {
+                        target: Target::Chat(_),
+                        ..
+                    } => NO_RESULTS_CHAT.to_owned(),
+                    Selection {
+                        target: Target::Channel(_),
+                        ..
+                    } => NO_RESULTS_CHANNEL.to_owned(),
                 }
             }
         };
@@ -590,8 +604,14 @@ fn chip_button(id: &'static str, label: String, selected: bool) -> Button {
 
 fn panel_title(selection: &Selection) -> &'static str {
     match selection {
-        Selection::Chat(_) => FIND_IN_CHAT,
-        Selection::Channel(_) => FIND_IN_CHANNEL,
+        Selection {
+            target: Target::Chat(_),
+            ..
+        } => FIND_IN_CHAT,
+        Selection {
+            target: Target::Channel(_),
+            ..
+        } => FIND_IN_CHANNEL,
     }
 }
 
@@ -627,8 +647,8 @@ fn local_hits(
         .collect()
 }
 
-fn senders_of(state: &AppState, conversation_id: &str) -> Vec<Sender> {
-    let my_id = state.directory.me.as_ref().map(|me| me.user_id.as_str());
+fn senders_of(scope: &Scope, conversation_id: &str) -> Vec<Sender> {
+    let my_id = scope.directory.me.as_ref().map(|me| me.user_id.as_str());
     let is_me = |user_id: &str| my_id.is_some_and(|my_id| same_user(my_id, user_id));
     let mut senders: Vec<Sender> = Vec::new();
     let mut push = |user_id: &str, name: &str| {
@@ -646,7 +666,7 @@ fn senders_of(state: &AppState, conversation_id: &str) -> Vec<Sender> {
             name: name.to_owned(),
         });
     };
-    if let Some(chat) = state
+    if let Some(chat) = scope
         .sidebar
         .chats
         .iter()
@@ -658,7 +678,7 @@ fn senders_of(state: &AppState, conversation_id: &str) -> Vec<Sender> {
             }
         }
     }
-    for record in state
+    for record in scope
         .store
         .messages(conversation_id, None, SENDER_SCAN_LIMIT)
         .unwrap_or_default()

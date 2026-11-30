@@ -106,13 +106,14 @@ impl Composer {
     pub fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
         self.draft_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DRAFT_SAVE_DELAY).await;
-            let Ok(Some((write, fingerprint, store, landed, sequence))) =
+            let Ok(Some((write, fingerprint, scope_key, store, landed, sequence))) =
                 this.update(cx, |composer, cx| {
                     let (write, fingerprint) = composer.pending_draft_write(cx)?;
                     Some((
                         write,
                         fingerprint,
-                        composer.app.read(cx).store.clone(),
+                        composer.scope_key.clone(),
+                        composer.scope(composer.app.read(cx)).store.clone(),
                         composer.draft_writes.landed.clone(),
                         composer.draft_writes.next(),
                     ))
@@ -135,9 +136,9 @@ impl Composer {
                     composer.saved_images = fingerprint.filter(|_| saved);
                 }
                 if DraftWrites::latest(&check, sequence) {
-                    composer
-                        .app
-                        .update(cx, |state, cx| state.set_local_previews(previews, cx));
+                    composer.app.update(cx, |state, cx| {
+                        state.set_local_previews(&scope_key, previews, cx)
+                    });
                 }
             })
             .ok();
@@ -187,12 +188,13 @@ impl Composer {
     }
 
     fn write_draft_now(&mut self, write: DraftWrite, cx: &mut Context<Self>) -> bool {
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         let sequence = self.draft_writes.next();
         let saved = DraftWrites::apply(&self.draft_writes.landed, sequence, &write, &store)
             .unwrap_or(false);
-        self.app
-            .update(cx, |state, cx| state.refresh_local_previews(cx));
+        self.app.update(cx, |state, cx| {
+            state.refresh_local_previews(&self.scope_key, cx)
+        });
         saved
     }
 
@@ -221,7 +223,12 @@ impl Composer {
     ) {
         let stored = Some(conversation_id)
             .filter(|conversation_id| !conversation_id.is_empty() && !self.inline)
-            .and_then(|conversation_id| self.app.read(cx).store.draft(conversation_id).ok())
+            .and_then(|conversation_id| {
+                self.scope(self.app.read(cx))
+                    .store
+                    .draft(conversation_id)
+                    .ok()
+            })
             .flatten()
             .and_then(|record| decode(&record.payload, &record.images));
         match stored {

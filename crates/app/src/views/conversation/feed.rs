@@ -185,8 +185,9 @@ impl ConversationView {
         else {
             return;
         };
+        let scope_key = self.active_scope(cx);
         composer.update(cx, |composer, cx| {
-            composer.set_conversation(&conversation_id, window, cx);
+            composer.set_conversation(&scope_key, &conversation_id, window, cx);
             composer.set_placeholder(REPLY_PLACEHOLDER, window, cx);
             composer.set_text("", window, cx);
             composer.set_reply(None, cx);
@@ -328,7 +329,11 @@ impl ConversationView {
                     .flex_none()
                     .children(proposal_card)
                     .child(div().w_full().flex_none().px(px(20.)).py(px(12.)).child(
-                        post_in_channel_card(&self.app.read(cx).directory, open, announce),
+                        post_in_channel_card(
+                            &self.scope(self.app.read(cx)).directory,
+                            open,
+                            announce,
+                        ),
                     ))
                     .into_any_element(),
             );
@@ -455,7 +460,8 @@ impl ConversationView {
         if state.mode.demo || state.mode.read_only {
             return;
         }
-        let (Some(engine), Some(conversation_id)) = (state.engine.clone(), self.conversation_id())
+        let (Some(engine), Some(conversation_id)) =
+            (self.scope(state).engine.clone(), self.conversation_id())
         else {
             return;
         };

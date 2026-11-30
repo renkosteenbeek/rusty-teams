@@ -305,7 +305,7 @@ impl PrejoinView {
             .camera_on
             .then(|| self.preview.image(Instant::now()))
             .flatten();
-        let me = state.directory.me.clone();
+        let me = state.shown().directory.me.clone();
         let face = match (&image, self.options.camera_on) {
             (Some(image), _) => img(ImageSource::Render(image.clone()))
                 .size_full()
@@ -316,7 +316,7 @@ impl PrejoinView {
                 .items_center()
                 .gap(px(10.))
                 .child(person_avatar(
-                    &state.directory,
+                    &state.shown().directory,
                     me.as_ref().map(|me| me.user_id.as_str()),
                     me.as_ref()
                         .map_or(tr("common.you").as_str(), |me| me.display_name.as_str()),

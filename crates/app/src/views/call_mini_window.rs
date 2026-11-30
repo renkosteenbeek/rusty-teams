@@ -138,7 +138,7 @@ pub(super) fn speaker_layer(state: &AppState, model: &CallModel, now: Instant) -
             .justify_center()
             .gap(px(8.))
             .child(person_avatar(
-                &state.directory,
+                &state.shown().directory,
                 tile.user_id.as_deref(),
                 &tile.name,
                 SPEAKER_AVATAR,

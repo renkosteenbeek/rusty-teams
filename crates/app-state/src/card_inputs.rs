@@ -220,11 +220,16 @@ impl AppState {
         let inputs = card.all_inputs();
         for input in &inputs {
             let key = scope.input_key(&input.id);
-            if self.cards.has_input(&key) {
+            if self
+                .cards_of(&scope.key)
+                .is_none_or(|cards| cards.has_input(&key))
+            {
                 continue;
             }
             let handle = Self::create_field(scope, &key, input, &inputs, window, cx);
-            self.cards.seed_input(key, input.initial_value(), handle);
+            self.with_cards(&scope.key, |cards| {
+                cards.seed_input(key, input.initial_value(), handle)
+            });
         }
     }
 
@@ -412,11 +417,15 @@ impl AppState {
         input: &CardInput,
         cx: &mut Context<Self>,
     ) {
-        let value = self.cards.input_text(key, cx);
-        match input.validate(&value) {
-            Some(message) => self.cards.set_input_error(key, message),
-            None => self.cards.clear_input_errors(&[key.to_owned()]),
-        }
+        let value = self
+            .cards_of(&scope.key)
+            .map(|cards| cards.input_text(key, cx))
+            .unwrap_or_default();
+        let problem = input.validate(&value);
+        self.with_cards(&scope.key, |cards| match problem {
+            Some(message) => cards.set_input_error(key, message),
+            None => cards.clear_input_errors(&[key.to_owned()]),
+        });
         self.announce_cards(scope, cx);
     }
 
@@ -455,7 +464,7 @@ impl AppState {
         if self.mode.read_only {
             return runtime::spawn(async { Err(READ_ONLY.to_owned()) });
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.engine_for(&scope.key) else {
             return runtime::spawn(async { Err(NOT_CONNECTED.to_owned()) });
         };
         let (conversation_id, message_id) =
@@ -480,11 +489,19 @@ impl AppState {
     ) {
         match answer {
             Ok(choices) => {
-                if self.cards.input_error(key) == Some(SEARCH_FAILED) {
-                    self.cards.clear_input_errors(&[key.to_owned()]);
+                if self
+                    .cards_of(&scope.key)
+                    .is_some_and(|cards| cards.input_error(key) == Some(SEARCH_FAILED))
+                {
+                    self.with_cards(&scope.key, |cards| {
+                        cards.clear_input_errors(&[key.to_owned()])
+                    });
                     self.announce_cards(scope, cx);
                 }
-                if let Some(InputField::Select(select)) = self.cards.input_field(key).cloned() {
+                if let Some(InputField::Select(select)) = self
+                    .cards_of(&scope.key)
+                    .and_then(|cards| cards.input_field(key).cloned())
+                {
                     let remote = RemoteSearch {
                         scope: scope.clone(),
                         key: key.to_owned(),
@@ -497,7 +514,9 @@ impl AppState {
                 }
             }
             Err(_) => {
-                self.cards.set_input_error(key, SEARCH_FAILED.to_owned());
+                self.with_cards(&scope.key, |cards| {
+                    cards.set_input_error(key, SEARCH_FAILED.to_owned())
+                });
                 self.announce_cards(scope, cx);
             }
         }
@@ -510,7 +529,10 @@ impl AppState {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        if self.cards.set_input_value(key, value) {
+        if self
+            .scope_mut(&scope.key)
+            .is_some_and(|owner| owner.cards.set_input_value(key, value))
+        {
             self.announce_cards(scope, cx);
         }
     }
@@ -522,7 +544,9 @@ impl AppState {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        self.cards.set_input_value(key, value);
+        self.with_cards(&scope.key, |cards| {
+            cards.set_input_value(key, value);
+        });
         self.announce_cards(scope, cx);
     }
 
@@ -542,17 +566,20 @@ impl AppState {
                 .iter()
                 .map(|input| scope.input_key(&input.id))
                 .collect();
-            self.cards.clear_input_errors(&keys);
+            self.with_cards(&scope.key, |cards| cards.clear_input_errors(&keys));
             let collected = collect_input_values(inputs, |input| {
-                self.cards.input_text(&scope.input_key(&input.id), cx)
+                self.cards_of(&scope.key)
+                    .map(|cards| cards.input_text(&scope.input_key(&input.id), cx))
+                    .unwrap_or_default()
             });
             match collected {
                 Ok(values) => values,
                 Err(errors) => {
-                    for error in errors {
-                        self.cards
-                            .set_input_error(&scope.input_key(&error.id), error.message);
-                    }
+                    self.with_cards(&scope.key, |cards| {
+                        for error in errors {
+                            cards.set_input_error(&scope.input_key(&error.id), error.message);
+                        }
+                    });
                     self.announce_cards(scope, cx);
                     return None;
                 }

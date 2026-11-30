@@ -41,7 +41,7 @@ use super::title_bar::{mode_label, render_title_bar, update_button};
 use super::window_zoom::{WindowZoom, change_zoom};
 use crate::activity::ActivityCenter;
 use crate::agents::{AgentRunsEvent, StartDialog, StartDialogEvent, StartRequest};
-use crate::app_state::{AppEvent, AppState, QuickView, Selection, selection_for};
+use crate::app_state::{AppEvent, AppState, QuickView, Selection, Target, selection_for};
 use crate::call::{CallMedia, CallWindows, ZoomStep};
 use crate::chat_filter::ChatFilterPill;
 use crate::notice::NoticeAction;
@@ -127,7 +127,7 @@ fn opening_link_text(url: &str) -> String {
 
 fn inline_image(url: &str, cx: &App) -> Option<std::path::PathBuf> {
     let handle = cx.try_global::<crate::app_state::AppHandle>()?;
-    let entry = handle.0.read(cx).directory.image(url)?;
+    let entry = handle.0.read(cx).shown().directory.image(url)?;
     Some(entry.path.clone())
 }
 
@@ -249,8 +249,14 @@ impl AppShell {
         let sidebar = self.sidebar.clone();
         cx.defer(move |cx| {
             sidebar.update(cx, |sidebar, cx| match selection {
-                Some(Selection::Channel(_)) => sidebar.show_channels(cx),
-                Some(Selection::Chat(_)) => sidebar.show_chats(cx),
+                Some(Selection {
+                    target: Target::Channel(_),
+                    ..
+                }) => sidebar.show_channels(cx),
+                Some(Selection {
+                    target: Target::Chat(_),
+                    ..
+                }) => sidebar.show_chats(cx),
                 None => {}
             })
         });
@@ -607,19 +613,20 @@ impl AppShell {
         let Some(target) = &self.open_target else {
             return;
         };
-        let sidebar = &self.state.read(cx).sidebar;
+        let scope = self.state.read(cx).shown();
+        let sidebar = &scope.sidebar;
         let selection = match target {
             OpenTarget::Chat(index) => sidebar
                 .chats
                 .get(*index)
-                .map(|chat| Selection::Chat(chat.id.clone())),
+                .map(|chat| Selection::chat(scope.key.clone(), chat.id.clone())),
             OpenTarget::Channel(index) => sidebar
                 .teams
                 .iter()
                 .flat_map(|team| team.channels.iter())
                 .nth(*index)
-                .map(|channel| Selection::Channel(channel.id.clone())),
-            OpenTarget::Conversation(id) => crate::app_state::selection_for(sidebar, id),
+                .map(|channel| Selection::channel(scope.key.clone(), channel.id.clone())),
+            OpenTarget::Conversation(id) => crate::app_state::selection_for(scope, id),
         };
         if let Some(selection) = selection {
             self.open_target = None;
@@ -664,8 +671,10 @@ impl AppShell {
                     }
                     SwitcherEvent::PickPerson { user_id } => {
                         let user_id = user_id.clone();
-                        this.state
-                            .update(cx, |state, cx| state.open_chat_with(&user_id, cx));
+                        this.state.update(cx, |state, cx| {
+                            let shown = state.shown.clone();
+                            state.open_chat_with(&shown, &user_id, cx)
+                        });
                     }
                     SwitcherEvent::Close => {}
                 }
@@ -685,7 +694,7 @@ impl AppShell {
         message_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(selection) = selection_for(&self.state.read(cx).sidebar, conversation_id) else {
+        let Some(selection) = selection_for(self.state.read(cx).shown(), conversation_id) else {
             return false;
         };
         let message_id = message_id.to_owned();
@@ -846,12 +855,21 @@ impl AppShell {
         self.close_image_viewer(window, cx);
         if let Some(card) = &self.profile_card {
             card.update(cx, |card, cx| {
-                card.move_to(request.user_id, request.anchor, cx)
+                card.move_to(request.scope, request.user_id, request.anchor, cx)
             });
             return;
         }
         let app = self.state.clone();
-        let card = cx.new(|cx| ProfileCard::new(app, request.user_id, request.anchor, window, cx));
+        let card = cx.new(|cx| {
+            ProfileCard::new(
+                app,
+                request.scope,
+                request.user_id,
+                request.anchor,
+                window,
+                cx,
+            )
+        });
         cx.subscribe_in(
             &card,
             window,
@@ -892,7 +910,11 @@ impl AppShell {
 
     fn start_call_in_open_chat(&mut self, with_video: bool, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
-            if let Some(Selection::Chat(chat_id)) = state.selection.clone() {
+            if let Some(Selection {
+                target: Target::Chat(chat_id),
+                ..
+            }) = state.selection.clone()
+            {
                 if with_video {
                     state.start_chat_video_call(&chat_id, cx);
                 } else {
@@ -962,10 +984,11 @@ impl AppShell {
             let state = self.state.read(cx);
             let phase = splash::phase(&StartupFacts {
                 elapsed: self.splash.elapsed(),
-                connection: &state.connection,
+                connection: &state.shown().connection,
                 browser_sign_in: &state.browser_sign_in,
-                has_chats: !state.sidebar.chats.is_empty() || !state.sidebar.teams.is_empty(),
-                synced: state.last_sync.is_some(),
+                has_chats: !state.shown().sidebar.chats.is_empty()
+                    || !state.shown().sidebar.teams.is_empty(),
+                synced: state.shown().last_sync.is_some(),
                 demo: state.mode.demo,
                 opening,
             });
@@ -1090,12 +1113,13 @@ impl Render for AppShell {
                 state.ensure_card_inputs(&dialog.0, &dialog.1, window, cx)
             });
         }
-        if let Some(me) = self.state.read(cx).directory.me.clone() {
+        if let Some(me) = self.state.read(cx).shown().directory.me.clone() {
             let app = self.state.clone();
             cx.defer(move |cx| {
+                let scope_key = app.read(cx).shown.clone();
                 app.update(cx, |state, cx| {
-                    state.request_avatars(vec![me.user_id.clone()], cx);
-                    state.request_presence(vec![me.user_id], cx);
+                    state.request_avatars(&scope_key, vec![me.user_id.clone()], cx);
+                    state.request_presence(&scope_key, vec![me.user_id], cx);
                 });
             });
         }
@@ -1128,7 +1152,7 @@ impl Render for AppShell {
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
                             {
                                 let signing_in = matches!(
-                                    state.connection,
+                                    state.shown().connection,
                                     crate::backend::ConnectionState::LoginRequired
                                 ) || matches!(
                                     state.browser_sign_in,
@@ -1232,8 +1256,10 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|this, _: &PopOutSelectedChat, _, cx| {
                 let selected = this.state.read(cx).selection.clone();
-                if let Some(Selection::Chat(chat_id)) = selected {
-                    chat_pop_out::pop_out_chat(&this.state, &chat_id, cx);
+                if let Some(selection) = selected
+                    && let Some(chat_id) = selection.chat_id()
+                {
+                    chat_pop_out::pop_out_chat(&this.state, &selection.scope, chat_id, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenChatFilter, window, cx| {

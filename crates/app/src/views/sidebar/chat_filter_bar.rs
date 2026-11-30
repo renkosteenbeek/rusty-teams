@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{NEW_CHAT_BUTTON_SIZE, SidebarEvent, SidebarTab, SidebarView};
-use crate::app_state::Selection;
+use crate::app_state::{Selection, Target};
 use crate::chat_filter::{
     ChatFilterPill, filter_clear_all, filter_clear_text, filter_close_box, filter_no_matches,
     filter_placeholder, filter_show_box, mentioned_conversations,
@@ -65,7 +65,10 @@ impl SidebarView {
 
     pub(super) fn selected_chat_id(&self, cx: &App) -> Option<String> {
         match &self.state.read(cx).selection {
-            Some(Selection::Chat(chat_id)) => Some(chat_id.clone()),
+            Some(Selection {
+                target: Target::Chat(chat_id),
+                ..
+            }) => Some(chat_id.clone()),
             _ => None,
         }
     }

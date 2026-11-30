@@ -53,8 +53,8 @@ impl CustomizeForm {
         let (saved_ids, saved_tone, settings) = {
             let app = state.read(cx);
             (
-                app.default_reactions(),
-                teams_core::skin_tone(&app.store),
+                app.shown().default_reactions(),
+                teams_core::skin_tone(&app.shown().store),
                 app.settings.clone(),
             )
         };

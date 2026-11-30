@@ -57,8 +57,9 @@ impl ConversationView {
 
     pub(super) fn start_forward_selection(&mut self, message_id: &str, cx: &mut Context<Self>) {
         if let Some(chat_id) = self.chat_id() {
+            let scope_key = self.active_scope(cx);
             self.app.update(cx, |state, cx| {
-                state.start_forward_selection(&chat_id, message_id, cx)
+                state.start_forward_selection(&scope_key, &chat_id, message_id, cx)
             });
         }
     }

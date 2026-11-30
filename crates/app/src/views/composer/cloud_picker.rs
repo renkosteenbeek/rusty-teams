@@ -10,6 +10,7 @@ use teams_core::{CloudFile, DriveEntry, DriveFolder, QuickSite};
 use crate::app_state::AppState;
 use crate::i18n::tr;
 use crate::runtime;
+use crate::scope::ScopeKey;
 use crate::theme::{self, ElevatedSurface as _};
 use crate::views::shared_tab::{entry_badge, modified_text};
 use crate::views::widgets::symbol;
@@ -64,6 +65,7 @@ pub enum CloudPickerEvent {
 
 pub struct CloudPicker {
     app: Entity<AppState>,
+    scope_key: ScopeKey,
     place: Place,
     sites: Vec<QuickSite>,
     crumbs: Vec<Crumb>,
@@ -125,9 +127,10 @@ pub fn opened_ago(time: DateTime<Utc>, now: DateTime<Utc>) -> Option<String> {
 }
 
 impl CloudPicker {
-    pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: Entity<AppState>, scope_key: ScopeKey, cx: &mut Context<Self>) -> Self {
         let mut picker = CloudPicker {
             app,
+            scope_key,
             place: Place::Home,
             sites: Vec::new(),
             crumbs: Vec::new(),
@@ -142,7 +145,7 @@ impl CloudPicker {
     }
 
     fn load_sites(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.app.read(cx).engine_for(&self.scope_key) else {
             return;
         };
         let receiver = runtime::spawn(async move { engine.picker_sites().await });
@@ -173,7 +176,7 @@ impl CloudPicker {
             });
             return;
         }
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.app.read(cx).engine_for(&self.scope_key) else {
             self.rows = Rows::Failed;
             return;
         };
@@ -254,7 +257,7 @@ impl CloudPicker {
         let generation = self.generation;
         self.rows = Rows::Loading;
         cx.notify();
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.app.read(cx).engine_for(&self.scope_key) else {
             self.rows = Rows::Failed;
             return;
         };

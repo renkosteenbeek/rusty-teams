@@ -22,6 +22,7 @@ use crate::card_actions::{CardAnswer, CardTask};
 use crate::data::{AvatarState, FolderInfo, FolderKind, Person, PresenceKind};
 use crate::demo_gifs;
 use crate::message_actions::ForwardSource;
+use crate::scope::Scope;
 
 static SEARCHABLE_GIFS: OnceLock<Vec<Gif>> = OnceLock::new();
 
@@ -701,12 +702,13 @@ pub fn start_session(state: &Entity<AppState>, cx: &mut App) {
     state.update(cx, |state, cx| {
         seed_directory(state);
         state.demo_live_meetings();
-        state.select(first_selection(), cx);
+        let selection = first_selection(state.shown());
+        state.select(selection, cx);
     });
 }
 
-pub fn first_selection() -> Selection {
-    Selection::Chat(RELEASE_CHAT.to_owned())
+pub fn first_selection(scope: &Scope) -> Selection {
+    Selection::chat(scope.key.clone(), RELEASE_CHAT)
 }
 
 pub fn activity_snapshot() -> ActivitySnapshot {
@@ -997,13 +999,13 @@ fn photo(palette: &Palette) -> AvatarState {
 }
 
 pub fn seed_directory(state: &mut AppState) {
-    state.own_status = crate::own_status::demo_status();
-    state.own_email = DEMO_USER_EMAIL.to_owned();
-    state.own_time_zone = Some(DEMO_TIME_ZONE.to_owned());
-    state.translation.settings = Some(language_settings());
+    state.shown_mut().own_status = crate::own_status::demo_status();
+    state.shown_mut().own_email = DEMO_USER_EMAIL.to_owned();
+    state.shown_mut().own_time_zone = Some(DEMO_TIME_ZONE.to_owned());
+    state.shown_mut().translation.settings = Some(language_settings());
     state.apply_regional_format();
-    state.translation.languages = language_list();
-    let directory = &mut state.directory;
+    state.shown_mut().translation.languages = language_list();
+    let directory = &mut state.shown_mut().directory;
     directory.me = Some(Person {
         user_id: DEMO_USER_ID.to_owned(),
         display_name: DEMO_USER_NAME.to_owned(),
@@ -1044,8 +1046,11 @@ pub fn seed_directory(state: &mut AppState) {
             conversation_ids: Vec::new(),
         },
     ];
-    state.bot_apps.insert(BOT_CHAT.to_owned(), vec![bot_app()]);
-    let directory = &mut state.directory;
+    state
+        .shown_mut()
+        .bot_apps
+        .insert(BOT_CHAT.to_owned(), vec![bot_app()]);
+    let directory = &mut state.shown_mut().directory;
     directory.pinned_channels = ids(&["demo-channel-1-1", "demo-channel-3-2"]);
     directory
         .unread_counts
@@ -1085,31 +1090,40 @@ pub fn seed_directory(state: &mut AppState) {
         let path = directory_path.join("staging-dashboard.png");
         let png = encode_rgb(STAGING_SIZE.0, STAGING_SIZE.1, staging_pixel);
         if std::fs::write(&path, png).is_ok() {
-            state.directory.set_image(STAGING_IMAGE_KEY, &path);
-            state.directory.set_image(LINK_IMAGE_KEY, &path);
-            state.directory.set_image(DEMO_CLIP_THUMBNAIL_KEY, &path);
+            state
+                .shown_mut()
+                .directory
+                .set_image(STAGING_IMAGE_KEY, &path);
+            state.shown_mut().directory.set_image(LINK_IMAGE_KEY, &path);
+            state
+                .shown_mut()
+                .directory
+                .set_image(DEMO_CLIP_THUMBNAIL_KEY, &path);
         }
         let _ = SEARCHABLE_GIFS.set(demo_gifs::generate(&directory_path));
-        state.directory.set_image(
+        state.shown_mut().directory.set_image(
             demo_gifs::RECEIVED_GIF_KEY,
             &directory_path.join(demo_gifs::file_name(demo_gifs::RECEIVED_GIF_NAME)),
         );
     }
-    state.typing.start(
+    state.shown_mut().typing.start(
         "demo-chat-mara",
         MARA_ID,
         "Mara Lindqvist",
         Instant::now(),
         Utc::now(),
     );
-    state.collapsed.insert(CUSTOMERS_FOLDER.to_owned());
-    state.last_sync = Some(Utc::now());
-    state.apply_bot_titles();
+    state
+        .shown_mut()
+        .collapsed
+        .insert(CUSTOMERS_FOLDER.to_owned());
+    state.shown_mut().last_sync = Some(Utc::now());
+    state.shown_mut().apply_bot_titles();
     seed_message_actions(state);
 }
 
 fn seed_message_actions(state: &mut AppState) {
-    state.pins.insert(
+    state.shown_mut().pins.insert(
         PINNED_CHANNEL.to_owned(),
         vec![PinnedMessage {
             message_id: PINNED_POST.to_owned(),
@@ -1117,7 +1131,7 @@ fn seed_message_actions(state: &mut AppState) {
             parent_id: None,
         }],
     );
-    state.pins.insert(
+    state.shown_mut().pins.insert(
         RELEASE_CHAT.to_owned(),
         vec![PinnedMessage {
             message_id: PINNED_MESSAGE.to_owned(),
@@ -1127,6 +1141,7 @@ fn seed_message_actions(state: &mut AppState) {
     );
     let ids: Vec<String> = SAVED_MESSAGES.iter().map(|id| (*id).to_owned()).collect();
     let records = state
+        .shown()
         .store
         .messages_by_id(RELEASE_CHAT, &ids)
         .unwrap_or_default();
@@ -1147,7 +1162,7 @@ fn seed_message_actions(state: &mut AppState) {
             })
         })
         .collect();
-    state.saved.replace(saved);
+    state.shown_mut().saved.replace(saved);
 }
 
 pub fn forwarded_message(
@@ -2580,6 +2595,7 @@ mod tests {
             text: text.to_owned(),
         };
         let source = ForwardSource {
+            scope: crate::scope::ScopeKey::home(crate::scope::AccountId::PRIMARY),
             conversation_id: PRIORITY_CHAT.to_owned(),
             messages: vec![item("m1", "first"), item("m2", "second")],
         };

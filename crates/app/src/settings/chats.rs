@@ -13,10 +13,14 @@ const RECEIPTS_DETAIL: &str = "Let people know when you've seen their messages a
 
 pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
     let state = app.read(cx);
-    let muted_section = state.directory.section_settings.enabled(ChatSection::Muted);
-    let settings = state.account_chat_settings();
-    let markdown_mode = state.markdown_mode;
-    let actions_on_right_click = state.actions_on_right_click;
+    let muted_section = state
+        .shown()
+        .directory
+        .section_settings
+        .enabled(ChatSection::Muted);
+    let settings = state.shown().account_chat_settings();
+    let markdown_mode = state.shown().markdown_mode;
+    let actions_on_right_click = state.shown().actions_on_right_click;
     let (section_app, markdown_app, receipts_app, actions_app) =
         (app.clone(), app.clone(), app.clone(), app.clone());
     v_flex()

@@ -6,6 +6,7 @@ use teams_core::AdaptiveCard;
 use gpui_kit::App;
 
 use crate::card_inputs::{FieldHandle, InputField};
+use crate::scope::ScopeKey;
 
 const DIALOG_KEY: &str = "task-dialog";
 pub const DONE_HOLD: Duration = Duration::from_millis(1600);
@@ -48,6 +49,7 @@ pub enum Surface {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardScope {
+    pub key: ScopeKey,
     pub conversation_id: String,
     pub message_id: String,
     pub card_index: usize,
@@ -55,8 +57,14 @@ pub struct CardScope {
 }
 
 impl CardScope {
-    pub fn message(conversation_id: &str, message_id: &str, card_index: usize) -> Self {
+    pub fn message(
+        key: &ScopeKey,
+        conversation_id: &str,
+        message_id: &str,
+        card_index: usize,
+    ) -> Self {
         CardScope {
+            key: key.clone(),
             conversation_id: conversation_id.to_owned(),
             message_id: message_id.to_owned(),
             card_index,
@@ -271,6 +279,7 @@ pub fn short_reason(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scope::AccountId;
 
     #[test]
     fn done_clears_but_busy_and_failed_stay() {
@@ -373,7 +382,7 @@ mod tests {
 
     #[test]
     fn card_keys_differ_by_surface_and_index() {
-        let message = CardScope::message("c", "m", 2);
+        let message = CardScope::message(&ScopeKey::home(AccountId::PRIMARY), "c", "m", 2);
         assert_eq!(message.card_key(), "m-card-2");
         let dialog = CardScope {
             surface: Surface::Dialog,

@@ -8,7 +8,7 @@ use gpui_kit::*;
 use teams_core::is_notes_chat;
 
 use super::ConversationView;
-use crate::app_state::Selection;
+use crate::app_state::{Selection, Target};
 use crate::data::Directory;
 use crate::find_in_chat::FIND_IN_CHAT;
 use crate::theme;
@@ -29,7 +29,10 @@ const COUNT_GLYPH: f32 = 16.;
 impl ConversationView {
     fn header_chat_id(&self) -> Option<&str> {
         match &self.current.as_ref()?.selection {
-            Selection::Chat(chat_id) if !self.draft_active => Some(chat_id),
+            Selection {
+                target: Target::Chat(chat_id),
+                ..
+            } if !self.draft_active => Some(chat_id),
             _ => None,
         }
     }
@@ -49,15 +52,18 @@ impl ConversationView {
     }
 
     pub(super) fn channel_more_button(&self, cx: &App) -> Option<AnyElement> {
-        let Selection::Channel(channel_id) = &self.current.as_ref()?.selection else {
+        let Selection {
+            target: Target::Channel(channel_id),
+            ..
+        } = &self.current.as_ref()?.selection
+        else {
             return None;
         };
         if self.pinned || self.popped_out {
             return None;
         }
         let notifications = self
-            .app
-            .read(cx)
+            .scope(self.app.read(cx))
             .sidebar
             .teams
             .iter()
@@ -101,8 +107,8 @@ impl ConversationView {
         let chat_id = self
             .header_chat_id()
             .filter(|_| !self.popped_out && !self.pinned)?;
-        let target = ChatMenuTarget::for_chat(self.app.read(cx), chat_id)?;
-        let context = MenuContext::new(&self.app, cx);
+        let target = ChatMenuTarget::for_chat(self.scope(self.app.read(cx)), chat_id)?;
+        let context = MenuContext::new(&self.app, self.active_scope(cx), cx);
         let view = cx.entity().downgrade();
         let (open_details, close_details) = self.details_labels();
         let details_label = if self.channel_details_open {
@@ -175,13 +181,20 @@ fn overflow_items(
 }
 
 fn schedule_meeting_item(popup: PopupMenu, context: &MenuContext, chat_id: &str) -> PopupMenu {
-    let (state, chat_id) = (context.state.clone(), chat_id.to_owned());
+    let (state, scope, chat_id) = (
+        context.state.clone(),
+        context.scope.clone(),
+        chat_id.to_owned(),
+    );
     popup
         .item(
             PopupMenuItem::new(SCHEDULE_MEETING_LABEL)
                 .icon(menu_icon(IconName::Calendar))
                 .on_click(move |_, window, cx| {
-                    let invitees = chat_invitees(state.read(cx), &chat_id);
+                    let Some(owner) = state.read(cx).scope(&scope) else {
+                        return;
+                    };
+                    let invitees = chat_invitees(owner, &chat_id);
                     open_new_meeting_with(state.clone(), invitees, window, cx);
                 }),
         )

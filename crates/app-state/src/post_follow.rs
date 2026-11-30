@@ -5,6 +5,7 @@ use teams_core::PostFollowState;
 
 use crate::app_state::AppState;
 use crate::runtime;
+use crate::scope::{Scope, ScopeKey};
 
 pub const TURN_OFF_NOTIFICATIONS: &str = "Turn off notifications";
 pub const TURN_ON_NOTIFICATIONS: &str = "Turn on notifications";
@@ -53,25 +54,34 @@ pub fn follow_failure(followed: bool) -> &'static str {
     }
 }
 
-impl AppState {
+impl Scope {
     pub fn post_follow_state(&self, channel_id: &str, root_id: &str) -> Option<PostFollowState> {
         self.post_follows
             .states
             .get(&post_key(channel_id, root_id))
             .copied()
     }
+}
 
+impl AppState {
     pub fn request_post_follow_state(
         &mut self,
+        key: &ScopeKey,
         channel_id: &str,
         root_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let key = post_key(channel_id, root_id);
-        if !self.post_follows.requested.insert(key) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        if !scope
+            .post_follows
+            .requested
+            .insert(post_key(channel_id, root_id))
+        {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = scope.engine.clone() else {
             return;
         };
         let (channel, root) = (channel_id.to_owned(), root_id.to_owned());
@@ -82,23 +92,29 @@ impl AppState {
                 .post_follow_states(&requested_channel, &requested)
                 .await
         });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let outcome = receiver.await;
-            this.update(cx, |state, cx| match outcome {
-                Ok(Ok(states)) => {
-                    if let Some(follow_state) = states.get(&root) {
-                        state
-                            .post_follows
-                            .states
-                            .insert(post_key(&channel, &root), *follow_state);
-                        cx.notify();
+            this.update(cx, |state, cx| {
+                let Some(scope) = state.scope_mut(&key) else {
+                    return;
+                };
+                match outcome {
+                    Ok(Ok(states)) => {
+                        if let Some(follow_state) = states.get(&root) {
+                            scope
+                                .post_follows
+                                .states
+                                .insert(post_key(&channel, &root), *follow_state);
+                            cx.notify();
+                        }
                     }
-                }
-                _ => {
-                    state
-                        .post_follows
-                        .requested
-                        .remove(&post_key(&channel, &root));
+                    _ => {
+                        scope
+                            .post_follows
+                            .requested
+                            .remove(&post_key(&channel, &root));
+                    }
                 }
             })
             .ok();
@@ -108,28 +124,33 @@ impl AppState {
 
     pub fn set_post_followed(
         &mut self,
+        key: &ScopeKey,
         channel_id: &str,
         root_id: &str,
         followed: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+        let Some(engine_or_demo) = self.chat_action_engine(key, cx) else {
             return;
         };
-        let key = post_key(channel_id, root_id);
-        let previous = self.post_follows.states.get(&key).copied();
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let post = post_key(channel_id, root_id);
+        let previous = scope.post_follows.states.get(&post).copied();
         let next = if followed {
             PostFollowState::ExplicitFollow
         } else {
             PostFollowState::ExplicitUnfollow
         };
-        self.post_follows.states.insert(key.clone(), next);
+        scope.post_follows.states.insert(post.clone(), next);
         cx.notify();
         let Some(engine) = engine_or_demo else {
             self.raise_notice(follow_notice(followed).to_owned(), None, cx);
             return;
         };
         let (channel, root) = (channel_id.to_owned(), root_id.to_owned());
+        let key = key.clone();
         self.run_channel_action(
             follow_failure(followed),
             async move {
@@ -141,10 +162,12 @@ impl AppState {
                 Ok(())
             },
             move |state, cx| {
-                match previous {
-                    Some(previous) => state.post_follows.states.insert(key, previous),
-                    None => state.post_follows.states.remove(&key),
-                };
+                if let Some(scope) = state.scope_mut(&key) {
+                    match previous {
+                        Some(previous) => scope.post_follows.states.insert(post, previous),
+                        None => scope.post_follows.states.remove(&post),
+                    };
+                }
                 cx.notify();
             },
             Some(follow_notice(followed)),

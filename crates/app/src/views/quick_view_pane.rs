@@ -15,7 +15,7 @@ use super::widgets::icon;
 use crate::activity::{ActivityCenter, Entry, Kind};
 use store::Sidebar;
 
-use crate::app_state::{AppState, QuickView, selection_for, selection_title};
+use crate::app_state::{AppState, QuickView, target_for, target_title};
 use crate::format;
 use crate::local_previews::LocalPreview;
 use crate::theme;
@@ -42,7 +42,7 @@ pub struct QuickRow {
 }
 
 fn place_of(sidebar: &Sidebar, conversation_id: &str) -> Option<String> {
-    selection_for(sidebar, conversation_id).map(|selection| selection_title(sidebar, &selection))
+    target_for(sidebar, conversation_id).map(|target| target_title(sidebar, &target))
 }
 
 fn time_label(time: DateTime<Utc>, today: NaiveDate, offset: Zone) -> String {
@@ -173,12 +173,17 @@ impl QuickViewPane {
         match view {
             QuickView::Mentions => mention_rows(
                 self.activity.read(cx).feed().entries(),
-                &state.sidebar,
+                &state.shown().sidebar,
                 today,
                 offset,
             ),
-            QuickView::Drafts => draft_rows(&state.local_previews, &state.sidebar),
-            QuickView::Saved => saved_rows(state.saved.items(), &state.sidebar, today, offset),
+            QuickView::Drafts => draft_rows(&state.shown().local_previews, &state.shown().sidebar),
+            QuickView::Saved => saved_rows(
+                state.shown().saved.items(),
+                &state.shown().sidebar,
+                today,
+                offset,
+            ),
         }
     }
 
@@ -230,10 +235,13 @@ impl QuickViewPane {
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     let entry = item.clone();
-                    app.update(cx, |state, cx| state.set_saved(entry, false, cx));
+                    let scope_key = app.read(cx).shown.clone();
+                    app.update(cx, |state, cx| {
+                        state.set_saved(&scope_key, entry, false, cx)
+                    });
                 })
         });
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         h_flex()
             .id(ElementId::Name(format!("quick-row-{index}").into()))
             .group(group.clone())

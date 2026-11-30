@@ -2,17 +2,17 @@ use std::collections::HashMap;
 
 use store::Store;
 
-use crate::app_state::AppState;
+use crate::scope::Scope;
 
-pub fn local_names(state: &AppState) -> HashMap<String, String> {
+pub fn local_names(scope: &Scope) -> HashMap<String, String> {
     let mut names: HashMap<String, String> = HashMap::new();
-    let known_people = state
+    let known_people = scope
         .directory
         .me
         .iter()
         .map(|me| (me.user_id.clone(), me.display_name.clone()))
         .chain(
-            state
+            scope
                 .sidebar
                 .chats
                 .iter()
@@ -25,15 +25,15 @@ pub fn local_names(state: &AppState) -> HashMap<String, String> {
     names
 }
 
-pub fn resolve_names(state: &AppState, user_ids: &[String]) -> HashMap<String, String> {
-    let mut names = local_names(state);
+pub fn resolve_names(scope: &Scope, user_ids: &[String]) -> HashMap<String, String> {
+    let mut names = local_names(scope);
     names.retain(|user_id, _| user_ids.contains(user_id));
     let missing: Vec<String> = user_ids
         .iter()
         .filter(|user_id| !names.contains_key(*user_id))
         .cloned()
         .collect();
-    names.extend(stored_names(&state.store, &missing));
+    names.extend(stored_names(&scope.store, &missing));
     names
 }
 

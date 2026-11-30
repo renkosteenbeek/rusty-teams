@@ -274,9 +274,13 @@ impl Composer {
     ) {
         let scheduled = self.scheduling.take();
         if self.conversation_id.as_deref() != Some(conversation_id) {
-            self.app.read(cx).store.delete_draft(conversation_id).ok();
-            self.app
-                .update(cx, |state, cx| state.refresh_local_previews(cx));
+            self.scope(self.app.read(cx))
+                .store
+                .delete_draft(conversation_id)
+                .ok();
+            self.app.update(cx, |state, cx| {
+                state.refresh_local_previews(&self.scope_key, cx)
+            });
             return;
         }
         if scheduled.as_deref() != Some(self.compose(cx).html().as_str()) {

@@ -18,12 +18,13 @@ fn earlier_records(
 ) -> Vec<MessageRecord> {
     let conversation_id = record.conversation_id.as_str();
     let mut earlier = match selection {
-        Some(Selection::Channel(_)) => {
+        Some(selection) if selection.is_channel() => {
             let root_id = record
                 .reply_to_id
                 .clone()
                 .unwrap_or_else(|| record.message_id.clone());
             let mut thread = state
+                .shown()
                 .store
                 .thread_messages(conversation_id, &root_id)
                 .unwrap_or_default();
@@ -31,6 +32,7 @@ fn earlier_records(
             thread
         }
         _ => state
+            .shown()
             .store
             .messages(conversation_id, Some(record.created_at), THREAD_LIMIT)
             .unwrap_or_default(),
@@ -42,6 +44,7 @@ fn earlier_records(
 
 pub fn message_line(state: &AppState, conversation_id: &str, message_id: &str) -> Option<String> {
     let record = state
+        .shown()
         .store
         .messages_by_id(conversation_id, &[message_id.to_owned()])
         .ok()?
@@ -55,12 +58,13 @@ pub fn message_line(state: &AppState, conversation_id: &str, message_id: &str) -
 
 pub fn build(state: &AppState, conversation_id: &str, message_id: &str) -> Option<MessageContext> {
     let record = state
+        .shown()
         .store
         .messages_by_id(conversation_id, &[message_id.to_owned()])
         .ok()?
         .remove(message_id)
         .filter(|record| !record.deleted)?;
-    let names = local_names(state);
+    let names = local_names(state.shown());
     let sender_of = |entry: &MessageRecord| {
         entry
             .sender_name
@@ -74,10 +78,10 @@ pub fn build(state: &AppState, conversation_id: &str, message_id: &str) -> Optio
             })
             .unwrap_or_else(|| UNKNOWN_SENDER.to_owned())
     };
-    let selection = selection_for(&state.sidebar, conversation_id);
+    let selection = selection_for(state.shown(), conversation_id);
     let chat = selection
         .as_ref()
-        .map(|selection| selection_title(&state.sidebar, selection))
+        .map(|selection| selection_title(&state.shown().sidebar, selection))
         .unwrap_or_else(|| "Chat".to_owned());
     let thread = earlier_records(state, selection.as_ref(), &record)
         .iter()
@@ -120,7 +124,7 @@ pub fn preview_prompt(
 
 /// Newest non-deleted messages of a chat, oldest-first, capped at [`THREAD_LIMIT`].
 pub fn recent_thread(state: &AppState, conversation_id: &str) -> Vec<ThreadMessage> {
-    let names = local_names(state);
+    let names = local_names(state.shown());
     let sender_of = |entry: &MessageRecord| {
         entry
             .sender_name
@@ -135,6 +139,7 @@ pub fn recent_thread(state: &AppState, conversation_id: &str) -> Vec<ThreadMessa
             .unwrap_or_else(|| UNKNOWN_SENDER.to_owned())
     };
     let mut records = state
+        .shown()
         .store
         .messages(conversation_id, None, THREAD_LIMIT)
         .unwrap_or_default();
@@ -156,9 +161,9 @@ pub fn recent_thread(state: &AppState, conversation_id: &str) -> Vec<ThreadMessa
 }
 
 pub fn chat_title(state: &AppState, conversation_id: &str) -> String {
-    selection_for(&state.sidebar, conversation_id)
+    selection_for(state.shown(), conversation_id)
         .as_ref()
-        .map(|selection| selection_title(&state.sidebar, selection))
+        .map(|selection| selection_title(&state.shown().sidebar, selection))
         .unwrap_or_else(|| "Chat".to_owned())
 }
 
@@ -178,6 +183,7 @@ pub fn ask_prompt(chat: &str, thread: &[ThreadMessage], question: &str) -> Strin
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
@@ -206,8 +212,12 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
         store.upsert_messages(records).unwrap();
-        let mut state = AppState::new(store, settings, Mode::default());
-        state.sidebar.chats.push(ChatRecord {
+        let mut state = AppState::new(
+            Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+            settings,
+            Mode::default(),
+        );
+        state.shown_mut().sidebar.chats.push(ChatRecord {
             id: "19:chat".to_owned(),
             kind: "chat".to_owned(),
             title: "Ops".to_owned(),
@@ -262,8 +272,8 @@ mod tests {
             message("reply-2", Some("root"), 4, "Di"),
         ];
         let mut state = state_with(&records);
-        state.sidebar.chats.clear();
-        state.sidebar.teams.push(store::SidebarTeam {
+        state.shown_mut().sidebar.chats.clear();
+        state.shown_mut().sidebar.teams.push(store::SidebarTeam {
             rights: Default::default(),
             team: store::TeamRecord {
                 id: "team".to_owned(),

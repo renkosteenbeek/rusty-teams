@@ -59,7 +59,8 @@ impl AppState {
         let held_name = held.model.peer_name.clone();
         self.held_call = Some(held);
         if let Some(user_id) = target.user_id.clone() {
-            self.request_avatars(vec![user_id], cx);
+            let shown = self.shown.clone();
+            self.request_avatars(&shown, vec![user_id], cx);
         }
         let model = CallModel::people(&target.name, std::slice::from_ref(&callee));
         self.begin_call(handle, model, Some(target.chat_id), cx);
@@ -178,6 +179,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -206,7 +208,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         let (held_handle, held_control) = call_channel();
         let (consult_handle, consult_control) = call_channel();
         cx.update(|cx| {
@@ -255,7 +265,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         let (held_handle, mut held_control) = call_channel();
         let (consult_handle, _consult_control) = call_channel();
         let target = TransferCandidate {

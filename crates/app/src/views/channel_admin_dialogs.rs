@@ -140,7 +140,7 @@ pub fn open_edit_channel_dialog(
 ) {
     let (channel_name, team_name) = {
         let app = state.read(cx);
-        let channel_name = app.channel_name(channel_id).unwrap_or_default();
+        let channel_name = app.shown().channel_name(channel_id).unwrap_or_default();
         let team_name = app
             .channel_team_id(channel_id)
             .and_then(|team_id| app.team_name(&team_id))
@@ -191,7 +191,7 @@ pub fn confirm_delete_channel(
     let (channel_name, private) = {
         let app = state.read(cx);
         (
-            app.channel_name(channel_id).unwrap_or_default(),
+            app.shown().channel_name(channel_id).unwrap_or_default(),
             app.channel_is_private(channel_id),
         )
     };

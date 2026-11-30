@@ -83,7 +83,8 @@ pub fn channel_admin(rights: TeamRights, kind: ChannelKind) -> ChannelAdmin {
 
 impl AppState {
     pub fn team_rights(&self, team_id: &str) -> TeamRights {
-        self.sidebar
+        self.shown()
+            .sidebar
             .teams
             .iter()
             .find(|team| team.team.id == team_id)
@@ -92,7 +93,8 @@ impl AppState {
     }
 
     pub fn team_name(&self, team_id: &str) -> Option<String> {
-        self.sidebar
+        self.shown()
+            .sidebar
             .teams
             .iter()
             .find(|team| team.team.id == team_id)
@@ -100,7 +102,7 @@ impl AppState {
     }
 
     pub fn channel_admin(&self, channel_id: &str) -> ChannelAdmin {
-        let Some((team, channel)) = self.sidebar.teams.iter().find_map(|team| {
+        let Some((team, channel)) = self.shown().sidebar.teams.iter().find_map(|team| {
             team.channels
                 .iter()
                 .find(|channel| channel.id == channel_id)
@@ -109,6 +111,7 @@ impl AppState {
             return ChannelAdmin::default();
         };
         let general = self
+            .shown()
             .store
             .team_thread_id(&team.team.id)
             .ok()
@@ -119,7 +122,8 @@ impl AppState {
     }
 
     pub fn channel_is_private(&self, channel_id: &str) -> bool {
-        self.sidebar
+        self.shown()
+            .sidebar
             .teams
             .iter()
             .flat_map(|team| &team.channels)
@@ -134,7 +138,7 @@ impl AppState {
         channel_id: &str,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.shown().engine.clone() else {
             return Task::ready(None);
         };
         let channel_id = channel_id.to_owned();
@@ -150,7 +154,8 @@ impl AppState {
         description: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(Some(engine)) = self.chat_action_engine(cx) else {
+        let shown = self.shown.clone();
+        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
             return;
         };
         let (channel_id, name, description) = (
@@ -172,13 +177,14 @@ impl AppState {
     }
 
     pub fn delete_channel(&mut self, channel_id: &str, cx: &mut Context<Self>) {
-        let Some(Some(engine)) = self.chat_action_engine(cx) else {
+        let shown = self.shown.clone();
+        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
             return;
         };
-        let channel_name = self.channel_name(channel_id).unwrap_or_default();
+        let channel_name = self.shown().channel_name(channel_id).unwrap_or_default();
         let general_id = self
             .channel_team_id(channel_id)
-            .and_then(|team_id| self.store.team_thread_id(&team_id).ok().flatten());
+            .and_then(|team_id| self.shown().store.team_thread_id(&team_id).ok().flatten());
         let owned_id = channel_id.to_owned();
         let receiver = crate::runtime::spawn(async move { engine.delete_channel(&owned_id).await });
         let channel_id = channel_id.to_owned();
@@ -189,10 +195,11 @@ impl AppState {
                     state.raise_notice(delete_channel_failure(&channel_name), None, cx);
                     return;
                 }
-                if state.selection == Some(Selection::Channel(channel_id.clone()))
+                if state.selection.as_ref()
+                    == Some(&Selection::channel(shown.clone(), channel_id.clone()))
                     && let Some(general_id) = general_id
                 {
-                    state.select(Selection::Channel(general_id), cx);
+                    state.select(Selection::channel(shown, general_id), cx);
                 }
                 state.raise_notice(channel_deleted_notice(&channel_name), None, cx);
             })
@@ -209,7 +216,8 @@ impl AppState {
         privacy: ChannelPrivacy,
         cx: &mut Context<Self>,
     ) {
-        let Some(Some(engine)) = self.chat_action_engine(cx) else {
+        let shown = self.shown.clone();
+        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
             return;
         };
         let (team_id, name, description) =

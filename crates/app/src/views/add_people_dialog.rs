@@ -11,6 +11,7 @@ use store::MemberRecord;
 use super::new_chat::{NewChatDraft, Pick};
 use crate::app_state::AppState;
 use crate::i18n::tr;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const DIALOG_WIDTH: f32 = 480.;
@@ -66,6 +67,7 @@ fn member_of(pick: &Pick) -> MemberRecord {
 
 struct AddPeopleForm {
     app: Entity<AppState>,
+    scope: ScopeKey,
     chat_id: String,
     one_on_one: bool,
     people: Entity<NewChatDraft>,
@@ -77,6 +79,7 @@ struct AddPeopleForm {
 impl AddPeopleForm {
     fn new(
         app: Entity<AppState>,
+        scope: ScopeKey,
         chat_id: String,
         one_on_one: bool,
         window: &mut Window,
@@ -84,10 +87,8 @@ impl AddPeopleForm {
     ) -> Self {
         let members: Vec<String> = app
             .read(cx)
-            .sidebar
-            .chats
-            .iter()
-            .find(|chat| chat.id == chat_id)
+            .scope(&scope)
+            .and_then(|owner| owner.sidebar.chats.iter().find(|chat| chat.id == chat_id))
             .map(|chat| {
                 chat.members
                     .iter()
@@ -117,6 +118,7 @@ impl AddPeopleForm {
         ];
         AddPeopleForm {
             app,
+            scope,
             chat_id,
             one_on_one,
             people,
@@ -144,15 +146,15 @@ impl AddPeopleForm {
             return;
         }
         let picks = self.people.read(cx).chips().to_vec();
-        let chat_id = self.chat_id.clone();
+        let (scope, chat_id) = (self.scope.clone(), self.chat_id.clone());
         if self.one_on_one {
             self.app.update(cx, |state, cx| {
-                let my_user_id = state.directory.me.as_ref().map(|me| me.user_id.clone());
-                let members = state
-                    .sidebar
-                    .chats
-                    .iter()
-                    .find(|chat| chat.id == chat_id)
+                let owner = state.scope(&scope);
+                let my_user_id = owner
+                    .and_then(|owner| owner.directory.me.as_ref())
+                    .map(|me| me.user_id.clone());
+                let members = owner
+                    .and_then(|owner| owner.sidebar.chats.iter().find(|chat| chat.id == chat_id))
                     .map(|chat| chat.members.clone())
                     .unwrap_or_default();
                 let people = group_chat_people(&members, my_user_id.as_deref(), &picks);
@@ -162,7 +164,7 @@ impl AddPeopleForm {
             let share = self.share(cx).unwrap_or_default();
             let people = picks.iter().map(member_of).collect();
             self.app.update(cx, |state, cx| {
-                state.add_chat_members(&chat_id, people, share, cx)
+                state.add_chat_members(&scope, &chat_id, people, share, cx)
             });
         }
         window.close_dialog(cx);
@@ -229,13 +231,14 @@ impl Render for AddPeopleForm {
 
 pub fn open_add_people(
     app: &Entity<AppState>,
+    scope: &ScopeKey,
     chat_id: &str,
     one_on_one: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (app, chat_id) = (app.clone(), chat_id.to_owned());
-    let form = cx.new(|cx| AddPeopleForm::new(app, chat_id, one_on_one, window, cx));
+    let (app, scope, chat_id) = (app.clone(), scope.clone(), chat_id.to_owned());
+    let form = cx.new(|cx| AddPeopleForm::new(app, scope, chat_id, one_on_one, window, cx));
     let people = form.read(cx).people.clone();
     window.open_dialog(cx, move |dialog: Dialog, _, cx| {
         let submit_form = form.clone();

@@ -5,24 +5,26 @@ use super::ConversationView;
 use crate::notice::short_error;
 use crate::restorable_deletes::RESTORE_FAILED_NOTICE;
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 impl ConversationView {
     pub(super) fn delete(&mut self, message_id: &str, cx: &mut Context<Self>) {
         let Some(record) = self.own_record(message_id, cx) else {
             return;
         };
+        let scope_key = self.active_scope(cx);
         let state = self.app.read(cx);
-        let (mode, engine) = (state.mode, state.engine.clone());
+        let (mode, engine) = (state.mode, state.engine_for(&scope_key));
         if mode.demo {
-            self.remember_delete(&record, cx);
-            self.store_deleted(record, true, cx);
+            self.remember_delete(&scope_key, &record, cx);
+            self.store_deleted(&scope_key, record, true, cx);
             return;
         }
         let Some(engine) = engine.filter(|_| !mode.read_only) else {
             self.show_notice("Read-only mode: message not deleted", cx);
             return;
         };
-        self.remember_delete(&record, cx);
+        self.remember_delete(&scope_key, &record, cx);
         let (conversation_id, message_id) = (record.conversation_id, record.message_id);
         let (failed_conversation, failed_message) = (conversation_id.clone(), message_id.clone());
         let receiver = runtime::spawn(async move {
@@ -38,9 +40,11 @@ impl ConversationView {
             };
             this.update(cx, |this, cx| {
                 this.app.update(cx, |state, _| {
-                    state
-                        .restorable_deletes
-                        .forget(&failed_conversation, &failed_message)
+                    if let Some(scope) = state.scope_mut(&scope_key) {
+                        scope
+                            .restorable_deletes
+                            .forget(&failed_conversation, &failed_message);
+                    }
                 });
                 this.show_notice(&format!("Delete failed: {error}"), cx);
             })
@@ -53,21 +57,24 @@ impl ConversationView {
         let Some(record) = self.deleted_own_record(message_id, cx) else {
             return;
         };
+        let scope_key = self.active_scope(cx);
         let state = self.app.read(cx);
-        let (mode, engine) = (state.mode, state.engine.clone());
+        let (mode, engine) = (state.mode, state.engine_for(&scope_key));
         if mode.read_only && !mode.demo {
             return;
         }
         let forgotten = self.app.update(cx, |state, _| {
-            state
-                .restorable_deletes
-                .forget(&record.conversation_id, &record.message_id)
+            state.scope_mut(&scope_key).is_some_and(|scope| {
+                scope
+                    .restorable_deletes
+                    .forget(&record.conversation_id, &record.message_id)
+            })
         });
         if !forgotten {
             return;
         }
         let engine = engine.filter(|_| !mode.demo);
-        self.store_deleted(record.clone(), false, cx);
+        self.store_deleted(&scope_key, record.clone(), false, cx);
         let Some(engine) = engine else {
             return;
         };
@@ -83,8 +90,8 @@ impl ConversationView {
                 return;
             }
             this.update(cx, |this, cx| {
-                this.remember_delete(&record, cx);
-                this.store_deleted(record, true, cx);
+                this.remember_delete(&scope_key, &record, cx);
+                this.store_deleted(&scope_key, record, true, cx);
                 this.show_notice(RESTORE_FAILED_NOTICE, cx);
             })
             .ok();
@@ -92,29 +99,39 @@ impl ConversationView {
         .detach();
     }
 
-    fn remember_delete(&mut self, record: &MessageRecord, cx: &mut Context<Self>) {
+    fn remember_delete(
+        &mut self,
+        scope_key: &ScopeKey,
+        record: &MessageRecord,
+        cx: &mut Context<Self>,
+    ) {
         self.app.update(cx, |state, _| {
-            state
-                .restorable_deletes
-                .remember(&record.conversation_id, &record.message_id)
+            if let Some(scope) = state.scope_mut(scope_key) {
+                scope
+                    .restorable_deletes
+                    .remember(&record.conversation_id, &record.message_id);
+            }
         });
     }
 
-    fn store_deleted(&mut self, mut record: MessageRecord, deleted: bool, cx: &mut Context<Self>) {
+    fn store_deleted(
+        &mut self,
+        scope_key: &ScopeKey,
+        mut record: MessageRecord,
+        deleted: bool,
+        cx: &mut Context<Self>,
+    ) {
         record.deleted = deleted;
-        let _ = self
-            .app
-            .read(cx)
-            .store
-            .upsert_messages(std::slice::from_ref(&record));
+        if let Some(store) = self.app.read(cx).store_for(scope_key) {
+            let _ = store.upsert_messages(std::slice::from_ref(&record));
+        }
         self.rebuild(false, cx);
     }
 
     fn deleted_own_record(&self, message_id: &str, cx: &App) -> Option<MessageRecord> {
         let conversation_id = self.conversation_id()?;
         let my_user_id = self.row_context(cx).my_user_id?;
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .store
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
             .ok()?

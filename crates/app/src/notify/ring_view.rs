@@ -77,7 +77,7 @@ pub(super) fn answer_button(
 
 fn caller_avatar(state: &AppState, entry: &RingEntry) -> AnyElement {
     let avatar = person_avatar(
-        &state.directory,
+        &state.shown().directory,
         entry.caller_user_id().as_deref(),
         entry.caller_name(),
         RING_AVATAR,

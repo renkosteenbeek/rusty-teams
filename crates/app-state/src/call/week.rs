@@ -230,7 +230,7 @@ impl AppState {
             return;
         }
         // Grid load needs only the signed-in session, never the calling engine.
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.primary().engine.clone() else {
             self.calendar_week.pending = true;
             return;
         };
@@ -593,6 +593,7 @@ fn demo_week(monday: NaiveDate, offset: FixedOffset) -> Vec<CalendarEvent> {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
 
     use chatsvc::{CalendarEvent, CalendarSource};
@@ -620,7 +621,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);
@@ -636,7 +645,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 let guest = "11111111-2222-3333-4444-555555555555";
@@ -659,7 +676,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);
@@ -680,7 +705,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);
@@ -703,7 +736,15 @@ mod tests {
             demo: true,
             ..Mode::default()
         };
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, mode)));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                    settings,
+                    mode,
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.open_calendar(cx);

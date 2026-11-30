@@ -70,11 +70,10 @@ impl Scope {
     }
 
     fn contains(self, candidate: &Candidate) -> bool {
-        use crate::app_state::Selection;
-        matches!(
-            (self, &candidate.selection),
-            (Scope::Chats, Selection::Chat(_)) | (Scope::Channels, Selection::Channel(_))
-        )
+        match self {
+            Scope::Chats => candidate.selection.is_chat(),
+            Scope::Channels => candidate.selection.is_channel(),
+        }
     }
 }
 
@@ -435,6 +434,7 @@ fn masked_token(token: &str) -> String {
 
 fn chat_kind_label(state: &AppState, conversation_id: &str) -> Option<&'static str> {
     let chat = state
+        .shown()
         .sidebar
         .chats
         .iter()
@@ -795,7 +795,7 @@ impl McpView {
                     .cursor_pointer()
                     .hover(|row| row.bg(theme::popup_hover()))
                     .child(candidate_avatar(
-                        &state.directory,
+                        &state.shown().directory,
                         &candidate.avatar,
                         20.,
                         theme::popup(),

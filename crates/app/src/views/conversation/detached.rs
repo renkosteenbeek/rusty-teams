@@ -29,8 +29,7 @@ impl ConversationView {
         cx: &App,
     ) -> JumpPlan {
         let oldest_loaded = self
-            .app
-            .read(cx)
+            .scope(self.app.read(cx))
             .store
             .sync_state(chat_id)
             .ok()
@@ -50,7 +49,7 @@ impl ConversationView {
         message_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
             return;
         };
         let Some(current) = self.current.as_mut() else {
@@ -145,7 +144,7 @@ impl ConversationView {
         direction: WindowDirection,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
             return;
         };
         let Some(chat_id) = self.chat_id() else {
@@ -250,8 +249,7 @@ impl ConversationView {
         else {
             return false;
         };
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .store
             .messages(chat_id, None, 1)
             .ok()

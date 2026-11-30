@@ -28,8 +28,9 @@ use super::report::{
 };
 use super::ring::{MissedCall, RingOutcome};
 use super::target::{is_echo_chat, is_organizer, plan_for_chat};
-use crate::app_state::{AppEvent, AppState, Selection, chat_title, selection_for};
+use crate::app_state::{AppEvent, AppState, chat_title, selection_for};
 use crate::notice::NoticeAction;
+use crate::scope::{Scope, ScopeKey};
 
 const LOBBY_TONE_THROTTLE: Duration = Duration::from_secs(30);
 const TIMER_REFRESH: Duration = Duration::from_millis(500);
@@ -164,6 +165,7 @@ impl AppState {
             return;
         }
         let chat = self
+            .shown()
             .sidebar
             .chats
             .iter()
@@ -173,11 +175,12 @@ impl AppState {
             return;
         }
         let chat = self
+            .shown()
             .sidebar
             .chats
             .iter()
             .find(|chat| chat.id == conversation_id);
-        let plan = chat.and_then(|chat| plan_for_chat(chat, self.directory.me.as_ref()));
+        let plan = chat.and_then(|chat| plan_for_chat(chat, self.shown().directory.me.as_ref()));
         let Some(plan) = plan else {
             self.raise_notice(NOT_CALLABLE_NOTICE.to_owned(), None, cx);
             return;
@@ -203,7 +206,8 @@ impl AppState {
             .iter()
             .filter_map(|(mri, _)| mri.strip_prefix(ORGID_PREFIX).map(str::to_owned))
             .collect();
-        self.request_avatars(user_ids, cx);
+        let shown = self.shown.clone();
+        self.request_avatars(&shown, user_ids, cx);
         let model = CallModel::people(&plan.title, &plan.callees);
         self.begin_call(handle, model, Some(conversation_id.to_owned()), cx);
         if with_video && self.mode.demo {
@@ -216,7 +220,7 @@ impl AppState {
             self.show_call(true, cx);
             return;
         }
-        let Some(meeting) = self.running_meeting(conversation_id).cloned() else {
+        let Some(meeting) = self.shown().running_meeting(conversation_id).cloned() else {
             self.raise_notice(MEETING_UNAVAILABLE_NOTICE.to_owned(), None, cx);
             return;
         };
@@ -233,11 +237,11 @@ impl AppState {
             lobby: conversation_id == DEMO_LOBBY_MEETING,
             organizer: conversation_id != DEMO_LOBBY_MEETING,
         };
-        let title = selection_for(&self.sidebar, conversation_id)
-            .map(|selection| crate::app_state::selection_title(&self.sidebar, &selection))
+        let title = selection_for(self.shown(), conversation_id)
+            .map(|selection| crate::app_state::selection_title(&self.shown().sidebar, &selection))
             .unwrap_or_else(|| "Meeting".to_owned());
         let join = MeetingJoin {
-            organizer: is_organizer(&meeting, self.directory.me.as_ref()),
+            organizer: is_organizer(&meeting, self.shown().directory.me.as_ref()),
             conversation_id: Some(conversation_id.to_owned()),
             target,
             title,
@@ -351,11 +355,11 @@ impl AppState {
 
     fn start_call_report(&self) -> Option<SharedRecorder> {
         let call = self.call.as_ref().filter(|_| self.call_report_enabled)?;
-        let me = self.directory.me.as_ref();
+        let me = self.shown().directory.me.as_ref();
         let own = OwnIdentity {
             mri: me.map_or_else(String::new, |me| format!("{ORGID_PREFIX}{}", me.user_id)),
             display_name: me.map_or_else(String::new, |me| me.display_name.clone()),
-            email: self.own_email.clone(),
+            email: self.shown().own_email.clone(),
         };
         let mut people: Vec<(String, String)> = call
             .model
@@ -496,7 +500,7 @@ impl AppState {
             .filter_map(user_id)
             .collect();
         if !missing.is_empty() {
-            let names = crate::people::resolve_names(self, &missing);
+            let names = crate::people::resolve_names(self.shown(), &missing);
             for entry in entries
                 .iter_mut()
                 .filter(|entry| entry.display_name.is_empty())
@@ -866,10 +870,11 @@ impl AppState {
         else {
             return 0;
         };
-        let counted = self.directory.unread_counts.get(thread).copied();
+        let counted = self.shown().directory.unread_counts.get(thread).copied();
         counted.unwrap_or_else(|| {
             u32::from(
-                self.sidebar
+                self.shown()
+                    .sidebar
                     .chats
                     .iter()
                     .any(|chat| chat.id == thread && chat.unread),
@@ -1222,7 +1227,8 @@ impl AppState {
             .map(str::to_owned);
         self.rings.push(ring, demo, Instant::now());
         if let Some(user_id) = caller_user_id {
-            self.request_avatars(vec![user_id], cx);
+            let shown = self.shown.clone();
+            self.request_avatars(&shown, vec![user_id], cx);
         }
         cx.emit(AppEvent::Ring);
         cx.notify();
@@ -1344,7 +1350,7 @@ impl AppState {
         let conversation_id = self.conversation_of_ring(&entry.ring);
         let title = conversation_id
             .as_deref()
-            .and_then(|id| self.sidebar.chats.iter().find(|chat| chat.id == id))
+            .and_then(|id| self.shown().sidebar.chats.iter().find(|chat| chat.id == id))
             .filter(|_| entry.ring.is_group)
             .map(chat_title)
             .unwrap_or_else(|| entry.caller_name().to_owned());
@@ -1386,11 +1392,13 @@ impl AppState {
     }
 
     pub fn conversation_of_missed_call(&self, missed: &MissedCall) -> Option<String> {
-        if let Some(thread_id) = missed
-            .thread_id
-            .as_ref()
-            .filter(|id| self.sidebar.chats.iter().any(|chat| &chat.id == *id))
-        {
+        if let Some(thread_id) = missed.thread_id.as_ref().filter(|id| {
+            self.shown()
+                .sidebar
+                .chats
+                .iter()
+                .any(|chat| &chat.id == *id)
+        }) {
             return Some(thread_id.clone());
         }
         self.one_on_one_chat_with_mri(&missed.caller_mri)
@@ -1409,16 +1417,27 @@ impl AppState {
     }
 }
 
-impl AppState {
+impl Scope {
     pub fn running_meeting(&self, conversation_id: &str) -> Option<&LiveMeeting> {
         self.live_meetings
             .get(conversation_id)
             .filter(|meeting| meeting.is_running(now_unix()) && meeting.target().is_some())
     }
 
+    pub fn watches_live_meeting(&self, conversation_id: &str) -> bool {
+        let meeting_chat =
+            self.sidebar.chats.iter().any(|chat| {
+                chat.id == conversation_id && chat.kind.eq_ignore_ascii_case(MEETING_KIND)
+            });
+        meeting_chat
+            || selection_for(self, conversation_id).is_some_and(|selection| selection.is_channel())
+    }
+}
+
+impl AppState {
     pub fn demo_live_meetings(&mut self) {
         for conversation_id in ["demo-chat-meeting-standup", DEMO_LOBBY_MEETING] {
-            self.live_meetings.insert(
+            self.shown_mut().live_meetings.insert(
                 conversation_id.to_owned(),
                 LiveMeeting {
                     thread_id: conversation_id.to_owned(),
@@ -1433,42 +1452,47 @@ impl AppState {
         }
     }
 
-    pub fn watches_live_meeting(&self, conversation_id: &str) -> bool {
-        let meeting_chat =
-            self.sidebar.chats.iter().any(|chat| {
-                chat.id == conversation_id && chat.kind.eq_ignore_ascii_case(MEETING_KIND)
-            });
-        meeting_chat
-            || matches!(
-                selection_for(&self.sidebar, conversation_id),
-                Some(Selection::Channel(_))
-            )
-    }
-
-    pub fn refresh_live_meeting(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        if self.watches_live_meeting(conversation_id) {
-            self.fetch_live_meeting(conversation_id, cx);
+    pub fn refresh_live_meeting(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .scope(key)
+            .is_some_and(|scope| scope.watches_live_meeting(conversation_id))
+        {
+            self.fetch_live_meeting(key, conversation_id, cx);
         }
     }
 
-    pub fn fetch_live_meeting(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
+    pub fn fetch_live_meeting(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.mode.demo {
             return;
         }
         let Some(launcher) = self.call_launcher.clone() else {
             return;
         };
-        if !self.live_refreshing.insert(conversation_id.to_owned()) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        if !scope.live_refreshing.insert(conversation_id.to_owned()) {
             return;
         }
         let thread_id = conversation_id.to_owned();
         let receiver =
             crate::runtime::spawn(async move { launcher.live_meeting(&thread_id).await });
         let conversation_id = conversation_id.to_owned();
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             let meeting = receiver.await.ok().flatten();
             this.update(cx, |state, cx| {
-                state.apply_live_meeting(conversation_id, meeting, cx)
+                state.apply_live_meeting(&key, conversation_id, meeting, cx)
             })
             .ok();
         })
@@ -1477,18 +1501,23 @@ impl AppState {
 
     pub fn apply_live_meeting(
         &mut self,
+        key: &ScopeKey,
         conversation_id: String,
         meeting: Option<LiveMeeting>,
         cx: &mut Context<Self>,
     ) {
-        self.live_refreshing.remove(&conversation_id);
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        scope.live_refreshing.remove(&conversation_id);
         let changed = match meeting {
             Some(meeting) => {
-                self.live_meetings
+                scope
+                    .live_meetings
                     .insert(conversation_id.clone(), meeting.clone())
                     != Some(meeting)
             }
-            None => self.live_meetings.remove(&conversation_id).is_some(),
+            None => scope.live_meetings.remove(&conversation_id).is_some(),
         };
         if changed {
             cx.emit(AppEvent::LiveMeeting);
@@ -1496,13 +1525,19 @@ impl AppState {
         }
     }
 
-    pub fn on_thread_changed(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
-        self.refresh_live_meeting(conversation_id, cx);
+    pub fn on_thread_changed(
+        &mut self,
+        key: &ScopeKey,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_live_meeting(key, conversation_id, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1534,7 +1569,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         let (handle, _control) = call_channel();
         cx.update(|cx| {
             app.update(cx, |state, _| {
@@ -1558,7 +1601,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         let (handle, control) = call_channel();
         let conversation_id = conversation_id.map(str::to_owned);
         cx.update(|cx| {
@@ -1662,7 +1713,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_computer_sound_switch_is_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
-        let store = cx.update(|cx| app.read(cx).store.clone());
+        let store = cx.update(|cx| app.read(cx).shown().store.clone());
         let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert!(!cx.update(|cx| app.read(cx).call_share_sound));
         cx.update(|cx| app.update(cx, |state, cx| state.set_call_share_sound(true, cx)));
@@ -1671,12 +1722,32 @@ mod tests {
             Some(CallCommand::SetShareSound(true))
         );
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert!(cx.update(|cx| reopened.read(cx).call_share_sound));
         cx.update(|cx| app.update(cx, |state, cx| state.set_call_share_sound(false, cx)));
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert!(!cx.update(|cx| reopened.read(cx).call_share_sound));
     }
@@ -1684,7 +1755,7 @@ mod tests {
     #[gpui_kit::test]
     fn in_call_device_picks_are_saved_including_system_default(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
-        let store = cx.update(|cx| app.read(cx).store.clone());
+        let store = cx.update(|cx| app.read(cx).shown().store.clone());
         let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert_eq!(load_input(&settings), DeviceChoice::SystemDefault);
         cx.update(|cx| {
@@ -1714,7 +1785,17 @@ mod tests {
         });
         assert_eq!(load_input(&settings), DeviceChoice::SystemDefault);
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_output.clone()),
@@ -1729,8 +1810,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app =
-            cx.update(|cx| cx.new(|_| AppState::new(store, settings.clone(), Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.select_call_input(DeviceChoice::Device("unplugged-mic".into()), cx);
@@ -1767,7 +1855,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_camera_pick_is_remembered_and_the_next_call_starts_with_it(cx: &mut TestAppContext) {
         let (app, _control) = app_with_commands(cx, live_meeting(false), None);
-        let store = cx.update(|cx| app.read(cx).store.clone());
+        let store = cx.update(|cx| app.read(cx).shown().store.clone());
         let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert_eq!(load_camera(&settings), DeviceChoice::SystemDefault);
         cx.update(|cx| {
@@ -1777,7 +1865,17 @@ mod tests {
         });
         assert_eq!(load_camera(&settings), DeviceChoice::Device("cam-2".into()));
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_camera.clone()),
@@ -1794,7 +1892,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_camera_effects_are_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
-        let store = cx.update(|cx| app.read(cx).store.clone());
+        let store = cx.update(|cx| app.read(cx).shown().store.clone());
         let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert_eq!(load_camera_effects(&settings), CameraEffects::default());
         let effects = CameraEffects {
@@ -1811,7 +1909,17 @@ mod tests {
         );
         assert_eq!(load_camera_effects(&settings), effects);
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert_eq!(cx.update(|cx| reopened.read(cx).call_effects), effects);
     }
@@ -1819,7 +1927,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_video_quality_is_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
-        let store = cx.update(|cx| app.read(cx).store.clone());
+        let store = cx.update(|cx| app.read(cx).shown().store.clone());
         let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert_eq!(load_video_quality(&settings), VideoQuality::Auto);
         cx.update(|cx| {
@@ -1833,7 +1941,17 @@ mod tests {
         );
         assert_eq!(load_video_quality(&settings), VideoQuality::P1080);
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_video_quality),
@@ -2041,7 +2159,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_background_choice_is_remembered_and_sent_to_the_call(cx: &mut TestAppContext) {
         let (app, mut control) = app_with_commands(cx, live_meeting(false), None);
-        let store = cx.update(|cx| app.read(cx).store.clone());
+        let store = cx.update(|cx| app.read(cx).shown().store.clone());
         let settings = cx.update(|cx| app.read(cx).settings.clone());
         assert_eq!(
             cx.update(|cx| app.read(cx).call_background.clone()),
@@ -2061,7 +2179,17 @@ mod tests {
             BackgroundPick::Blur
         );
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_background.clone()),
@@ -2080,7 +2208,17 @@ mod tests {
             )))
         );
         let reopened = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         assert_eq!(
             cx.update(|cx| reopened.read(cx).call_background.clone()),
@@ -2528,6 +2666,7 @@ mod tests {
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state
+                    .shown_mut()
                     .directory
                     .unread_counts
                     .insert("19:meeting_x@thread.v2".into(), 3);
@@ -2566,14 +2705,22 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, _| {
-                state.directory.me = Some(Person {
+                state.shown_mut().directory.me = Some(Person {
                     user_id: "me-id".into(),
                     display_name: "Me".into(),
                 });
-                state.sidebar.chats = vec![
+                state.shown_mut().sidebar.chats = vec![
                     ChatRecord {
                         id: "19:meeting@thread.v2".into(),
                         kind: "meeting".into(),
@@ -2625,7 +2772,7 @@ mod tests {
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 assert!(state.viewing_call());
-                state.select(Selection::Chat("c1".into()), cx);
+                state.select(Selection::chat(state.shown.clone(), "c1"), cx);
                 assert!(state.viewing_call());
             })
         });
@@ -2763,7 +2910,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state.on_engine_event(EngineEvent::Incoming(demo_ring()), cx);
@@ -2858,9 +3013,10 @@ mod tests {
         let app = app_with_chats(cx);
         cx.update(|cx| {
             app.update(cx, |state, _| {
-                assert!(state.watches_live_meeting("19:meeting@thread.v2"));
-                assert!(!state.watches_live_meeting("19:dm@unq.gbl.spaces"));
-                assert!(!state.watches_live_meeting("19:unknown"));
+                let scope = state.shown();
+                assert!(scope.watches_live_meeting("19:meeting@thread.v2"));
+                assert!(!scope.watches_live_meeting("19:dm@unq.gbl.spaces"));
+                assert!(!scope.watches_live_meeting("19:unknown"));
             })
         });
     }
@@ -2879,11 +3035,13 @@ mod tests {
         };
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                assert!(state.running_meeting("19:meeting@thread.v2").is_none());
-                state.apply_live_meeting("19:meeting@thread.v2".into(), Some(meeting), cx);
-                assert!(state.running_meeting("19:meeting@thread.v2").is_some());
-                state.apply_live_meeting("19:meeting@thread.v2".into(), None, cx);
-                assert!(state.running_meeting("19:meeting@thread.v2").is_none());
+                let key = state.shown.clone();
+                let thread = "19:meeting@thread.v2";
+                assert!(state.shown().running_meeting(thread).is_none());
+                state.apply_live_meeting(&key, thread.into(), Some(meeting), cx);
+                assert!(state.shown().running_meeting(thread).is_some());
+                state.apply_live_meeting(&key, thread.into(), None, cx);
+                assert!(state.shown().running_meeting(thread).is_none());
             })
         });
     }

@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use super::shortcuts::{StartAudioCall, StartVideoCall};
 use super::widgets::{icon, menu_icon};
-use crate::app_state::{AppState, Selection};
+use crate::app_state::{AppState, Selection, Target};
 use crate::call::{is_echo_chat, plan_for_chat};
 use crate::i18n::tr;
 use crate::theme;
@@ -32,11 +32,13 @@ pub fn header_call_controls(
 ) -> Vec<AnyElement> {
     let conversation_id = selection.conversation_id().to_owned();
     let mut controls = Vec::new();
-    let chat = match selection {
-        Selection::Chat(chat_id) => state.sidebar.chats.iter().find(|chat| &chat.id == chat_id),
-        Selection::Channel(_) => None,
+    let Some(scope) = state.scope(&selection.scope) else {
+        return controls;
     };
-    let running = state.running_meeting(&conversation_id).is_some();
+    let chat = selection
+        .chat_id()
+        .and_then(|chat_id| scope.sidebar.chats.iter().find(|chat| chat.id == chat_id));
+    let running = scope.running_meeting(&conversation_id).is_some();
     let meeting_chat = chat.is_some_and(|chat| chat.kind.eq_ignore_ascii_case(MEETING_KIND));
     if running || meeting_chat {
         let join_app = app.clone();
@@ -72,7 +74,7 @@ pub fn header_call_controls(
         );
     }
     let callable = chat.is_some_and(|chat| {
-        is_echo_chat(chat) || plan_for_chat(chat, state.directory.me.as_ref()).is_some()
+        is_echo_chat(chat) || plan_for_chat(chat, scope.directory.me.as_ref()).is_some()
     });
     if let Some(chat) = chat.filter(|_| callable) {
         let meet_now = chat.kind == GROUP_KIND && !is_echo_chat(chat);
@@ -83,7 +85,11 @@ pub fn header_call_controls(
 
 fn start_call(app: &Entity<AppState>, with_video: bool, cx: &mut App) {
     app.update(cx, |state, cx| {
-        if let Some(Selection::Chat(chat_id)) = state.selection.clone() {
+        if let Some(Selection {
+            target: Target::Chat(chat_id),
+            ..
+        }) = state.selection.clone()
+        {
             if with_video {
                 state.start_chat_video_call(&chat_id, cx);
             } else {

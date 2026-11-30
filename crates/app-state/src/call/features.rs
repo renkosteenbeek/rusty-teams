@@ -181,12 +181,13 @@ impl AppState {
             .call
             .as_ref()
             .and_then(|call| call.model.tiles.first().map(|tile| tile.mri.clone()));
-        self.sidebar
+        self.shown()
+            .sidebar
             .chats
             .iter()
             .filter(|chat| is_one_on_one(chat))
             .filter_map(|chat| {
-                let plan = plan_for_chat(chat, self.directory.me.as_ref())?;
+                let plan = plan_for_chat(chat, self.shown().directory.me.as_ref())?;
                 let (mri, name) = plan.callees.into_iter().next()?;
                 Some(TransferCandidate {
                     user_id: mri.strip_prefix("8:orgid:").map(str::to_owned),

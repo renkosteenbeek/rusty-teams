@@ -131,7 +131,7 @@ impl TransferPicker {
     }
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.app.read(cx).shown().directory;
         let rows: Vec<AnyElement> = self
             .results
             .iter()

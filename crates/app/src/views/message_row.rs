@@ -30,6 +30,7 @@ use crate::restorable_deletes::{DELETED_TOMBSTONE, UNDO_DELETE_LABEL};
 use crate::rows::{
     Corners, Delivery, MessageRow, Receipt, ScheduledState, Skeleton, bubble_corners,
 };
+use crate::scope::ScopeKey;
 use crate::sidebar_model::DELETED_PREVIEW;
 use crate::theme;
 use app_ui_kit::layout::{COMFY_RUNWAY_WIDTH, ROW_PADDING};
@@ -119,6 +120,7 @@ pub struct RowSelect {
 }
 
 pub struct RowActions {
+    pub scope: ScopeKey,
     pub select: Option<RowSelect>,
     pub bot: Option<BotIdentity>,
     pub delivery: DeliveryActions,
@@ -325,7 +327,13 @@ fn bubble(
         extras.files.as_ref(),
         extras.open_image.as_ref(),
     );
-    let cards = cards_view(&row.adaptive_cards, &row.conversation_id, &row.key, cx);
+    let cards = cards_view(
+        &row.adaptive_cards,
+        &extras.scope,
+        &row.conversation_id,
+        &row.key,
+        cx,
+    );
     let trailing_content = attachments.is_some()
         || row.meeting_link.is_some()
         || row.link_preview.is_some()
@@ -429,8 +437,8 @@ fn bubble(
     element
 }
 
-#[derive(Default)]
 struct BubbleExtras {
+    scope: ScopeKey,
     hover: Option<HoverChange>,
     menu: Option<MessageMenu>,
     scheduled_menu: Option<ScheduledMenu>,
@@ -844,6 +852,7 @@ pub fn render_message_row(
         };
     }
     let RowActions {
+        scope,
         select,
         bot,
         delivery,
@@ -871,6 +880,7 @@ pub fn render_message_row(
         appear: appear_kind,
     } = actions;
     let extras = BubbleExtras {
+        scope,
         hover: hovered,
         menu,
         scheduled_menu,

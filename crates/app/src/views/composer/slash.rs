@@ -298,7 +298,8 @@ impl Composer {
             return SlashContext::default();
         };
         let state = self.app.read(cx);
-        let Some(chat) = state
+        let Some(chat) = self
+            .scope(state)
             .sidebar
             .chats
             .iter()
@@ -372,13 +373,13 @@ impl Composer {
             SlashCommand::ScheduleMessage => self.open_schedule_menu(cx),
             SlashCommand::Mute | SlashCommand::Unmute => {
                 let muted = command == SlashCommand::Mute;
-                self.app
-                    .update(cx, |state, cx| state.set_chat_muted(&chat_id, muted, cx));
+                self.app.update(cx, |state, cx| {
+                    state.set_chat_muted(&self.scope_key, &chat_id, muted, cx)
+                });
             }
             SlashCommand::LeaveChat => {
                 let Some(chat) = self
-                    .app
-                    .read(cx)
+                    .scope(self.app.read(cx))
                     .sidebar
                     .chats
                     .iter()
@@ -388,7 +389,15 @@ impl Composer {
                     return;
                 };
                 let title = crate::app_state::chat_title(&chat);
-                confirm_leave(&self.app, &chat_id, &title, chat.members.len(), window, cx);
+                confirm_leave(
+                    &self.app,
+                    &self.scope_key,
+                    &chat_id,
+                    &title,
+                    chat.members.len(),
+                    window,
+                    cx,
+                );
             }
         }
     }

@@ -4,6 +4,7 @@ use gpui_kit::Context;
 use store::Store;
 
 use crate::app_state::{AppEvent, AppState};
+use crate::scope::ScopeKey;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalPreview {
@@ -25,18 +26,24 @@ pub fn load_local_previews(store: &Store) -> HashMap<String, LocalPreview> {
 }
 
 impl AppState {
-    pub fn refresh_local_previews(&mut self, cx: &mut Context<Self>) {
-        let previews = load_local_previews(&self.store);
-        self.set_local_previews(previews, cx);
+    pub fn refresh_local_previews(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(store) = self.store_for(key) else {
+            return;
+        };
+        self.set_local_previews(key, load_local_previews(&store), cx);
     }
 
     pub fn set_local_previews(
         &mut self,
+        key: &ScopeKey,
         previews: HashMap<String, LocalPreview>,
         cx: &mut Context<Self>,
     ) {
-        if previews != self.local_previews {
-            self.local_previews = previews;
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        if previews != scope.local_previews {
+            scope.local_previews = previews;
             cx.emit(AppEvent::LocalPreviews);
         }
     }

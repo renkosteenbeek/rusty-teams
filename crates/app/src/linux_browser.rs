@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::backend::BackendEvent;
+use crate::backend::{BackendEvent, ScopeEvent};
 use crate::browser_sign_in::BrowserSignInState;
 use crate::linux_park::{self, ParkClock};
 
@@ -65,17 +65,20 @@ fn sign_in_after_browser_ready(visible_login: bool) -> BrowserSignInState {
 }
 
 pub fn note_backend_event(event: &BackendEvent) {
-    if let BackendEvent::LiveRetry(retry) = event
+    let BackendEvent::Scope(_, event) = event else {
+        return;
+    };
+    if let ScopeEvent::LiveRetry(retry) = event
         && let Ok(mut slot) = live_retry_slot().lock()
     {
         *slot = Some(retry.clone());
     }
     match event {
-        BackendEvent::Connection(crate::backend::ConnectionState::Online) => {
+        ScopeEvent::Connection(crate::backend::ConnectionState::Online) => {
             LOGIN_LAUNCH.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
             publish_sign_in(BrowserSignInState::Idle);
         }
-        BackendEvent::Connection(crate::backend::ConnectionState::LoginRequired) => {
+        ScopeEvent::Connection(crate::backend::ConnectionState::LoginRequired) => {
             request_login_window(false);
         }
         _ => {}

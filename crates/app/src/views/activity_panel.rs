@@ -108,6 +108,7 @@ impl ActivityPanel {
         let stored_reply = entry.reply_id.clone().filter(|reply_id| {
             self.app
                 .read(cx)
+                .shown()
                 .store
                 .messages_by_id(&entry.conversation_id, std::slice::from_ref(reply_id))
                 .is_ok_and(|found| !found.is_empty())
@@ -855,9 +856,9 @@ impl Render for ActivityPanel {
         for section in &sections {
             slots.push(Slot::Header(section.bucket.label()));
             slots.extend(section.entries.iter().map(|entry| {
-                let text = headline(entry, &state.sidebar, &self.resolved_names);
+                let text = headline(entry, &state.shown().sidebar, &self.resolved_names);
                 let wraps = headline_wraps(text, text_width, window);
-                Slot::Row(entry, RowText::new(entry, &state.sidebar, wraps))
+                Slot::Row(entry, RowText::new(entry, &state.shown().sidebar, wraps))
             }));
         }
         if slots.is_empty() {
@@ -890,7 +891,7 @@ impl Render for ActivityPanel {
         if !unresolved.is_empty() {
             self.looked_up.extend(unresolved.iter().cloned());
             self.resolved_names
-                .extend(resolve_names(state, &unresolved));
+                .extend(resolve_names(state.shown(), &unresolved));
         }
         let mut rows: Vec<AnyElement> = Vec::new();
         if visible.before > 0. {
@@ -902,15 +903,21 @@ impl Render for ActivityPanel {
                     .debug_selector(|| ACTIVITY_PROPOSALS_TAG.into())
                     .child(group_header(PROPOSALS_LABEL))
                     .children(proposals.iter().map(|pending| {
-                        self.proposal_row(pending, &state.sidebar, today, offset, panel.clone())
+                        self.proposal_row(
+                            pending,
+                            &state.shown().sidebar,
+                            today,
+                            offset,
+                            panel.clone(),
+                        )
                     }))
                     .into_any_element(),
                 Slot::Header(label) => group_header(label).into_any_element(),
                 Slot::Row(entry, text) => self.row(
                     entry,
                     text,
-                    &state.sidebar,
-                    &state.directory,
+                    &state.shown().sidebar,
+                    &state.shown().directory,
                     today,
                     offset,
                     panel.clone(),
@@ -948,6 +955,7 @@ impl Render for ActivityPanel {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1168,7 +1176,11 @@ mod tests {
         };
         let app = cx.update(|cx| {
             cx.new(|_| {
-                let mut state = AppState::new(store, settings, mode);
+                let mut state = AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                    settings,
+                    mode,
+                );
                 crate::demo::seed_directory(&mut state);
                 state
             })

@@ -96,7 +96,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
                 tr("settings.general.up_arrow_detail"),
             ),
             &UP_ARROW,
-            app.read(cx).account_chat_settings().up_arrow,
+            app.read(cx).shown().account_chat_settings().up_arrow,
             ChatSettingChange::UpArrow,
         ))
         .child(caption(tr("settings.caption.translation")))
@@ -358,7 +358,7 @@ fn restart_app(cx: &mut App) {
 
 fn translation_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
     let state = app.read(cx);
-    if state.translation.settings.is_none() {
+    if state.shown().translation.settings.is_none() {
         return vec![
             control_row(
                 tr("settings.general.translation_title"),
@@ -368,7 +368,7 @@ fn translation_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
             .into_any_element(),
         ];
     }
-    let translation = &state.translation;
+    let translation = &state.shown().translation;
     let target = translation.target();
     let behavior = translation.behavior();
     let targets = translation
@@ -441,7 +441,7 @@ fn translation_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
 }
 
 fn never_chips(app: &Entity<AppState>, target: &str, cx: &App) -> Div {
-    let translation = &app.read(cx).translation;
+    let translation = &app.read(cx).shown().translation;
     let never: Vec<String> = translation
         .display_codes()
         .into_iter()

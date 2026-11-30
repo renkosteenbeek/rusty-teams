@@ -1288,6 +1288,7 @@ impl AgentRuns {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1357,7 +1358,13 @@ pub(super) mod tests {
         let settings = Arc::new(Store::open_in_memory().unwrap());
         run_store::save_settings(&settings, &fake_settings(command));
         cx.update(|cx| {
-            let app = cx.new(|_| AppState::new(store, settings, Mode::default()));
+            let app = cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            });
             let runs = cx.new(|cx| AgentRuns::new(app.clone(), cx));
             (app, runs)
         })

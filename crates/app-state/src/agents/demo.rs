@@ -4,7 +4,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use store::MessageRecord;
 
 use super::runs::{AgentRun, RunState};
-use crate::app_state::{AppState, Selection};
+use crate::app_state::AppState;
 use crate::rows::message_text;
 
 const DEMO_RUN_COUNT: usize = 3;
@@ -60,9 +60,10 @@ fn run_for(
 }
 
 pub fn runs(app: &AppState) -> Vec<AgentRun> {
-    let (Selection::Chat(conversation_id) | Selection::Channel(conversation_id)) =
-        crate::demo::first_selection();
+    let selection = crate::demo::first_selection(app.shown());
+    let conversation_id = selection.conversation_id();
     let records = app
+        .shown()
         .store
         .messages(&conversation_id, None, DEMO_RUN_COUNT)
         .unwrap_or_default();

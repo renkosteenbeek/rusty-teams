@@ -8,7 +8,7 @@ use store::ChannelTabRecord;
 use teams_core::{DriveEntry, DriveFolder};
 
 use super::ConversationView;
-use crate::app_state::Selection;
+use crate::app_state::{Selection, Target};
 use crate::channel_files::{
     Crumb, DownloadSource, LibraryPath, MessageFilter, SharedContent, SharedItem, file_card,
     library_file, shared_items, sorted_entries,
@@ -61,8 +61,14 @@ impl Default for SharedState {
 impl ConversationView {
     fn channel_id(&self) -> Option<String> {
         match &self.current.as_ref()?.selection {
-            Selection::Channel(channel_id) => Some(channel_id.clone()),
-            Selection::Chat(_) => None,
+            Selection {
+                target: Target::Channel(channel_id),
+                ..
+            } => Some(channel_id.clone()),
+            Selection {
+                target: Target::Chat(_),
+                ..
+            } => None,
         }
     }
 
@@ -75,7 +81,7 @@ impl ConversationView {
             && self
                 .current
                 .as_ref()
-                .is_some_and(|current| matches!(current.selection, Selection::Chat(_)))
+                .is_some_and(|current| current.selection.is_chat())
     }
 
     pub(super) fn reset_channel_tabs(&mut self, cx: &mut Context<Self>) {
@@ -92,7 +98,7 @@ impl ConversationView {
     }
 
     pub(super) fn reload_channel_tabs(&mut self, cx: &mut Context<Self>) {
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         let tabs = self
             .channel_id()
             .and_then(|channel_id| store.channel_tabs(&channel_id).ok())
@@ -159,7 +165,11 @@ impl ConversationView {
     ) {
         let fallback = fallback_tab_link(&tab, &channel_id);
         let state = self.app.read(cx);
-        let engine = state.engine.clone().filter(|_| !state.mode.demo);
+        let engine = self
+            .scope(state)
+            .engine
+            .clone()
+            .filter(|_| !state.mode.demo);
         let Some(engine) = engine else {
             app_base::open_link::open_url(cx, &fallback);
             return;
@@ -209,7 +219,7 @@ impl ConversationView {
         let Some(conversation_id) = self.conversation_id() else {
             return;
         };
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         let records = store
             .messages(&conversation_id, None, ITEM_SCAN_LIMIT)
             .unwrap_or_default();
@@ -403,7 +413,7 @@ impl ConversationView {
         self.shared.listing = Listing::Loading;
         cx.notify();
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         let folder = self.shared.path.as_ref().map(|path| path.current().clone());
         if demo {
             self.load_demo_library(&channel_id, folder.is_none());
@@ -545,7 +555,7 @@ impl ConversationView {
         }
         self.shared.new_folder_open = false;
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         if demo {
             self.demo_library.create_folder(&parent.item_id, &name);
             self.load_library(cx);
@@ -614,7 +624,7 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         for path in paths {
             self.shared.uploads_running += 1;
             let (folder, engine) = (folder.clone(), engine.clone());

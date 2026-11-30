@@ -15,6 +15,7 @@ use teams_core::{
 use crate::app_state::{AppEvent, AppState};
 use crate::backend::Engine;
 use crate::data::PresenceKind;
+use crate::scope::{Scope, ScopeKey};
 
 pub const NOTE_LIMIT: usize = 280;
 const WORK_LOCATION_FAILED: &str = "Work location couldn't be set. Try again.";
@@ -192,12 +193,18 @@ pub fn demo_status() -> PresenceStatus {
     }
 }
 
-impl AppState {
+impl Scope {
     pub fn own_presence_kind(&self) -> PresenceKind {
         match &self.directory.me {
             Some(me) => self.directory.presence_of(&me.user_id).kind(),
             None => PresenceKind::Unknown,
         }
+    }
+}
+
+impl AppState {
+    pub fn own_presence_kind(&self) -> PresenceKind {
+        self.shown().own_presence_kind()
     }
 
     pub fn set_status_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -217,8 +224,11 @@ impl AppState {
         std::mem::take(&mut self.status_message_request)
     }
 
-    pub fn refresh_own_status(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone().filter(|_| !self.mode.demo) else {
+    pub fn refresh_own_status(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        if self.mode.demo {
+            return;
+        }
+        let Some(engine) = self.engine_for(key) else {
             return;
         };
         drop(crate::runtime::spawn(async move {
@@ -227,8 +237,16 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn apply_own_status(&mut self, status: PresenceStatus, cx: &mut Context<Self>) {
-        self.own_status = status;
+    pub fn apply_own_status(
+        &mut self,
+        key: &ScopeKey,
+        status: PresenceStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        scope.own_status = status;
         cx.emit(AppEvent::Directory);
         cx.notify();
     }
@@ -238,14 +256,16 @@ impl AppState {
         forced: Option<ForcedAvailability>,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine_or_demo) = self.own_status_engine(cx) else {
+        let key = self.shown.clone();
+        let Some(engine_or_demo) = self.own_status_engine(&key, cx) else {
             return;
         };
-        let previous_status = self.own_status.clone();
-        let previous_presence = self.own_presence_kind();
-        self.own_status = with_forced(&previous_status, forced);
+        let scope = self.shown_mut();
+        let previous_status = scope.own_status.clone();
+        let previous_presence = scope.own_presence_kind();
+        scope.own_status = with_forced(&previous_status, forced);
         if let Some(forced) = forced {
-            self.show_own_presence(presence_kind_for(forced.kind), cx);
+            self.show_own_presence(&key, presence_kind_for(forced.kind), cx);
         }
         let Some(engine) = engine_or_demo else {
             return;
@@ -254,8 +274,10 @@ impl AppState {
             "Status",
             async move { engine.set_own_availability(forced).await },
             move |state, cx| {
-                state.own_status = previous_status;
-                state.show_own_presence(previous_presence, cx);
+                if let Some(scope) = state.scope_mut(&key) {
+                    scope.own_status = previous_status;
+                }
+                state.show_own_presence(&key, previous_presence, cx);
             },
             |_, _| {},
             cx,
@@ -263,11 +285,13 @@ impl AppState {
     }
 
     pub fn set_own_status_note(&mut self, note: Option<StatusNote>, cx: &mut Context<Self>) {
-        let Some(engine_or_demo) = self.own_status_engine(cx) else {
+        let key = self.shown.clone();
+        let Some(engine_or_demo) = self.own_status_engine(&key, cx) else {
             return;
         };
-        let previous_status = self.own_status.clone();
-        self.own_status = with_note(&previous_status, note.clone());
+        let scope = self.shown_mut();
+        let previous_status = scope.own_status.clone();
+        scope.own_status = with_note(&previous_status, note.clone());
         cx.emit(AppEvent::Directory);
         cx.notify();
         let Some(engine) = engine_or_demo else {
@@ -277,7 +301,9 @@ impl AppState {
             "Status message",
             async move { engine.set_own_status_note(note).await },
             move |state, cx| {
-                state.own_status = previous_status;
+                if let Some(scope) = state.scope_mut(&key) {
+                    scope.own_status = previous_status;
+                }
                 cx.emit(AppEvent::Directory);
                 cx.notify();
             },
@@ -291,15 +317,17 @@ impl AppState {
         kind: Option<WorkLocationKind>,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine_or_demo) = self.own_status_engine(cx) else {
+        let key = self.shown.clone();
+        let Some(engine_or_demo) = self.own_status_engine(&key, cx) else {
             return;
         };
-        let previous_status = self.own_status.clone();
+        let scope = self.shown_mut();
+        let previous_status = scope.own_status.clone();
         let optimistic = kind.map(|kind| WorkLocation {
             kind,
             source: WorkLocationSource::Set,
         });
-        self.own_status = with_work_location(&previous_status, optimistic);
+        scope.own_status = with_work_location(&previous_status, optimistic);
         cx.emit(AppEvent::Directory);
         cx.notify();
         let Some(engine) = engine_or_demo else {
@@ -314,7 +342,9 @@ impl AppState {
                 if succeeded {
                     return;
                 }
-                state.own_status = previous_status;
+                if let Some(scope) = state.scope_mut(&key) {
+                    scope.own_status = previous_status;
+                }
                 state.raise_notice(WORK_LOCATION_FAILED.to_owned(), None, cx);
             })
             .ok();
@@ -322,25 +352,30 @@ impl AppState {
         .detach();
     }
 
-    fn show_own_presence(&mut self, kind: PresenceKind, cx: &mut Context<Self>) {
-        if let Some(me) = self
-            .directory
-            .me
-            .clone()
-            .filter(|_| kind != PresenceKind::Unknown)
+    fn show_own_presence(&mut self, key: &ScopeKey, kind: PresenceKind, cx: &mut Context<Self>) {
+        if let Some(scope) = self.scope_mut(key)
+            && let Some(me) = scope
+                .directory
+                .me
+                .clone()
+                .filter(|_| kind != PresenceKind::Unknown)
         {
-            self.directory.set_presence(&me.user_id, kind);
+            scope.directory.set_presence(&me.user_id, kind);
         }
         cx.emit(AppEvent::Directory);
         cx.notify();
     }
 
-    fn own_status_engine(&mut self, cx: &mut Context<Self>) -> Option<Option<Arc<Engine>>> {
+    fn own_status_engine(
+        &mut self,
+        key: &ScopeKey,
+        cx: &mut Context<Self>,
+    ) -> Option<Option<Arc<Engine>>> {
         if self.mode.read_only {
             self.raise_notice("Read-only mode: status not changed".to_owned(), None, cx);
             return None;
         }
-        match self.engine.clone() {
+        match self.engine_for(key) {
             Some(engine) => Some(Some(engine)),
             None if self.mode.demo => Some(None),
             None => None,

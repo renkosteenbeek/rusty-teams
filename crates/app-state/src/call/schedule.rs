@@ -139,21 +139,27 @@ fn demo_event(draft: &MeetingDraft, serial: u64) -> CalendarEvent {
 
 impl AppState {
     pub fn load_own_time_zone(&mut self, cx: &mut Context<Self>) {
-        if self.own_time_zone.is_some() || self.own_time_zone_requested || self.own_email.is_empty()
-        {
-            return;
-        }
         let Some(launcher) = self.call_launcher.clone() else {
             return;
         };
-        self.own_time_zone_requested = true;
-        let mail = self.own_email.clone();
+        let key = self.shown.clone();
+        let scope = self.shown_mut();
+        if scope.own_time_zone.is_some()
+            || scope.own_time_zone_requested
+            || scope.own_email.is_empty()
+        {
+            return;
+        }
+        scope.own_time_zone_requested = true;
+        let mail = scope.own_email.clone();
         let looked_up = runtime::spawn(async move { launcher.time_zone_name(&mail).await });
         cx.spawn(async move |this, cx| {
             let time_zone_name = looked_up.await.ok().flatten();
             this.update(cx, |state, _| {
-                state.own_time_zone_requested = time_zone_name.is_some();
-                state.own_time_zone = time_zone_name;
+                if let Some(scope) = state.scope_mut(&key) {
+                    scope.own_time_zone_requested = time_zone_name.is_some();
+                    scope.own_time_zone = time_zone_name;
+                }
             })
             .ok();
         })

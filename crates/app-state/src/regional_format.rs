@@ -33,6 +33,7 @@ impl AppState {
     /// The style `prefs` resolve to with the OS, account and mailbox as they are now.
     pub fn regional_style(&self, prefs: &RegionalPrefs, system: &SystemFormat) -> DateStyle {
         let display_locale = self
+            .shown()
             .translation
             .settings
             .as_ref()

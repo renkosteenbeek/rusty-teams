@@ -76,7 +76,7 @@ use super::scroll_edge::edge_divider;
 use super::toolbar_placement::{TimelineBounds, record_bounds};
 use super::widgets::{icon, symbol};
 use crate::agents::{AgentRun, StartRequest};
-use crate::app_state::{AppEvent, AppState, Selection, selection_title};
+use crate::app_state::{AppEvent, AppState, Selection, Target, selection_title};
 use crate::backend::Engine;
 use crate::card_state::CardScope;
 use crate::channel_files::DownloadSource;
@@ -103,6 +103,7 @@ use crate::rows::{
 };
 use crate::runtime;
 use crate::scheduled_rows::SCHEDULED_KEY_PREFIX;
+use crate::scope::{Scope, ScopeKey};
 use crate::sidebar_model::{AvatarSpec, Face, channel_unread};
 use crate::theme;
 use crate::translation::TranslationLine;
@@ -416,8 +417,14 @@ fn build_rows(plan: &RebuildPlan, loaded: &LoadedRecords, context: &RowContext) 
 
 fn open_limit(selection: &Selection) -> usize {
     match selection {
-        Selection::Chat(_) => CHAT_OPEN_LIMIT,
-        Selection::Channel(_) => CHANNEL_OPEN_LIMIT,
+        Selection {
+            target: Target::Chat(_),
+            ..
+        } => CHAT_OPEN_LIMIT,
+        Selection {
+            target: Target::Channel(_),
+            ..
+        } => CHANNEL_OPEN_LIMIT,
     }
 }
 
@@ -536,7 +543,10 @@ impl ConversationView {
         };
         let request = ViewerRequest {
             conversation_id: current.selection.conversation_id().to_owned(),
-            conversation_title: selection_title(&self.app.read(cx).sidebar, &current.selection),
+            conversation_title: selection_title(
+                &self.scope(self.app.read(cx)).sidebar,
+                &current.selection,
+            ),
             items,
             index,
         };
@@ -546,7 +556,7 @@ impl ConversationView {
 
     /// Downloads a Teams video clip into the image cache, then opens it in the system player.
     fn play_clip(&mut self, url: String, cx: &mut Context<Self>) {
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
             return;
         };
         let clip = ImageRef {
@@ -611,7 +621,7 @@ impl ConversationView {
         }
         cx.notify();
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
         if demo {
             cx.spawn(async move |this, cx| {
@@ -950,9 +960,15 @@ impl ConversationView {
                 self.refresh_reactor_names(cx);
                 if self.draft_active {
                     self.on_draft_changed(window, cx);
-                } else if let Some(current) = self.current.as_mut() {
-                    let title = selection_title(&self.app.read(cx).sidebar, &current.selection);
-                    if current.title != title {
+                } else if let Some(selection) = self
+                    .current
+                    .as_ref()
+                    .map(|current| current.selection.clone())
+                {
+                    let title = selection_title(&self.scope(self.app.read(cx)).sidebar, &selection);
+                    if let Some(current) = self.current.as_mut()
+                        && current.title != title
+                    {
                         current.title = title;
                         cx.notify();
                     }
@@ -1021,7 +1037,8 @@ impl ConversationView {
         if state.mode.demo || state.mode.read_only || self.draft_active {
             return;
         }
-        let (Some(engine), Some(conversation_id)) = (state.engine.clone(), self.conversation_id())
+        let (Some(engine), Some(conversation_id)) =
+            (self.scope(state).engine.clone(), self.conversation_id())
         else {
             return;
         };
@@ -1055,7 +1072,11 @@ impl ConversationView {
             .current
             .as_ref()
             .filter(|_| !self.draft_active)
-            .map(|current| app.typing.faces(current.selection.conversation_id()))
+            .map(|current| {
+                self.scope(app)
+                    .typing
+                    .faces(current.selection.conversation_id())
+            })
             .unwrap_or_default();
         if faces.is_empty() {
             return None;
@@ -1068,12 +1089,13 @@ impl ConversationView {
         );
         let faces_element = match faces.as_slice() {
             [face] => person_avatar(
-                &app.directory,
+                &self.scope(app).directory,
                 face.user_id.as_deref(),
                 &face.name,
                 AVATAR_SIZE,
             ),
-            _ => member_stack(&app.directory, &faces, faces.len(), true).into_any_element(),
+            _ => member_stack(&self.scope(app).directory, &faces, faces.len(), true)
+                .into_any_element(),
         };
         Some(
             h_flex()
@@ -1132,10 +1154,23 @@ impl ConversationView {
         self.agent_layouts.clear();
         self.agent_runs.borrow_mut().clear();
         self.reaction_proposals.borrow_mut().clear();
-        let title = selection_title(&self.app.read(cx).sidebar, &selection);
+        let title = self
+            .app
+            .read(cx)
+            .scope(&selection.scope)
+            .map(|scope| selection_title(&scope.sidebar, &selection))
+            .unwrap_or_default();
+        self.picker
+            .update(cx, |picker, _| picker.set_scope(selection.scope.clone()));
         let mode = match selection {
-            Selection::Chat(_) => ViewMode::Flat,
-            Selection::Channel(_) => ViewMode::ThreadList,
+            Selection {
+                target: Target::Chat(_),
+                ..
+            } => ViewMode::Flat,
+            Selection {
+                target: Target::Channel(_),
+                ..
+            } => ViewMode::ThreadList,
         };
         let first_unread = self.first_unread_id(&selection, cx);
         let posts_new_after = self.channel_read_until(&selection, cx);
@@ -1164,15 +1199,18 @@ impl ConversationView {
         self.reload_pending(cx);
         self.notice = None;
         self.scheduled_failure = None;
-        self.app.update(cx, |state, cx| state.refresh_scheduled(cx));
+        let scope_key = self.active_scope(cx);
+        self.app
+            .update(cx, |state, cx| state.refresh_scheduled(&scope_key, cx));
         self.rebuild(true, cx);
         self.start_fetch(cx);
         self.mark_read(ReadTrigger::Open, cx);
         self.refresh_pin_previews(cx);
         self.pinned_posts_expanded = false;
         if let Some(conversation_id) = self.pin_conversation_id() {
-            self.app
-                .update(cx, |state, cx| state.refresh_pins(&conversation_id, cx));
+            self.app.update(cx, |state, cx| {
+                state.refresh_pins(&scope_key, &conversation_id, cx)
+            });
         }
         let conversation_id = self
             .current
@@ -1180,7 +1218,7 @@ impl ConversationView {
             .map(|current| current.selection.conversation_id().to_owned())
             .unwrap_or_default();
         self.composer.update(cx, |composer, cx| {
-            composer.set_conversation(&conversation_id, window, cx);
+            composer.set_conversation(&scope_key, &conversation_id, window, cx);
         });
         self.sync_reply_composer(window, cx);
         if self.in_feed() {
@@ -1210,8 +1248,10 @@ impl ConversationView {
             self.pointer_on = PointerOn::default();
             self.sync_generation += 1;
             self.draft.update(cx, |draft, cx| draft.reset(window, cx));
-            self.composer
-                .update(cx, |composer, cx| composer.set_conversation("", window, cx));
+            let scope_key = self.active_scope(cx);
+            self.composer.update(cx, |composer, cx| {
+                composer.set_conversation(&scope_key, "", window, cx)
+            });
             self.on_draft_changed(window, cx);
             self.rebuild(true, cx);
         }
@@ -1269,8 +1309,8 @@ impl ConversationView {
         };
         let state = self.app.read(cx);
         existing_one_on_one(
-            &state.sidebar.chats,
-            state.directory.me.as_ref(),
+            &self.scope(state).sidebar.chats,
+            self.scope(state).directory.me.as_ref(),
             &chip.user_id,
         )
         .map(|chat| chat.id.clone())
@@ -1287,12 +1327,14 @@ impl ConversationView {
                     self.composer.update(cx, |composer, _| {
                         composer.carry_images_into(chat_id.clone())
                     });
-                    self.open(Selection::Chat(chat_id), window, cx)
+                    let shown = self.app.read(cx).shown.clone();
+                    self.open(Selection::chat(shown, chat_id), window, cx)
                 }
                 None => {
+                    let scope_key = self.active_scope(cx);
                     self.composer.update(cx, |composer, cx| {
                         composer.carry_images_into(String::new());
-                        composer.set_conversation("", window, cx);
+                        composer.set_conversation(&scope_key, "", window, cx);
                     });
                     self.current = None;
                     self.sync_generation += 1;
@@ -1374,10 +1416,10 @@ impl ConversationView {
         };
         let jump = self
             .app
-            .update(cx, |state, _| match state.pending_jump.take() {
+            .update(cx, |state, _| match state.shown_mut().pending_jump.take() {
                 Some((target, message_id)) if target == conversation_id => Some(message_id),
                 other => {
-                    state.pending_jump = other;
+                    state.shown_mut().pending_jump = other;
                     None
                 }
             });
@@ -1397,7 +1439,7 @@ impl ConversationView {
         refresh_replies: bool,
         cx: &mut Context<Self>,
     ) {
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         let record = store
             .messages_by_id(conversation_id, &[message_id.to_owned()])
             .ok()
@@ -1443,7 +1485,7 @@ impl ConversationView {
             .loaded_limit
             .max(messages_from_target + JUMP_CONTEXT_MESSAGES);
         current.first_unread = None;
-        let in_channel = matches!(current.selection, Selection::Channel(_));
+        let in_channel = current.selection.is_channel();
         if in_channel {
             self.pane = ChannelPane::Posts;
             self.enter_feed_mode();
@@ -1467,10 +1509,12 @@ impl ConversationView {
 
     fn open_unloaded_post(&mut self, message_id: &str, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (Some(engine), Some(current)) = (state.engine.clone(), self.current.as_ref()) else {
+        let (Some(engine), Some(current)) =
+            (self.scope(state).engine.clone(), self.current.as_ref())
+        else {
             return;
         };
-        if !matches!(current.selection, Selection::Channel(_))
+        if !current.selection.is_channel()
             || state.mode.demo
             || self.fetched_jump.as_deref() == Some(message_id)
         {
@@ -1609,8 +1653,7 @@ impl ConversationView {
     fn reply_target(&self, message_id: &str, cx: &App) -> Option<(MessageRecord, ReplyPreview)> {
         let conversation_id = self.conversation_id()?;
         let record = self
-            .app
-            .read(cx)
+            .scope(self.app.read(cx))
             .store
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
             .ok()
@@ -1649,53 +1692,70 @@ impl ConversationView {
     }
 
     fn channel_read_until(&self, selection: &Selection, cx: &App) -> Option<DateTime<Utc>> {
-        let Selection::Channel(channel_id) = selection else {
+        let Selection {
+            target: Target::Channel(channel_id),
+            ..
+        } = selection
+        else {
             return None;
         };
         let state = self.app.read(cx);
         if state.mode.demo {
             return crate::demo::channel_read_until(channel_id);
         }
-        state.engine.as_ref()?.channel_read_until(channel_id)
+        state
+            .engine_for(&selection.scope)?
+            .channel_read_until(channel_id)
     }
 
     fn first_unread_id(&self, selection: &Selection, cx: &App) -> Option<String> {
-        let Selection::Chat(chat_id) = selection else {
+        let Selection {
+            target: Target::Chat(chat_id),
+            ..
+        } = selection
+        else {
             return None;
         };
         let state = self.app.read(cx);
         if state.mode.demo {
             return crate::demo::first_unread(chat_id);
         }
-        state.engine.as_ref()?.first_unread_message_id(chat_id)
+        state
+            .engine_for(&selection.scope)?
+            .first_unread_message_id(chat_id)
     }
 
     fn row_context(&self, cx: &App) -> RowContext {
         let now = Local::now();
         let app = self.app.read(cx);
-        let names = local_names(app);
+        let names = local_names(self.scope(app));
         let card_overrides = self
             .current
             .as_ref()
-            .map(|current| app.cards.overrides_for(current.selection.conversation_id()))
+            .map(|current| {
+                self.scope(app)
+                    .cards
+                    .overrides_for(current.selection.conversation_id())
+            })
             .unwrap_or_default();
         let translation = self
             .current
             .as_ref()
             .map(|current| {
-                app.translation
+                self.scope(app)
+                    .translation
                     .context_for(current.selection.conversation_id())
             })
             .unwrap_or_default();
         RowContext {
             offset: app_base::format::Zone::Local,
             today: now.date_naive(),
-            my_user_id: app.store.meta(META_USER_ID).ok().flatten(),
+            my_user_id: self.scope(app).store.meta(META_USER_ID).ok().flatten(),
             names,
             pending_reactions: self.pending_reactions.clone(),
             card_overrides,
             translation,
-            skin_tone: teams_core::skin_tone(&app.store),
+            skin_tone: teams_core::skin_tone(&self.scope(app).store),
             meeting: self.meeting_info(app),
         }
     }
@@ -1720,7 +1780,7 @@ impl ConversationView {
         if unknown.is_empty() {
             return;
         }
-        let names = resolve_names(self.app.read(cx), &unknown);
+        let names = resolve_names(self.scope(self.app.read(cx)), &unknown);
         if !names.is_empty() {
             self.rebuild(false, cx);
         }
@@ -1813,27 +1873,41 @@ impl ConversationView {
     fn start_info(&self, cx: &App) -> Option<StartInfo> {
         let current = self.current.as_ref()?;
         let app = self.app.read(cx);
-        let (user_id, member_name, notes) = match &current.selection {
-            Selection::Chat(chat_id)
-                if app.sidebar.chats.iter().any(|chat| {
+        let (user_id, member_name, notes) =
+            match &current.selection {
+                Selection {
+                    target: Target::Chat(chat_id),
+                    ..
+                } if self.scope(app).sidebar.chats.iter().any(|chat| {
                     &chat.id == chat_id && chat.kind.eq_ignore_ascii_case("meeting")
                 }) =>
-            {
-                return None;
-            }
-            Selection::Chat(chat_id) => {
-                let member = app
-                    .sidebar
-                    .chats
-                    .iter()
-                    .find(|chat| &chat.id == chat_id)
-                    .filter(|chat| is_one_on_one(chat))
-                    .and_then(|chat| others(chat, app.directory.me.as_ref()).into_iter().next());
-                let (user_id, name) = member.unzip();
-                (user_id.flatten(), name, is_notes_chat(chat_id))
-            }
-            Selection::Channel(_) => (None, None, false),
-        };
+                {
+                    return None;
+                }
+                Selection {
+                    target: Target::Chat(chat_id),
+                    ..
+                } => {
+                    let member = self
+                        .scope(app)
+                        .sidebar
+                        .chats
+                        .iter()
+                        .find(|chat| &chat.id == chat_id)
+                        .filter(|chat| is_one_on_one(chat))
+                        .and_then(|chat| {
+                            others(chat, self.scope(app).directory.me.as_ref())
+                                .into_iter()
+                                .next()
+                        });
+                    let (user_id, name) = member.unzip();
+                    (user_id.flatten(), name, is_notes_chat(chat_id))
+                }
+                Selection {
+                    target: Target::Channel(_),
+                    ..
+                } => (None, None, false),
+            };
         Some(StartInfo {
             title: current.title.clone(),
             user_id,
@@ -1873,7 +1947,7 @@ impl ConversationView {
         self.rebuild_generation += 1;
         match self.rebuild_plan(reset, cx) {
             Some(plan) => {
-                let loaded = load_records(&self.app.read(cx).store, &plan);
+                let loaded = load_records(&self.scope(self.app.read(cx)).store, &plan);
                 let context = self.complete_context(&loaded.records, cx);
                 let built = build_rows(&plan, &loaded, &context);
                 self.finish_rebuild(plan, loaded, context, built, reset, cx);
@@ -1889,7 +1963,7 @@ impl ConversationView {
         };
         self.rebuild_generation += 1;
         let generation = self.rebuild_generation;
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         let date_style = app_base::format::current_date_style();
         cx.spawn(async move |this, cx| {
             let (plan, loaded) = cx
@@ -1961,7 +2035,7 @@ impl ConversationView {
         };
         Some(RebuildPlan {
             conversation_id: current.selection.conversation_id().to_owned(),
-            is_chat: matches!(current.selection, Selection::Chat(_)),
+            is_chat: current.selection.is_chat(),
             mode: current.mode.clone(),
             limit,
             loading_post: thread_root.is_some() && thread_root == self.loading_post,
@@ -1976,7 +2050,7 @@ impl ConversationView {
             }),
             syncing_messages: current.sync.messages,
             older_blocked: current.older_blocked,
-            can_load_older: self.app.read(cx).engine.is_some(),
+            can_load_older: self.scope(self.app.read(cx)).engine.is_some(),
             start: self.start_info(cx),
         })
     }
@@ -1991,7 +2065,7 @@ impl ConversationView {
             .chain(forward_sender_ids(records))
             .filter(|user_id| !context.names.contains_key(user_id))
             .collect();
-        for (user_id, name) in resolve_names(self.app.read(cx), &unnamed_ids) {
+        for (user_id, name) in resolve_names(self.scope(self.app.read(cx)), &unnamed_ids) {
             context.names.entry(user_id).or_insert(name);
         }
         for record in records {
@@ -2161,7 +2235,7 @@ impl ConversationView {
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (engine, demo_sync) = (state.engine.clone(), state.mode.demo_sync);
+        let (engine, demo_sync) = (self.scope(state).engine.clone(), state.mode.demo_sync);
         if engine.is_none() && demo_sync.is_none() {
             return;
         }
@@ -2172,7 +2246,7 @@ impl ConversationView {
             return;
         }
         current.fetched = true;
-        let is_chat = matches!(current.selection, Selection::Chat(_));
+        let is_chat = current.selection.is_chat();
         let newest_cached = self
             .rows
             .borrow()
@@ -2350,7 +2424,7 @@ impl ConversationView {
         let Some(my_user_id) = self.row_context(cx).my_user_id else {
             return;
         };
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         let Some(current) = self.current.as_mut() else {
             return;
         };
@@ -2414,7 +2488,7 @@ impl ConversationView {
         records: &[MessageRecord],
         cx: &App,
     ) -> (HashMap<String, Receipt>, HashMap<String, String>) {
-        let settings = self.app.read(cx).account_chat_settings();
+        let settings = self.scope(self.app.read(cx)).account_chat_settings();
         let (mut receipts, mut labels) = self.raw_receipts(records, cx);
         for receipt in receipts.values_mut() {
             *receipt = shown_receipt(&settings, *receipt);
@@ -2459,7 +2533,7 @@ impl ConversationView {
                 .collect();
             return (receipts, labels);
         }
-        let Some(engine) = state.engine.as_ref() else {
+        let Some(engine) = self.scope(state).engine.as_ref() else {
             return (HashMap::new(), HashMap::new());
         };
         let mut receipts = HashMap::new();
@@ -2524,10 +2598,17 @@ impl ConversationView {
 
     fn refresh_receipts(&mut self, generation: u64, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (Some(engine), Some(Selection::Chat(chat_id))) = (
-            state.engine.clone(),
+        let (
+            Some(engine),
+            Some(Selection {
+                target: Target::Chat(chat_id),
+                ..
+            }),
+        ) = (
+            self.scope(state).engine.clone(),
             self.current.as_ref().map(|c| c.selection.clone()),
-        ) else {
+        )
+        else {
             return;
         };
         let receiver = runtime::spawn(async move { engine.refresh_receipts(&chat_id).await });
@@ -2554,29 +2635,36 @@ impl ConversationView {
         let Some(selection) = self.current.as_ref().map(|c| c.selection.clone()) else {
             return;
         };
-        if (state.engine.is_none() && !state.mode.demo) || state.mode.read_only {
+        if (self.scope(state).engine.is_none() && !state.mode.demo) || state.mode.read_only {
             return;
         }
         let unread = match &selection {
-            Selection::Chat(chat_id) => {
-                state
+            Selection {
+                target: Target::Chat(chat_id),
+                ..
+            } => {
+                self.scope(state)
                     .sidebar
                     .chats
                     .iter()
                     .any(|chat| &chat.id == chat_id && chat.unread)
-                    && !state.keeps_unread(chat_id)
+                    && !self.scope(state).keeps_unread(chat_id)
             }
-            Selection::Channel(channel_id) => channel_unread(&state.sidebar, channel_id),
+            Selection {
+                target: Target::Channel(channel_id),
+                ..
+            } => channel_unread(&self.scope(state).sidebar, channel_id),
         };
         let Some(plan) = plan_read(self.window_active, unread, trigger) else {
             return;
         };
-        self.app.update(cx, |state, cx| match &selection {
-            Selection::Chat(chat_id) => {
-                state.ack_urgent_messages(chat_id, cx);
-                state.mark_chat_read(chat_id, cx)
+        let key = &selection.scope;
+        self.app.update(cx, |state, cx| match &selection.target {
+            Target::Chat(chat_id) => {
+                state.ack_urgent_messages(key, chat_id, cx);
+                state.mark_chat_read(key, chat_id, cx)
             }
-            Selection::Channel(channel_id) => state.mark_channel_read(channel_id, cx),
+            Target::Channel(channel_id) => state.mark_channel_read(key, channel_id, cx),
         });
         if plan.clear_divider
             && let Some(current) = self.current.as_mut()
@@ -2590,7 +2678,7 @@ impl ConversationView {
         if self.is_detached() {
             return self.request_window_page(WindowDirection::Backward, cx);
         }
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
             return;
         };
         let Some(current) = self.current.as_mut() else {
@@ -2689,10 +2777,14 @@ impl ConversationView {
             return;
         };
         let conversation_id = current.selection.conversation_id().to_owned();
-        let Ok(records) = state.store.outbox_for_conversation(&conversation_id) else {
+        let Ok(records) = self
+            .scope(state)
+            .store
+            .outbox_for_conversation(&conversation_id)
+        else {
             return;
         };
-        let my_user_id = state.store.meta(META_USER_ID).ok().flatten();
+        let my_user_id = self.scope(state).store.meta(META_USER_ID).ok().flatten();
         let mut pending = Vec::new();
         for record in records {
             if !shown_in_view(&current.mode, &record) {
@@ -2723,9 +2815,10 @@ impl ConversationView {
     }
 
     fn discard_outbox_row(&self, id: &str, cx: &mut Context<Self>) {
-        self.app.read(cx).store.delete_outbox(id).ok();
+        self.scope(self.app.read(cx)).store.delete_outbox(id).ok();
+        let scope_key = self.active_scope(cx);
         self.app
-            .update(cx, |state, cx| state.refresh_local_previews(cx));
+            .update(cx, |state, cx| state.refresh_local_previews(&scope_key, cx));
     }
 
     fn delete_pending(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -2759,7 +2852,11 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let state = self.app.read(cx);
-        let (mode, engine, store) = (state.mode, state.engine.clone(), state.store.clone());
+        let (mode, engine, store) = (
+            state.mode,
+            self.scope(state).engine.clone(),
+            self.scope(state).store.clone(),
+        );
         let Some(current) = self.current.as_ref() else {
             return;
         };
@@ -2910,7 +3007,8 @@ impl ConversationView {
             return;
         }
         let state = self.app.read(cx);
-        let (mode, engine) = (state.mode, state.engine.clone());
+        let scope_key = state.shown.clone();
+        let (mode, engine) = (state.mode, state.engine_for(&scope_key));
         if mode.read_only {
             self.restore_unsent(
                 "Read-only mode: nothing was sent",
@@ -2993,7 +3091,7 @@ impl ConversationView {
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
             this.update_in(cx, |this, _, cx| {
-                this.finish_new_chat(&key, recipients_for_finish, result, cx)
+                this.finish_new_chat(&scope_key, &key, recipients_for_finish, result, cx)
             })
             .ok();
         })
@@ -3002,6 +3100,7 @@ impl ConversationView {
 
     fn finish_new_chat(
         &mut self,
+        scope_key: &ScopeKey,
         key: &str,
         user_ids: Vec<String>,
         result: Result<(Option<String>, Option<String>), tokio::sync::oneshot::error::RecvError>,
@@ -3015,8 +3114,8 @@ impl ConversationView {
         match (chat_id, error) {
             (Some(chat_id), None) => {
                 self.app.update(cx, |state, cx| {
-                    state.reload_sidebar(cx);
-                    state.select(Selection::Chat(chat_id), cx);
+                    state.reload_sidebar(scope_key, cx);
+                    state.select(Selection::chat(scope_key.clone(), chat_id), cx);
                 });
             }
             (created, error) => {
@@ -3043,9 +3142,13 @@ impl ConversationView {
         topic: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let (store, chats) = {
-            let state = self.app.read(cx);
-            (state.store.clone(), state.sidebar.chats.clone())
+        let (scope_key, store, chats) = {
+            let scope = self.app.read(cx).shown();
+            (
+                scope.key.clone(),
+                scope.store.clone(),
+                scope.sidebar.chats.clone(),
+            )
         };
         let people: Vec<(String, String)> = recipients
             .iter()
@@ -3070,8 +3173,8 @@ impl ConversationView {
         let _ = store.upsert_chats(std::slice::from_ref(&chat));
         let _ = store.upsert_messages(std::slice::from_ref(&message));
         self.app.update(cx, |state, cx| {
-            state.reload_sidebar(cx);
-            state.select(Selection::Chat(chat.id.clone()), cx);
+            state.reload_sidebar(&scope_key, cx);
+            state.select(Selection::chat(scope_key.clone(), chat.id.clone()), cx);
         });
     }
 
@@ -3081,11 +3184,27 @@ impl ConversationView {
             .map(|current| current.selection.conversation_id().to_owned())
     }
 
+    fn scope_key(&self) -> Option<&ScopeKey> {
+        self.current
+            .as_ref()
+            .map(|current| &current.selection.scope)
+    }
+
+    /// The scope of the open conversation; the shown one while none is open.
+    fn scope<'a>(&self, state: &'a AppState) -> &'a Scope {
+        self.scope_key()
+            .and_then(|key| state.scope(key))
+            .unwrap_or_else(|| state.shown())
+    }
+
+    fn active_scope(&self, cx: &App) -> ScopeKey {
+        self.scope(self.app.read(cx)).key.clone()
+    }
+
     fn own_record(&self, message_id: &str, cx: &App) -> Option<MessageRecord> {
         let conversation_id = self.conversation_id()?;
         let my_user_id = self.row_context(cx).my_user_id?;
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .store
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
             .ok()?
@@ -3177,7 +3296,7 @@ impl ConversationView {
     }
 
     fn toolbar_visible(&self, key: &str, cx: &App) -> bool {
-        let row_trigger = (!self.app.read(cx).actions_on_right_click)
+        let row_trigger = (!self.scope(self.app.read(cx)).actions_on_right_click)
             .then_some(self.hovered_message.as_deref())
             .flatten();
         self.toolbar_suppressed.as_deref() != Some(key)
@@ -3226,7 +3345,11 @@ impl ConversationView {
             return ReactionAttempt::Blocked;
         };
         let state = self.app.read(cx);
-        let (mode, engine, store) = (state.mode, state.engine.clone(), state.store.clone());
+        let (mode, engine, store) = (
+            state.mode,
+            self.scope(state).engine.clone(),
+            self.scope(state).store.clone(),
+        );
         let engine = engine.filter(|_| !mode.read_only);
         if !mode.demo && engine.is_none() {
             self.show_notice("Read-only mode: reaction not sent", cx);
@@ -3340,7 +3463,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let wanted = reaction_glyph(glyph);
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         if let Some(proposal_id) = accepted_proposal.filter(|_| outcome.is_ok()) {
             crate::agent_api::resolve_reaction_proposal(
                 conversation_id,
@@ -3406,10 +3529,10 @@ impl ConversationView {
             excerpt: reply_excerpt(&record),
             scheduled: None,
         };
-        let in_chat = matches!(
-            self.current.as_ref().map(|current| &current.selection),
-            Some(Selection::Chat(_))
-        );
+        let in_chat = self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.selection.is_chat());
         let mentions = if in_chat {
             teams_core::user_mention_inputs(&record)
         } else {
@@ -3459,7 +3582,11 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (mode, engine, store) = (state.mode, state.engine.clone(), state.store.clone());
+        let (mode, engine, store) = (
+            state.mode,
+            self.scope(state).engine.clone(),
+            self.scope(state).store.clone(),
+        );
         if mode.demo {
             if let Some(mut record) = self.own_record(&edit.message_id, cx) {
                 record.body_html = outgoing.html();
@@ -3534,8 +3661,7 @@ impl ConversationView {
             return;
         };
         let record = self
-            .app
-            .read(cx)
+            .scope(self.app.read(cx))
             .store
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
             .ok()
@@ -3555,7 +3681,7 @@ impl ConversationView {
         let Some(conversation_id) = self.conversation_id() else {
             return;
         };
-        let scope = CardScope::message(&conversation_id, key, card_index);
+        let scope = CardScope::message(&self.active_scope(cx), &conversation_id, key, card_index);
         self.app.update(cx, |state, cx| {
             state.refresh_card_manually(scope, action, cx)
         });
@@ -3565,8 +3691,9 @@ impl ConversationView {
         let Some(conversation_id) = self.conversation_id() else {
             return;
         };
+        let scope_key = self.active_scope(cx);
         self.app.update(cx, |state, cx| {
-            state.translate_message(&conversation_id, key, cx)
+            state.translate_message(&scope_key, &conversation_id, key, cx)
         });
     }
 
@@ -3734,19 +3861,19 @@ impl ConversationView {
             }) as Action
         });
         let chat_id = self.chat_id();
-        let state = self.app.read(cx);
+        let scope = self.scope(self.app.read(cx));
         let saved = self
             .conversation_id()
-            .is_some_and(|conversation_id| state.is_saved(&conversation_id, key));
-        let quick = state.quick_reactions();
+            .is_some_and(|conversation_id| scope.is_saved(&conversation_id, key));
+        let quick = scope.quick_reactions();
         let in_chat = chat_id.is_some();
         let pin_conversation_id = self.pin_conversation_id();
         let pinned = pin_conversation_id
             .as_deref()
-            .is_some_and(|conversation_id| state.is_pinned(conversation_id, key));
+            .is_some_and(|conversation_id| scope.is_pinned(conversation_id, key));
         let pinnable = in_chat
             || pin_conversation_id.as_deref().is_some_and(|channel_id| {
-                state
+                scope
                     .message_record(channel_id, key)
                     .is_some_and(|record| record.reply_to_id.is_none())
             });
@@ -3828,7 +3955,7 @@ impl ConversationView {
             Ok(Err(error)) => Some(short_error(&error)),
             Err(error) => Some(short_error(&error)),
         };
-        let store = self.app.read(cx).store.clone();
+        let store = self.scope(self.app.read(cx)).store.clone();
         match failure {
             None => {
                 store.delete_outbox(key).ok();
@@ -3843,8 +3970,9 @@ impl ConversationView {
                 }
             }
         }
+        let scope_key = self.active_scope(cx);
         self.app
-            .update(cx, |state, cx| state.refresh_local_previews(cx));
+            .update(cx, |state, cx| state.refresh_local_previews(&scope_key, cx));
         self.rebuild(false, cx);
     }
 
@@ -3864,9 +3992,18 @@ impl ConversationView {
 
     fn render_drop_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let target = match self.current.as_ref().map(|current| &current.selection) {
-            Some(Selection::Chat(_)) => DropTarget::Chat,
-            Some(Selection::Channel(_)) if self.shared_active() => DropTarget::Library,
-            Some(Selection::Channel(_)) => DropTarget::Channel,
+            Some(Selection {
+                target: Target::Chat(_),
+                ..
+            }) => DropTarget::Chat,
+            Some(Selection {
+                target: Target::Channel(_),
+                ..
+            }) if self.shared_active() => DropTarget::Library,
+            Some(Selection {
+                target: Target::Channel(_),
+                ..
+            }) => DropTarget::Channel,
             None => DropTarget::NewChat,
         };
         let title = self
@@ -4044,7 +4181,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let app = self.app.read(cx);
-        let directory = &app.directory;
+        let directory = &self.scope(app).directory;
         let me = directory.me.as_ref();
         let mut lead: Option<AnyElement> = None;
         let mut subline = String::new();
@@ -4054,8 +4191,17 @@ impl ConversationView {
         let mut external: Option<Div> = None;
         let mut header_title = current.title.clone();
         match &current.selection {
-            Selection::Chat(chat_id) => {
-                if let Some(chat) = app.sidebar.chats.iter().find(|chat| &chat.id == chat_id) {
+            Selection {
+                target: Target::Chat(chat_id),
+                ..
+            } => {
+                if let Some(chat) = self
+                    .scope(app)
+                    .sidebar
+                    .chats
+                    .iter()
+                    .find(|chat| &chat.id == chat_id)
+                {
                     let faces = others(chat, me);
                     let face = |(user_id, name): (Option<String>, String)| Face { user_id, name };
                     let first = faces.first().cloned().map(face);
@@ -4085,7 +4231,11 @@ impl ConversationView {
                             _ => String::new(),
                         };
                         if is_one_on_one(chat) && !is_notes_chat(chat_id) {
-                            stack = Some(add_people_button(&self.app, chat_id));
+                            stack = Some(add_people_button(
+                                &self.app,
+                                &self.active_scope(cx),
+                                chat_id,
+                            ));
                         }
                         if user_id.is_some_and(|id| directory.is_external(id)) {
                             external = Some(chat_header_actions::external_badge());
@@ -4101,6 +4251,7 @@ impl ConversationView {
                             rename = Some(group_name_button(
                                 &self.app,
                                 &self.group_name,
+                                &self.active_scope(cx),
                                 chat_id,
                                 &chat.title,
                             ));
@@ -4112,6 +4263,7 @@ impl ConversationView {
                         lead = Some(spec_avatar(directory, &pair, 36., theme::surface()));
                         stack = Some(members_popover(
                             &self.app,
+                            &self.active_scope(cx),
                             chat_id,
                             chat_header_actions::member_count(chat.members.len())
                                 .debug_selector(|| MEMBERS_BUTTON.into()),
@@ -4119,8 +4271,11 @@ impl ConversationView {
                     }
                 }
             }
-            Selection::Channel(channel_id) => {
-                let team = app.sidebar.teams.iter().find(|entry| {
+            Selection {
+                target: Target::Channel(channel_id),
+                ..
+            } => {
+                let team = self.scope(app).sidebar.teams.iter().find(|entry| {
                     entry
                         .channels
                         .iter()
@@ -4131,7 +4286,8 @@ impl ConversationView {
                         (entry.team.name.as_str(), entry.team.id.as_str())
                     });
                 let photo = team.and_then(|entry| {
-                    app.directory
+                    self.scope(app)
+                        .directory
                         .avatar(&teams_core::team_avatar_key(&entry.team.id))
                 });
                 lead = Some(team_avatar(photo, name, key, 36., 9.));
@@ -4203,7 +4359,7 @@ impl ConversationView {
         let inline_tabs = tabs.map(|tabs| h_flex().h_full().flex_1().child(tabs));
         let overflow = self.header_overflows();
         let divided = !overflow
-            && matches!(current.selection, Selection::Chat(_))
+            && current.selection.is_chat()
             && (!call_controls.is_empty() || stack.is_some());
         header
             .relative()
@@ -4269,13 +4425,10 @@ impl ConversationView {
     }
 
     fn pop_in_button(&self, current: &Current) -> Option<AnyElement> {
-        let Selection::Chat(chat_id) = &current.selection else {
-            return None;
-        };
-        if !self.popped_out {
+        if !current.selection.is_chat() || !self.popped_out {
             return None;
         }
-        let (app, chat_id) = (self.app.clone(), chat_id.clone());
+        let (app, selection) = (self.app.clone(), current.selection.clone());
         Some(
             Button::new("chat-pop-in")
                 .icon(IconName::SquareArrowDownLeft)
@@ -4284,7 +4437,7 @@ impl ConversationView {
                 .rounded(px(8.))
                 .tooltip(chat_pop_out::POP_IN_TOOLTIP)
                 .on_click(move |_, window, cx| {
-                    chat_pop_out::return_to_main_window(&app, &chat_id, window, cx)
+                    chat_pop_out::return_to_main_window(&app, &selection, window, cx)
                 })
                 .into_any_element(),
         )
@@ -4339,6 +4492,7 @@ impl Render for ConversationView {
         let env = RenderEnv {
             view: cx.weak_entity(),
             app: self.app.clone(),
+            scope: self.active_scope(cx),
             highlighted: self.highlighted_message.clone(),
             drafting,
             reply_editor: self.reply_root.clone().zip(self.reply_composer.clone()),
@@ -4352,7 +4506,10 @@ impl Render for ConversationView {
             .render_pin_banner(cx)
             .filter(|_| !drafting && !self.shared_active() && !self.recap_active());
         let timeline_top_inset = pin_banner_inset(pin_banner.is_some());
-        let comfy = self.app.read(cx).account_chat_settings().message_density
+        let comfy = self
+            .scope(self.app.read(cx))
+            .account_chat_settings()
+            .message_density
             != teams_core::MessageDensity::Compact;
         let typing_line = self.render_typing_line(cx);
         let typing_offset = {
@@ -4376,12 +4533,12 @@ impl Render for ConversationView {
                     Some(Row::Message(message)) => {
                         let actions = env.message_actions(message, window, cx);
                         let state = env.app.read(cx);
-                        render_message_row(message, index, actions, &state.directory, cx)
+                        render_message_row(message, index, actions, &env.scope(state).directory, cx)
                     }
                     Some(Row::Post(post)) => {
                         let actions = env.post_actions(post, window, cx);
                         let state = env.app.read(cx);
-                        render_post(post, index, actions, &state.directory, cx)
+                        render_post(post, index, actions, &env.scope(state).directory, cx)
                     }
                     Some(Row::Skeleton(skeleton)) => render_skeleton_row(skeleton, index),
                     Some(Row::LoadOlder) => {
@@ -4429,7 +4586,7 @@ impl Render for ConversationView {
                             .pb(px(16.))
                             .child(match start.user_id.as_deref() {
                                 Some(user_id) if is_bot_id(user_id) => bot_tile(
-                                    &state.directory,
+                                    &env.scope(state).directory,
                                     &Face {
                                         user_id: Some(user_id.to_owned()),
                                         name: start.title.clone(),
@@ -4437,7 +4594,7 @@ impl Render for ConversationView {
                                     56.,
                                 ),
                                 user_id => person_avatar(
-                                    &state.directory,
+                                    &env.scope(state).directory,
                                     user_id,
                                     &start.avatar_name,
                                     56.,
@@ -4547,13 +4704,13 @@ impl Render for ConversationView {
         let body = if drafting && self.current.is_none() && self.rows.borrow().is_empty() {
             let draft = self.draft.read(cx);
             let group_name = draft.group_name(cx);
-            draft.render_empty(&self.app.read(cx).directory, &group_name)
+            draft.render_empty(&self.scope(self.app.read(cx)).directory, &group_name)
         } else if self.shared_active() {
             self.render_shared(cx)
         } else if self.recap_active() {
             self.render_recap(cx)
         } else if let Some(start) = self.notes_space() {
-            notes_space::render_notes_space(&self.app.read(cx).directory, &start)
+            notes_space::render_notes_space(&self.scope(self.app.read(cx)).directory, &start)
         } else if empty_channel {
             div()
                 .size_full()
@@ -4765,14 +4922,14 @@ fn progress_bar() -> impl IntoElement {
         )
 }
 
-fn add_people_button(app: &Entity<AppState>, chat_id: &str) -> AnyElement {
-    let (app, chat_id) = (app.clone(), chat_id.to_owned());
+fn add_people_button(app: &Entity<AppState>, scope: &ScopeKey, chat_id: &str) -> AnyElement {
+    let (app, scope, chat_id) = (app.clone(), scope.clone(), chat_id.to_owned());
     Button::new("chat-add-people")
         .ghost()
         .compact()
         .icon(IconName::UserPlus)
         .tooltip("Add people")
-        .on_click(move |_, window, cx| open_add_people(&app, &chat_id, true, window, cx))
+        .on_click(move |_, window, cx| open_add_people(&app, &scope, &chat_id, true, window, cx))
         .into_any_element()
 }
 
@@ -4790,6 +4947,7 @@ fn runway(content: impl IntoElement, comfy: bool) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
 
     use super::{
@@ -4840,7 +4998,13 @@ mod tests {
         let settings = Arc::new(Store::open_in_memory().unwrap());
         crate::demo::seed(&store);
         let view = cx.update(|cx| {
-            let app = cx.new(|_| AppState::new(store, settings, Mode::default()));
+            let app = cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            });
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| ConversationView::new(app, window, cx))
             })
@@ -4891,9 +5055,13 @@ mod tests {
         };
         let (handle, app, _view) = cx.update(|cx| {
             let app = cx.new(|_| {
-                let mut state = AppState::new(store, settings, mode);
+                let mut state = AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                    settings,
+                    mode,
+                );
                 crate::demo::seed_directory(&mut state);
-                state.selection = Some(crate::demo::first_selection());
+                state.selection = Some(crate::demo::first_selection(state.shown()));
                 state
             });
             let shared = app.clone();
@@ -4923,9 +5091,13 @@ mod tests {
             assert!(!state.new_chat);
             assert_eq!(
                 state.selection,
-                Some(Selection::Chat("demo-chat-new-1".to_owned()))
+                Some(Selection::chat(
+                    ScopeKey::home(AccountId::PRIMARY),
+                    "demo-chat-new-1"
+                ))
             );
             let chat = state
+                .shown()
                 .sidebar
                 .chats
                 .iter()
@@ -4948,9 +5120,13 @@ mod tests {
         };
         let (handle, app) = cx.update(|cx| {
             let app = cx.new(|_| {
-                let mut state = AppState::new(store, settings, mode);
+                let mut state = AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                    settings,
+                    mode,
+                );
                 crate::demo::seed_directory(&mut state);
-                state.selection = Some(crate::demo::first_selection());
+                state.selection = Some(crate::demo::first_selection(state.shown()));
                 state
             });
             let shared = app.clone();
@@ -4972,7 +5148,10 @@ mod tests {
         cx.update(|cx| {
             let state = app.read(cx);
             assert!(!state.new_chat);
-            assert_eq!(state.selection, Some(crate::demo::first_selection()));
+            assert_eq!(
+                state.selection,
+                Some(crate::demo::first_selection(state.shown()))
+            );
         });
     }
 

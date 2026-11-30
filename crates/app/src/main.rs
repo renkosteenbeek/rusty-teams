@@ -38,6 +38,7 @@ use crate::app_state::{AppState, Mode};
 use crate::call::remote_command::{
     ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
 };
+use crate::scope::{AccountId, Scope, ScopeKey};
 use views::shell::{AppShell, OpenTarget, Startup, bind_keys};
 
 const LINUX_APP_ID: &str = "rusty-teams";
@@ -273,6 +274,10 @@ fn main() {
         open_store(&path)
     };
     let store = Arc::new(store);
+    let scope_key = match orgs.active_guest() {
+        Some(org) => ScopeKey::guest(AccountId::PRIMARY, &org.id),
+        None => ScopeKey::home(AccountId::PRIMARY),
+    };
     let stored_diag = settings
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
@@ -307,16 +312,15 @@ fn main() {
         #[cfg(not(windows))]
         let transport = transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
         let activity = user_activity::track(user_input.clone());
-        let guest_tenant = orgs.active_guest().map(|org| org.id.clone());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        linux_browser::set_sign_in_tenant(guest_tenant.clone());
+        linux_browser::set_sign_in_tenant(scope_key.tenant_id().map(str::to_owned));
         let mut backend_events = backend::start(
+            scope_key.clone(),
             store.clone(),
             settings.clone(),
             transport,
             !arguments.read_only,
             activity,
-            guest_tenant,
         );
         app_base::runtime::handle().spawn(async move {
             while let Some(event) = backend_events.recv().await {
@@ -350,7 +354,8 @@ fn main() {
             theme::apply(cx);
             bind_keys(cx);
             let state = cx.new(|_| {
-                let mut state = AppState::new(store.clone(), settings.clone(), mode);
+                let scope = Scope::open(scope_key, store.clone(), mode);
+                let mut state = AppState::new(scope, settings.clone(), mode);
                 state.start_on_channels = arguments.channels_tab;
                 state.orgs = orgs;
                 state

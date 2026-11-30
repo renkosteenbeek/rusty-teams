@@ -77,7 +77,7 @@ impl ConversationView {
             .scheduled_failure
             .as_ref()
             .map(|failure| failure.draft_id.as_str());
-        let drafts = &self.app.read(cx).scheduled;
+        let drafts = &self.scope(self.app.read(cx)).scheduled;
         if self.in_feed() {
             return scheduled_feed_rows(
                 drafts,
@@ -98,8 +98,7 @@ impl ConversationView {
     }
 
     fn scheduled_draft(&self, draft_id: &str, cx: &App) -> Option<ScheduledDraft> {
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .scheduled
             .iter()
             .find(|draft| draft_key(draft) == draft_id)
@@ -108,7 +107,11 @@ impl ConversationView {
 
     fn scheduled_engine(&mut self, cx: &mut Context<Self>) -> Option<Arc<Engine>> {
         let state = self.app.read(cx);
-        let engine = state.engine.clone().filter(|_| !state.mode.read_only);
+        let engine = self
+            .scope(state)
+            .engine
+            .clone()
+            .filter(|_| !state.mode.read_only);
         if engine.is_none() {
             self.notice = Some("Read-only mode: nothing was changed".to_owned());
             cx.notify();
@@ -138,8 +141,10 @@ impl ConversationView {
         let html = outgoing.html();
         if self.app.read(cx).mode.demo {
             let draft = demo_draft(&inner_thread_id, &html, send_at);
-            self.app
-                .update(cx, |state, cx| state.scheduled_upserted(draft, cx));
+            let scope_key = self.active_scope(cx);
+            self.app.update(cx, |state, cx| {
+                state.scheduled_upserted(&scope_key, draft, cx)
+            });
             self.finish_scheduling(&conversation_id, window, cx);
             return;
         }
@@ -158,12 +163,14 @@ impl ConversationView {
                 .schedule_message(&target, thread_root_id.as_deref(), &html, send_at)
                 .await
         });
+        let scope_key = self.active_scope(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(Ok(draft)) => {
-                    this.app
-                        .update(cx, |state, cx| state.scheduled_upserted(draft, cx));
+                    this.app.update(cx, |state, cx| {
+                        state.scheduled_upserted(&scope_key, draft, cx)
+                    });
                     this.finish_scheduling(&conversation_id, window, cx);
                 }
                 Ok(Err(error)) => this.fail_scheduling(&short_error(&error), cx),
@@ -308,6 +315,7 @@ impl ConversationView {
             return;
         };
         let (call_draft, call_action) = (draft.clone(), action.clone());
+        let scope_key = self.active_scope(cx);
         let receiver = runtime::spawn(async move {
             match call_action {
                 ScheduledAction::Update(html) => {
@@ -324,8 +332,9 @@ impl ConversationView {
                 this.scheduled_in_flight.remove(&draft.id);
                 match result {
                     Ok(Ok(Some(updated))) => {
-                        this.app
-                            .update(cx, |state, cx| state.scheduled_upserted(updated, cx));
+                        this.app.update(cx, |state, cx| {
+                            state.scheduled_upserted(&scope_key, updated, cx)
+                        });
                         this.rebuild(false, cx);
                     }
                     Ok(Ok(None)) => this.apply_scheduled_change(&draft, &action, cx),
@@ -355,15 +364,22 @@ impl ConversationView {
                     html: html.clone(),
                     ..draft.clone()
                 };
-                self.app
-                    .update(cx, |state, cx| state.scheduled_upserted(updated, cx));
+                let scope_key = self.active_scope(cx);
+                self.app.update(cx, |state, cx| {
+                    state.scheduled_upserted(&scope_key, updated, cx)
+                });
             }
-            ScheduledAction::Delete => self
-                .app
-                .update(cx, |state, cx| state.scheduled_removed(&draft.id, cx)),
+            ScheduledAction::Delete => {
+                let scope_key = self.active_scope(cx);
+                self.app.update(cx, |state, cx| {
+                    state.scheduled_removed(&scope_key, &draft.id, cx)
+                })
+            }
             ScheduledAction::SendNow => {
-                self.app
-                    .update(cx, |state, cx| state.scheduled_removed(&draft.id, cx));
+                let scope_key = self.active_scope(cx);
+                self.app.update(cx, |state, cx| {
+                    state.scheduled_removed(&scope_key, &draft.id, cx)
+                });
                 self.deliver_now(draft, cx);
             }
         }
@@ -372,7 +388,10 @@ impl ConversationView {
 
     fn deliver_now(&mut self, draft: &ScheduledDraft, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (Some(engine), store) = (state.engine.clone(), state.store.clone()) else {
+        let (Some(engine), store) = (
+            self.scope(state).engine.clone(),
+            self.scope(state).store.clone(),
+        ) else {
             return;
         };
         if state.mode.demo {
@@ -398,8 +417,9 @@ impl ConversationView {
             store.put_outbox(&record).ok();
         }
         let app = self.app.clone();
+        let scope_key = self.active_scope(cx);
         app.update(cx, |state, cx| {
-            state.outbox_changed(conversation_id.clone(), cx)
+            state.outbox_changed(&scope_key, conversation_id.clone(), cx)
         });
         let delivery_target = conversation_id.clone();
         let receiver = runtime::spawn(async move {
@@ -422,7 +442,9 @@ impl ConversationView {
                 None => store.delete_outbox(&outbox_id).ok(),
                 Some(error) => store.mark_outbox_failed(&outbox_id, &error).ok(),
             };
-            app.update(cx, |state, cx| state.outbox_changed(conversation_id, cx));
+            app.update(cx, |state, cx| {
+                state.outbox_changed(&scope_key, conversation_id, cx)
+            });
         })
         .detach();
     }

@@ -97,7 +97,7 @@ impl CallWindowView {
         match (thread, &self.call_chat) {
             (Some(wanted), Some((open, _))) if &wanted == open => {}
             (Some(wanted), _) => {
-                let selection = Selection::Chat(wanted.clone());
+                let selection = Selection::chat(self.app.read(cx).shown.clone(), wanted.clone());
                 let app = self.app.clone();
                 let view = cx.new(|cx| ConversationView::pinned_to(app, selection, window, cx));
                 self.call_chat = Some((wanted, view));

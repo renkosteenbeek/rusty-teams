@@ -19,6 +19,7 @@ use crate::emoji;
 use crate::emoticons;
 use crate::gifs::{self, GifError};
 use crate::remote_image::{RemoteImage, image_source};
+use crate::scope::{Scope, ScopeKey};
 use crate::stickers::{self, Sticker};
 use crate::theme;
 
@@ -107,6 +108,7 @@ pub enum FunPickerEvent {
 
 pub struct FunPicker {
     app: Entity<AppState>,
+    scope: ScopeKey,
     input: Entity<InputState>,
     tab: Tab,
     query: String,
@@ -200,9 +202,11 @@ impl FunPicker {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(Tab::Emoji.placeholder()));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         let recent = emoji::Recent::load(&app.read(cx).settings);
-        let skin_tone = teams_core::skin_tone(&app.read(cx).store);
+        let scope = app.read(cx).shown.clone();
+        let skin_tone = teams_core::skin_tone(&app.read(cx).shown().store);
         FunPicker {
             app,
+            scope,
             input,
             tab: Tab::Emoji,
             query: String::new(),
@@ -222,6 +226,15 @@ impl FunPicker {
         }
     }
 
+    /// The account the picked emoji, GIFs and stickers are sent from.
+    pub fn set_scope(&mut self, scope: ScopeKey) {
+        self.scope = scope;
+    }
+
+    fn owner<'a>(&self, state: &'a AppState) -> &'a Scope {
+        state.scope(&self.scope).unwrap_or_else(|| state.shown())
+    }
+
     pub fn set_popover(&mut self, popover: WeakEntity<PopoverState>) {
         self.popover = Some(popover);
     }
@@ -229,7 +242,7 @@ impl FunPicker {
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
         self.recent.reload(&state.settings);
-        self.skin_tone = teams_core::skin_tone(&state.store);
+        self.skin_tone = teams_core::skin_tone(&self.owner(state).store);
         self.tone_menu = None;
         self.tab = state
             .settings
@@ -311,7 +324,7 @@ impl FunPicker {
         let query = self.query.clone();
         let (demo, engine) = {
             let state = self.app.read(cx);
-            (state.mode.demo, state.engine.clone())
+            (state.mode.demo, self.owner(state).engine.clone())
         };
         self.gif_task = Some(cx.spawn(async move |this, cx| {
             if debounce {

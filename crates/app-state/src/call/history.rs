@@ -218,20 +218,23 @@ pub fn demo_call_log(now: DateTime<Utc>) -> Vec<CallLogEntry> {
 impl AppState {
     pub fn refresh_call_history(&mut self, cx: &mut Context<Self>) {
         if self.mode.demo {
-            self.call_history = demo_call_log(Utc::now());
+            self.shown_mut().call_history = demo_call_log(Utc::now());
             self.calls_list.invalidate();
             cx.emit(AppEvent::CallHistory);
             cx.notify();
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let key = self.shown.clone();
+        let Some(engine) = self.engine_for(&key) else {
             return;
         };
         let receiver = runtime::spawn(async move { engine.list_call_logs().await });
         cx.spawn(async move |this, cx| match receiver.await {
             Ok(Ok(entries)) => {
                 this.update(cx, |state, cx| {
-                    state.call_history = entries;
+                    if let Some(scope) = state.scope_mut(&key) {
+                        scope.call_history = entries;
+                    }
                     state.calls_list.invalidate();
                     cx.emit(AppEvent::CallHistory);
                     cx.notify();
@@ -259,7 +262,8 @@ impl AppState {
     }
 
     pub fn one_on_one_chat_with(&self, user_id: &str) -> Option<String> {
-        self.sidebar
+        self.shown()
+            .sidebar
             .chats
             .iter()
             .find(|chat| {
@@ -275,6 +279,7 @@ impl AppState {
     fn chat_of_call_row(&self, row: &CallRow) -> Option<String> {
         match (&row.thread_id, &row.user_id) {
             (Some(thread_id), _) => self
+                .shown()
                 .sidebar
                 .chats
                 .iter()
@@ -302,7 +307,7 @@ impl AppState {
             NO_CHAT_NOTICE
         };
         match self.chat_of_call_row(row) {
-            Some(chat_id) => self.select(Selection::Chat(chat_id), cx),
+            Some(chat_id) => self.select(Selection::chat(self.shown.clone(), chat_id), cx),
             None => self.raise_notice(notice.to_owned(), None, cx),
         }
     }

@@ -72,7 +72,7 @@ const HIDE_IN_CALLS: Toggle = Toggle {
 };
 
 pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &App) -> Div {
-    let account = app.read(cx).account_chat_settings().notifications;
+    let account = app.read(cx).shown().account_chat_settings().notifications;
     let mut current = center.read(cx).settings().clone();
     let corner = current.corner;
     let sounds = current.sounds.clone();
@@ -217,6 +217,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
 
 fn followed_rows(app: &Entity<AppState>, cx: &App) -> Vec<Div> {
     app.read(cx)
+        .shown()
         .followed_presence
         .iter()
         .enumerate()
@@ -227,8 +228,9 @@ fn followed_rows(app: &Entity<AppState>, cx: &App) -> Vec<Div> {
                 "",
                 text_button(("settings-unfollow-presence", index), TURN_OFF).on_click(
                     move |_, _, cx| {
+                        let scope_key = app.read(cx).shown.clone();
                         app.update(cx, |state, cx| {
-                            state.set_presence_followed(&user_id, &name, false, cx)
+                            state.set_presence_followed(&scope_key, &user_id, &name, false, cx)
                         })
                     },
                 ),

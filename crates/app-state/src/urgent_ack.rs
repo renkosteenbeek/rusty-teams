@@ -7,6 +7,7 @@ use store::{MessageImportance, MessageRecord};
 use crate::app_state::AppState;
 use crate::notify::urgent_repeat::{REPEAT_INTERVAL_MINUTES, REPEAT_WINDOW_MINUTES};
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 const RECENT_MESSAGES: usize = 30;
 
@@ -35,21 +36,24 @@ pub fn urgent_to_ack(
 }
 
 impl AppState {
-    pub fn ack_urgent_messages(&mut self, chat_id: &str, _cx: &mut Context<Self>) {
+    pub fn ack_urgent_messages(&mut self, key: &ScopeKey, chat_id: &str, _cx: &mut Context<Self>) {
         if self.mode.demo || self.mode.read_only {
             return;
         }
-        let (Some(engine), Some(me)) = (self.engine.clone(), self.directory.me.as_ref()) else {
+        let Some(scope) = self.scope_mut(key) else {
             return;
         };
-        let Ok(records) = self.store.messages(chat_id, None, RECENT_MESSAGES) else {
+        let (Some(engine), Some(me)) = (scope.engine.clone(), scope.directory.me.as_ref()) else {
             return;
         };
-        let message_ids = urgent_to_ack(&records, &me.user_id, Utc::now(), &self.acked_urgent);
+        let Ok(records) = scope.store.messages(chat_id, None, RECENT_MESSAGES) else {
+            return;
+        };
+        let message_ids = urgent_to_ack(&records, &me.user_id, Utc::now(), &scope.acked_urgent);
         if message_ids.is_empty() {
             return;
         }
-        self.acked_urgent.extend(message_ids.iter().cloned());
+        scope.acked_urgent.extend(message_ids.iter().cloned());
         let chat_id = chat_id.to_owned();
         drop(runtime::spawn(async move {
             for message_id in message_ids {

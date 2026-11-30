@@ -21,7 +21,11 @@ impl ConversationView {
             return None;
         }
         let conversation_id = self.conversation_id()?;
-        let notice = self.app.read(cx).absence_notice(&conversation_id)?;
+        let scope_key = self.active_scope(cx);
+        let notice = self
+            .app
+            .read(cx)
+            .absence_notice(&scope_key, &conversation_id)?;
         let app = self.app.clone();
         Some(
             h_flex()
@@ -59,7 +63,7 @@ impl ConversationView {
                         .child(icon(IconName::Close, 14., theme::text_muted()))
                         .on_click(move |_, _, cx| {
                             app.update(cx, |state, cx| {
-                                state.dismiss_absence_notice(&conversation_id, cx)
+                                state.dismiss_absence_notice(&scope_key, &conversation_id, cx)
                             });
                         }),
                 )

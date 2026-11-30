@@ -158,12 +158,17 @@ impl AppState {
         let wanted = if self.mode.demo {
             let offline = std::env::var_os(DEMO_OFFLINE_VARIABLE).is_some();
             if offline {
-                self.last_sync
+                self.shown_mut()
+                    .last_sync
                     .get_or_insert_with(|| Utc::now() - DEMO_LAST_SYNC_AGO);
             }
             offline.then_some(BannerKind::Offline)
         } else {
-            banner_kind(&self.connection, self.live, &self.browser_sign_in)
+            banner_kind(
+                &self.shown().connection,
+                self.shown().live,
+                &self.browser_sign_in,
+            )
         };
         let before = self.connection_banner.visible();
         let recheck = self.connection_banner.update(wanted, Instant::now());
@@ -184,11 +189,11 @@ impl AppState {
     pub fn connection_banner_text(&self) -> Option<BannerText> {
         self.connection_banner
             .visible()
-            .map(|kind| banner_text(kind, self.last_sync))
+            .map(|kind| banner_text(kind, self.shown().last_sync))
     }
 
     pub fn retry_live(&mut self) {
-        if let Some(retry) = &self.live_retry {
+        if let Some(retry) = &self.shown().live_retry {
             retry.notify_one();
         }
     }

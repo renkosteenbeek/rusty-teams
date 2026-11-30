@@ -13,6 +13,7 @@ use crate::image_view_gallery::ViewerRequest;
 use crate::notice::short_error;
 use crate::rows::{message_text, reply_excerpt};
 use crate::runtime;
+use crate::scope::{Scope, ScopeKey};
 
 #[derive(Default)]
 pub struct SavedSet {
@@ -57,6 +58,7 @@ fn saved_key(item: &SavedMessage) -> (String, String) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardSource {
+    pub scope: ScopeKey,
     pub conversation_id: String,
     /// 1 to 5 messages, oldest first.
     pub messages: Vec<ForwardItem>,
@@ -96,7 +98,7 @@ fn saved_entry(record: &MessageRecord, is_channel: bool) -> SavedMessage {
     }
 }
 
-impl AppState {
+impl Scope {
     pub fn message_record(&self, conversation_id: &str, message_id: &str) -> Option<MessageRecord> {
         self.store
             .messages_by_id(conversation_id, &[message_id.to_owned()])
@@ -118,16 +120,21 @@ impl AppState {
             .iter()
             .any(|pin| pin.message_id == message_id)
     }
+}
 
-    pub fn refresh_saved(&mut self, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone() else {
+impl AppState {
+    pub fn refresh_saved(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine_for(key) else {
             return;
         };
         let receiver = runtime::spawn(async move { engine.list_saved().await });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(items)) = receiver.await {
                 this.update(cx, |state, cx| {
-                    state.saved.replace(items);
+                    if let Some(scope) = state.scope_mut(&key) {
+                        scope.saved.replace(items);
+                    }
                     cx.emit(AppEvent::Saved);
                     cx.notify();
                 })
@@ -139,40 +146,53 @@ impl AppState {
 
     pub fn toggle_saved(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let existing = self
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let existing = scope
             .saved
             .items()
             .iter()
             .find(|item| item.conversation_id == conversation_id && item.message_id == message_id)
             .cloned();
         match existing {
-            Some(entry) => self.set_saved(entry, false, cx),
+            Some(entry) => self.set_saved(key, entry, false, cx),
             None => {
-                let Some(record) = self.message_record(conversation_id, message_id) else {
+                let Some(record) = scope.message_record(conversation_id, message_id) else {
                     return;
                 };
-                let is_channel = matches!(
-                    selection_for(&self.sidebar, conversation_id),
-                    Some(Selection::Channel(_))
-                );
-                self.set_saved(saved_entry(&record, is_channel), true, cx);
+                let is_channel = selection_for(scope, conversation_id)
+                    .is_some_and(|selection| selection.is_channel());
+                self.set_saved(key, saved_entry(&record, is_channel), true, cx);
             }
         }
     }
 
-    pub fn set_saved(&mut self, entry: SavedMessage, saved: bool, cx: &mut Context<Self>) {
-        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+    pub fn set_saved(
+        &mut self,
+        key: &ScopeKey,
+        entry: SavedMessage,
+        saved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine_or_demo) = self.chat_action_engine(key, cx) else {
+            return;
+        };
+        let Some(scope) = self.scope_mut(key) else {
             return;
         };
         let restore = if saved {
-            self.saved.insert(entry.clone());
+            scope.saved.insert(entry.clone());
             None
         } else {
-            self.saved.remove(&entry.conversation_id, &entry.message_id)
+            scope
+                .saved
+                .remove(&entry.conversation_id, &entry.message_id)
         };
         cx.emit(AppEvent::Saved);
         cx.notify();
@@ -182,6 +202,7 @@ impl AppState {
         let (conversation_id, message_id) =
             (entry.conversation_id.clone(), entry.message_id.clone());
         let root_id = (entry.root_id != entry.message_id).then(|| entry.root_id.clone());
+        let key = key.clone();
         self.run_chat_action(
             if saved { "Save" } else { "Unsave" },
             async move {
@@ -190,12 +211,14 @@ impl AppState {
                     .await
             },
             move |state, cx| {
-                if saved {
-                    state
-                        .saved
-                        .remove(&entry.conversation_id, &entry.message_id);
-                } else {
-                    state.saved.insert(restore.unwrap_or(entry));
+                if let Some(scope) = state.scope_mut(&key) {
+                    if saved {
+                        scope
+                            .saved
+                            .remove(&entry.conversation_id, &entry.message_id);
+                    } else {
+                        scope.saved.insert(restore.unwrap_or(entry));
+                    }
                 }
                 cx.emit(AppEvent::Saved);
                 cx.notify();
@@ -205,45 +228,68 @@ impl AppState {
         );
     }
 
-    pub fn refresh_pins(&mut self, chat_id: &str, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone() else {
+    pub fn refresh_pins(&mut self, key: &ScopeKey, chat_id: &str, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine_for(key) else {
             return;
         };
         let chat_id = chat_id.to_owned();
         let requested_id = chat_id.clone();
         let receiver = runtime::spawn(async move { engine.chat_pins(&requested_id).await });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(pins)) = receiver.await {
-                this.update(cx, |state, cx| state.store_pins(&chat_id, pins, cx))
+                this.update(cx, |state, cx| state.store_pins(&key, &chat_id, pins, cx))
                     .ok();
             }
         })
         .detach();
     }
 
-    fn store_pins(&mut self, chat_id: &str, pins: Vec<PinnedMessage>, cx: &mut Context<Self>) {
-        self.pins.insert(chat_id.to_owned(), pins);
+    fn store_pins(
+        &mut self,
+        key: &ScopeKey,
+        chat_id: &str,
+        pins: Vec<PinnedMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        scope.pins.insert(chat_id.to_owned(), pins);
         cx.emit(AppEvent::Pins(chat_id.to_owned()));
         cx.notify();
     }
 
-    pub fn toggle_pinned(&mut self, chat_id: &str, message_id: &str, cx: &mut Context<Self>) {
-        let pinned = self.is_pinned(chat_id, message_id);
-        self.set_pinned(chat_id, message_id, !pinned, cx);
+    pub fn toggle_pinned(
+        &mut self,
+        key: &ScopeKey,
+        chat_id: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let pinned = scope.is_pinned(chat_id, message_id);
+        self.set_pinned(key, chat_id, message_id, !pinned, cx);
     }
 
     pub fn set_pinned(
         &mut self,
+        key: &ScopeKey,
         chat_id: &str,
         message_id: &str,
         pinned: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine_or_demo) = self.chat_action_engine(cx) else {
+        let Some(engine_or_demo) = self.chat_action_engine(key, cx) else {
             return;
         };
-        let channel = self.channel_name(chat_id).is_some();
-        let previous = self.pinned_messages(chat_id).to_vec();
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let channel = scope.channel_name(chat_id).is_some();
+        let previous = scope.pinned_messages(chat_id).to_vec();
         let parent_id = previous
             .iter()
             .find(|pin| pin.message_id == message_id)
@@ -263,7 +309,7 @@ impl AppState {
                 },
             );
         }
-        self.store_pins(chat_id, updated, cx);
+        self.store_pins(key, chat_id, updated, cx);
         let Some(engine) = engine_or_demo else {
             if channel {
                 self.raise_notice(post_pin_notice(pinned).to_owned(), None, cx);
@@ -284,8 +330,9 @@ impl AppState {
                     .await
             }
         };
+        let key = key.clone();
         let revert = move |state: &mut Self, cx: &mut Context<Self>| {
-            state.store_pins(&revert_chat, previous, cx)
+            state.store_pins(&key, &revert_chat, previous, cx)
         };
         if channel {
             self.run_channel_action(
@@ -308,11 +355,12 @@ impl AppState {
 
     pub fn copy_message_link(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.engine_for(key) else {
             if !self.mode.demo {
                 return;
             }
@@ -344,15 +392,17 @@ impl AppState {
 
     pub fn request_forward(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) {
-        self.request_forward_messages(conversation_id, &[message_id.to_owned()], cx);
+        self.request_forward_messages(key, conversation_id, &[message_id.to_owned()], cx);
     }
 
     pub fn request_forward_messages(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         message_ids: &[String],
         cx: &mut Context<Self>,
@@ -361,9 +411,12 @@ impl AppState {
             self.raise_notice("Read-only mode: message not forwarded".to_owned(), None, cx);
             return;
         }
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
         let mut records: Vec<MessageRecord> = message_ids
             .iter()
-            .filter_map(|message_id| self.message_record(conversation_id, message_id))
+            .filter_map(|message_id| scope.message_record(conversation_id, message_id))
             .collect();
         if records.is_empty() {
             return;
@@ -372,6 +425,7 @@ impl AppState {
         records.truncate(FORWARD_SELECTION_LIMIT);
         let now = Local::now();
         self.forward_request = Some(ForwardSource {
+            scope: key.clone(),
             conversation_id: records[0].conversation_id.clone(),
             messages: records
                 .iter()
@@ -411,30 +465,37 @@ impl AppState {
         comment: &str,
         cx: &mut Context<Self>,
     ) {
-        let Selection::Chat(chat_id) = target else {
+        let Some(chat_id) = target.chat_id() else {
             return;
         };
-        let Some(chat) = self.sidebar.chats.iter().find(|chat| &chat.id == chat_id) else {
+        let Some(scope) = self.scope(&target.scope) else {
+            return;
+        };
+        let Some(chat) = scope.sidebar.chats.iter().find(|chat| chat.id == chat_id) else {
             return;
         };
         let (chat, record) =
             crate::demo::forwarded_message(chat, source, comment, chrono::Utc::now());
-        let _ = self.store.upsert_chats(&[chat]);
-        let _ = self.store.upsert_messages(&[record]);
-        self.reload_sidebar(cx);
-        cx.emit(AppEvent::Messages(chat_id.clone()));
+        let _ = scope.store.upsert_chats(&[chat]);
+        let _ = scope.store.upsert_messages(&[record]);
+        self.reload_sidebar(&target.scope, cx);
+        cx.emit(AppEvent::Messages(chat_id.to_owned()));
     }
 
     pub fn mark_unread_from_message(
         &mut self,
+        key: &ScopeKey,
         chat_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(record) = self.message_record(chat_id, message_id) else {
+        let Some(record) = self
+            .scope(key)
+            .and_then(|scope| scope.message_record(chat_id, message_id))
+        else {
             return;
         };
-        self.mark_chat_unread_from(chat_id, Some(record.created_at), cx);
+        self.mark_chat_unread_from(key, chat_id, Some(record.created_at), cx);
     }
 }
 

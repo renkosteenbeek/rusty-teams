@@ -272,7 +272,7 @@ impl Render for ManageTeamPage {
         let Some(manage_team) = state.manage_team.as_ref() else {
             return div().into_any_element();
         };
-        let directory = &state.directory;
+        let directory = &state.shown().directory;
         let body: Vec<AnyElement> = match &manage_team.members {
             MembersLoad::Loading => {
                 vec![notice("Loading members...".to_owned()).into_any_element()]

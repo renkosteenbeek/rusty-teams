@@ -293,13 +293,14 @@ impl AppState {
         let in_call = self.call.is_some();
         let show = show && !in_call && !self.mode.read_only;
         let events = reminder_source_events(self);
+        let shown = self.shown.clone();
         for thread_id in self.meeting_toasts.live_candidates(&events, now) {
-            self.fetch_live_meeting(&thread_id, cx);
+            self.fetch_live_meeting(&shown, &thread_id, cx);
         }
         let live_threads: HashSet<String> = events
             .iter()
             .filter_map(|event| event.thread_id.clone())
-            .filter(|thread_id| self.running_meeting(thread_id).is_some())
+            .filter(|thread_id| self.shown().running_meeting(thread_id).is_some())
             .collect();
         let update = self
             .meeting_toasts

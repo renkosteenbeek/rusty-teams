@@ -13,6 +13,7 @@ use crate::chat_actions::TITLE_LIMIT;
 use crate::i18n::tr;
 use crate::notice::truncated;
 use crate::presence_follow::{NOTIFY_WHEN_AVAILABLE, TURN_OFF_NOTIFICATIONS};
+use crate::scope::{Scope, ScopeKey};
 use crate::theme;
 
 const GROUP_KIND: &str = "group";
@@ -29,12 +30,12 @@ pub(crate) struct ChatMenuTarget {
 }
 
 impl ChatMenuTarget {
-    pub(crate) fn for_chat(state: &AppState, chat_id: &str) -> Option<Self> {
-        let chat = state.sidebar.chats.iter().find(|chat| chat.id == chat_id)?;
+    pub(crate) fn for_chat(scope: &Scope, chat_id: &str) -> Option<Self> {
+        let chat = scope.sidebar.chats.iter().find(|chat| chat.id == chat_id)?;
         Some(ChatMenuTarget {
             id: chat.id.clone(),
             title: chat_title(chat),
-            folder_id: state
+            folder_id: scope
                 .directory
                 .folder_of(chat_id)
                 .map(|folder| folder.id.clone()),
@@ -49,14 +50,21 @@ impl ChatMenuTarget {
 #[derive(Clone)]
 pub(crate) struct MenuContext {
     pub state: Entity<AppState>,
+    pub scope: ScopeKey,
     pub folders: Vec<(String, String)>,
 }
 
 impl MenuContext {
-    pub(crate) fn new(state: &Entity<AppState>, cx: &App) -> Self {
+    pub(crate) fn new(state: &Entity<AppState>, scope: ScopeKey, cx: &App) -> Self {
+        let folders = state
+            .read(cx)
+            .scope(&scope)
+            .map(|owner| owner.directory.move_targets())
+            .unwrap_or_default();
         MenuContext {
             state: state.clone(),
-            folders: state.read(cx).directory.move_targets(),
+            scope,
+            folders,
         }
     }
 }
@@ -69,13 +77,13 @@ pub(crate) fn chat_menu(
     target: &ChatMenuTarget,
 ) -> PopupMenu {
     let mut popup = popup;
-    let read_state = context.state.clone();
+    let (read_state, read_scope) = (context.state.clone(), context.scope.clone());
     let read_id = target.id.clone();
     let unread = target.unread;
-    let mute_state = context.state.clone();
+    let (mute_state, mute_scope) = (context.state.clone(), context.scope.clone());
     let mute_id = target.id.clone();
     let muted = target.muted;
-    let hide_state = context.state.clone();
+    let (hide_state, hide_scope) = (context.state.clone(), context.scope.clone());
     let hide_id = target.id.clone();
     let notes = is_notes_chat(&target.id);
     popup = popup.item(
@@ -92,9 +100,9 @@ pub(crate) fn chat_menu(
         .on_click(move |_, _, cx| {
             read_state.update(cx, |state, cx| {
                 if unread {
-                    state.mark_chat_read(&read_id, cx);
+                    state.mark_chat_read(&read_scope, &read_id, cx);
                 } else {
-                    state.mark_chat_unread(&read_id, cx);
+                    state.mark_chat_unread(&read_scope, &read_id, cx);
                 }
             });
         }),
@@ -141,7 +149,7 @@ pub(crate) fn chat_menu(
     let hide_item = PopupMenuItem::new("Hide")
         .icon(menu_icon(IconName::EyeOff))
         .on_click(move |_, _, cx| {
-            hide_state.update(cx, |state, cx| state.hide_chat(&hide_id, cx));
+            hide_state.update(cx, |state, cx| state.hide_chat(&hide_scope, &hide_id, cx));
         });
     if notes {
         return popup
@@ -157,19 +165,28 @@ pub(crate) fn chat_menu(
                 IconName::BellOff
             }))
             .on_click(move |_, _, cx| {
-                mute_state.update(cx, |state, cx| state.set_chat_muted(&mute_id, !muted, cx));
+                mute_state.update(cx, |state, cx| {
+                    state.set_chat_muted(&mute_scope, &mute_id, !muted, cx)
+                });
             }),
     );
     popup = chat_notifications_submenu(popup, window, cx, context, target);
     let partner = (!target.is_group)
-        .then(|| context.state.read(cx).one_on_one_partner(&target.id))
+        .then(|| {
+            context
+                .state
+                .read(cx)
+                .scope(&context.scope)?
+                .one_on_one_partner(&target.id)
+        })
         .flatten();
     if let Some(partner) = partner {
-        let follow_state = context.state.clone();
+        let (follow_state, follow_scope) = (context.state.clone(), context.scope.clone());
         let follow = !context
             .state
             .read(cx)
-            .is_presence_followed(&partner.user_id);
+            .scope(&context.scope)
+            .is_some_and(|scope| scope.is_presence_followed(&partner.user_id));
         popup = popup.item(
             PopupMenuItem::new(if follow {
                 NOTIFY_WHEN_AVAILABLE
@@ -183,7 +200,13 @@ pub(crate) fn chat_menu(
             }))
             .on_click(move |_, _, cx| {
                 follow_state.update(cx, |state, cx| {
-                    state.set_presence_followed(&partner.user_id, &partner.name, follow, cx)
+                    state.set_presence_followed(
+                        &follow_scope,
+                        &partner.user_id,
+                        &partner.name,
+                        follow,
+                        cx,
+                    )
                 });
             }),
         );
@@ -204,18 +227,18 @@ pub(crate) fn chat_menu(
         .separator()
         .item(hide_item);
     if !target.is_group {
-        let remove_state = context.state.clone();
+        let (remove_state, remove_scope) = (context.state.clone(), context.scope.clone());
         let remove_id = target.id.clone();
         popup = popup.item(
             PopupMenuItem::new(REMOVE_HISTORY_LABEL)
                 .icon(menu_icon(IconName::Trash))
                 .on_click(move |_, window, cx| {
-                    confirm_remove_history(&remove_state, &remove_id, window, cx);
+                    confirm_remove_history(&remove_state, &remove_scope, &remove_id, window, cx);
                 }),
         );
     }
     if target.is_group {
-        let leave_state = context.state.clone();
+        let (leave_state, leave_scope) = (context.state.clone(), context.scope.clone());
         let leave_id = target.id.clone();
         let title = target.title.clone();
         let member_count = target.member_count;
@@ -225,7 +248,15 @@ pub(crate) fn chat_menu(
             })
             .icon(menu_icon(IconName::LogOut).text_color(theme::red_soft()))
             .on_click(move |_, window, cx| {
-                confirm_leave(&leave_state, &leave_id, &title, member_count, window, cx);
+                confirm_leave(
+                    &leave_state,
+                    &leave_scope,
+                    &leave_id,
+                    &title,
+                    member_count,
+                    window,
+                    cx,
+                );
             }),
         );
     }
@@ -233,10 +264,14 @@ pub(crate) fn chat_menu(
 }
 
 fn pop_out_item(context: &MenuContext, target: &ChatMenuTarget) -> PopupMenuItem {
-    let (state, chat_id) = (context.state.clone(), target.id.clone());
+    let (state, scope, chat_id) = (
+        context.state.clone(),
+        context.scope.clone(),
+        target.id.clone(),
+    );
     PopupMenuItem::new(chat_pop_out::POP_OUT_CHAT_LABEL)
         .icon(menu_icon(IconName::ExternalLink))
-        .on_click(move |_, _, cx| chat_pop_out::pop_out_chat(&state, &chat_id, cx))
+        .on_click(move |_, _, cx| chat_pop_out::pop_out_chat(&state, &scope, &chat_id, cx))
 }
 
 const CHAT_NOTIFICATION_MODES: [(&str, ChatNotificationMode); 2] = [
@@ -259,14 +294,18 @@ fn chat_notifications_submenu(
     context: &MenuContext,
     target: &ChatMenuTarget,
 ) -> PopupMenu {
-    let state = context.state.clone();
+    let (state, scope) = (context.state.clone(), context.scope.clone());
     let chat_id = target.id.clone();
     let mode = if target.muted {
         ChatNotificationMode::Mute
     } else {
         ChatNotificationMode::AllNewMessages
     };
-    let desktop = state.read(cx).chat_desktop_notifications(&chat_id);
+    let desktop = state
+        .read(cx)
+        .scope(&scope)
+        .map(|owner| owner.chat_desktop_notifications(&chat_id))
+        .unwrap_or_default();
     popup.submenu_with_icon(
         Some(menu_icon(IconName::Bell)),
         "Manage notifications",
@@ -275,10 +314,16 @@ fn chat_notifications_submenu(
         move |submenu, _, _| {
             let choose = |chosen_mode: ChatNotificationMode,
                           chosen_desktop: DesktopNotifications| {
-                let (state, chat_id) = (state.clone(), chat_id.clone());
+                let (state, scope, chat_id) = (state.clone(), scope.clone(), chat_id.clone());
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     state.update(cx, |state, cx| {
-                        state.set_chat_notifications(&chat_id, chosen_mode, chosen_desktop, cx)
+                        state.set_chat_notifications(
+                            &scope,
+                            &chat_id,
+                            chosen_mode,
+                            chosen_desktop,
+                            cx,
+                        )
                     });
                 }
             };
@@ -326,14 +371,15 @@ const REMOVE_HISTORY_TEXT: &str =
 
 fn confirm_remove_history(
     state: &Entity<AppState>,
+    scope: &ScopeKey,
     chat_id: &str,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let state = state.clone();
+    let (state, scope) = (state.clone(), scope.clone());
     let chat_id = chat_id.to_owned();
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let state = state.clone();
+        let (state, scope) = (state.clone(), scope.clone());
         let chat_id = chat_id.clone();
         let cancel = Button::new("remove-history-cancel")
             .label(tr("common.cancel"))
@@ -342,7 +388,9 @@ fn confirm_remove_history(
             .label(tr("common.remove"))
             .primary()
             .on_click(move |_, window, cx| {
-                state.update(cx, |state, cx| state.remove_chat_history(&chat_id, cx));
+                state.update(cx, |state, cx| {
+                    state.remove_chat_history(&scope, &chat_id, cx)
+                });
                 window.close_dialog(cx);
             });
         alert
@@ -355,18 +403,19 @@ fn confirm_remove_history(
 
 pub(crate) fn confirm_leave(
     state: &Entity<AppState>,
+    scope: &ScopeKey,
     chat_id: &str,
     title: &str,
     member_count: usize,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let state = state.clone();
+    let (state, scope) = (state.clone(), scope.clone());
     let chat_id = chat_id.to_owned();
     let heading = format!("Leave \"{}\"?", truncated(title, TITLE_LIMIT));
     let description = leave_description(member_count);
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let state = state.clone();
+        let (state, scope) = (state.clone(), scope.clone());
         let chat_id = chat_id.clone();
         let cancel = Button::new("leave-cancel")
             .label(tr("common.cancel"))
@@ -375,7 +424,7 @@ pub(crate) fn confirm_leave(
             .label(tr("common.leave"))
             .danger()
             .on_click(move |_, window, cx| {
-                state.update(cx, |state, cx| state.leave_chat(&chat_id, cx));
+                state.update(cx, |state, cx| state.leave_chat(&scope, &chat_id, cx));
                 window.close_dialog(cx);
             });
         alert

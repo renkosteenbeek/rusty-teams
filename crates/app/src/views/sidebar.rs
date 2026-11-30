@@ -26,7 +26,7 @@ use super::scroll_edge::{scroll_offset, with_top_edge};
 use super::section_dialog::{SectionNameTarget, open_section_name_dialog};
 use super::widgets::{count_badge, icon, menu_icon, page_header, symbol, unread_marker};
 use crate::agents::AgentsPanel;
-use crate::app_state::{AppEvent, AppState, QuickView, Selection};
+use crate::app_state::{AppEvent, AppState, QuickView, Selection, Target};
 use crate::channel_menu::{
     ChannelMenuItem, MenuEntry, TeamMenuItem, TeamMenuState, channel_menu_entries,
     team_menu_entries,
@@ -38,6 +38,7 @@ use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::local_previews::LocalPreview;
 use crate::notice::truncated;
+use crate::scope::ScopeKey;
 use crate::sidebar_model::{
     AvatarSpec, ChannelOrderInput, ChatItem, DELETED_CHAT_PREVIEW, EMPTY_FOLDER_HINT, MentionBadge,
     NameStyle, NameWeight, Preview, Section, SectionInput, SectionKind, Step, build_sections,
@@ -449,7 +450,7 @@ impl SidebarView {
         } else {
             SidebarTab::Chats
         };
-        let collapsed_teams = load_collapsed_teams(&state.read(cx).store);
+        let collapsed_teams = load_collapsed_teams(&state.read(cx).shown().store);
         let activity = activity_panel.read(cx).activity();
         let activity_observation = cx.observe(&activity, |view, _, cx| {
             if view
@@ -560,10 +561,16 @@ impl SidebarView {
         if let Some(current) = &state.selection {
             self.last_views.remember(current);
         }
-        let first_chat_id = state.sidebar.chats.first().map(|chat| chat.id.as_str());
+        let first_chat_id = state
+            .shown()
+            .sidebar
+            .chats
+            .first()
+            .map(|chat| chat.id.as_str());
         if let Some(selection) = self.last_views.restore(
             tab,
             state.selection.as_ref(),
+            &state.shown,
             first_chat_id,
             first_channel_id.as_deref(),
         ) {
@@ -573,13 +580,16 @@ impl SidebarView {
     }
 
     pub fn select_adjacent(&mut self, step: Step, cx: &mut Context<Self>) {
+        let scope_key = self.state.read(cx).shown.clone();
         let selection = match self.tab {
             SidebarTab::Chats => self
                 .state
                 .read(cx)
                 .adjacent_chat_id(step)
-                .map(Selection::Chat),
-            SidebarTab::Channels => self.adjacent_channel_id(step, cx).map(Selection::Channel),
+                .map(|chat_id| Selection::chat(scope_key.clone(), chat_id)),
+            SidebarTab::Channels => self
+                .adjacent_channel_id(step, cx)
+                .map(|channel_id| Selection::channel(scope_key.clone(), channel_id)),
             SidebarTab::Activity
             | SidebarTab::Calendar
             | SidebarTab::Calls
@@ -594,7 +604,10 @@ impl SidebarView {
     fn adjacent_channel_id(&self, step: Step, cx: &mut Context<Self>) -> Option<String> {
         let state = self.state.read(cx);
         let selected_channel = match &state.selection {
-            Some(Selection::Channel(channel_id)) => Some(channel_id.as_str()),
+            Some(Selection {
+                target: Target::Channel(channel_id),
+                ..
+            }) => Some(channel_id.as_str()),
             _ => None,
         };
         let input = self.channel_order_input(state, selected_channel);
@@ -614,8 +627,8 @@ impl SidebarView {
         selected_channel: Option<&'a str>,
     ) -> ChannelOrderInput<'a> {
         ChannelOrderInput {
-            teams: &state.sidebar.teams,
-            pinned_ids: &state.directory.pinned_channels,
+            teams: &state.shown().sidebar.teams,
+            pinned_ids: &state.shown().directory.pinned_channels,
             collapsed_teams: &self.collapsed_teams,
             revealed_channel_teams: &self.revealed_channel_teams,
             hidden_teams_open: self.hidden_teams_open,
@@ -625,10 +638,15 @@ impl SidebarView {
 
     fn expand_team_of_selection(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let Some(Selection::Channel(channel_id)) = state.selection.clone() else {
+        let Some(Selection {
+            target: Target::Channel(channel_id),
+            ..
+        }) = state.selection.clone()
+        else {
             return;
         };
         let team_id = state
+            .shown()
             .sidebar
             .teams
             .iter()
@@ -642,7 +660,7 @@ impl SidebarView {
         if let Some(team_id) = team_id
             && self.collapsed_teams.remove(&team_id)
         {
-            save_collapsed_teams(&self.state.read(cx).store, &self.collapsed_teams);
+            save_collapsed_teams(&self.state.read(cx).shown().store, &self.collapsed_teams);
         }
     }
 
@@ -709,6 +727,7 @@ impl SidebarView {
         let team_ids: Vec<String> = self
             .state
             .read(cx)
+            .shown()
             .sidebar
             .teams
             .iter()
@@ -855,7 +874,7 @@ impl SidebarView {
         let (collapsed, open_view) = {
             let state = self.state.read(cx);
             (
-                state.collapsed.contains(QUICK_VIEWS_SECTION_ID),
+                state.shown().collapsed.contains(QUICK_VIEWS_SECTION_ID),
                 state.quick_view,
             )
         };
@@ -969,6 +988,7 @@ impl SidebarView {
 
     fn chat_row(
         &self,
+        scope_key: &ScopeKey,
         item: &ChatItem,
         selected: bool,
         local_preview: Option<&LocalPreview>,
@@ -1081,6 +1101,7 @@ impl SidebarView {
         let state = self.state.clone();
         let chat_id = item.id.clone();
         let (warm_state, warm_chat_id) = (self.state.clone(), item.id.clone());
+        let (warm_scope, row_scope) = (scope_key.clone(), scope_key.clone());
         let dragged = DraggedChat {
             id: item.id.clone(),
             title: item.title.clone(),
@@ -1151,11 +1172,11 @@ impl SidebarView {
             .child(more_button)
             .on_hover(move |hovered, _, cx| {
                 if *hovered {
-                    warm_state.update(cx, |state, _| state.warm_chat(&warm_chat_id));
+                    warm_state.update(cx, |state, _| state.warm_chat(&warm_scope, &warm_chat_id));
                 }
             })
             .on_click(move |_, _, cx| {
-                let selection = Selection::Chat(chat_id.clone());
+                let selection = Selection::chat(row_scope.clone(), chat_id.clone());
                 state.update(cx, |state, cx| state.select(selection, cx));
             })
             .context_menu(move |popup, window, cx| {
@@ -1165,17 +1186,18 @@ impl SidebarView {
     }
 
     fn chats_body(&self, window_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let scope_key = self.state.read(cx).shown.clone();
         let proposal_agents = crate::agent_api::pending_agents(cx);
         let (sections, section_menus, menu, local_previews) = {
             let state = self.state.read(cx);
             let now = Utc::now();
             let offset = app_base::format::Zone::Local;
             let input = SectionInput {
-                chats: &state.sidebar.chats,
-                directory: &state.directory,
-                collapsed: &state.collapsed,
+                chats: &state.shown().sidebar.chats,
+                directory: &state.shown().directory,
+                collapsed: &state.shown().collapsed,
                 expanded_lists: &state.expanded_lists,
-                typing: &state.typing,
+                typing: &state.shown().typing,
                 now,
                 offset,
             };
@@ -1191,12 +1213,17 @@ impl SidebarView {
             } else {
                 build_sections(&input)
             };
-            let menu = MenuContext::new(&self.state, cx);
+            let menu = MenuContext::new(&self.state, scope_key.clone(), cx);
             let section_menus =
-                section_menu_targets(&sections, &state.directory, state.mode.read_only);
+                section_menu_targets(&sections, &state.shown().directory, state.mode.read_only);
             *self.section_ids.borrow_mut() =
                 sections.iter().map(|section| section.id.clone()).collect();
-            (sections, section_menus, menu, state.local_previews.clone())
+            (
+                sections,
+                section_menus,
+                menu,
+                state.shown().local_previews.clone(),
+            )
         };
 
         let top = -f32::from(scroll_offset(&self.chats_scroll).y);
@@ -1249,10 +1276,12 @@ impl SidebarView {
                 }
                 if on_screen {
                     list = with_spacer(list, &mut skipped_height);
-                    let is_selected = selected == Some(Selection::Chat(item.id.clone()));
-                    let directory = &directory_state.read(cx).directory;
+                    let is_selected =
+                        selected == Some(Selection::chat(scope_key.clone(), item.id.clone()));
+                    let directory = &directory_state.read(cx).shown().directory;
                     let local_preview = local_previews.get(&item.id).filter(|_| !is_selected);
                     list = list.child(self.chat_row(
+                        &scope_key,
                         item,
                         is_selected,
                         local_preview,
@@ -1349,15 +1378,17 @@ impl SidebarView {
         }
         let state = self.state.clone();
         cx.defer(move |cx| {
+            let scope_key = state.read(cx).shown.clone();
             state.update(cx, |state, cx| {
-                state.request_avatars(faces, cx);
-                state.request_presence(presence_users, cx);
+                state.request_avatars(&scope_key, faces, cx);
+                state.request_presence(&scope_key, presence_users, cx);
             });
         });
     }
 
     fn channel_row(
         &self,
+        scope_key: &ScopeKey,
         channel_id: &str,
         entry: &SidebarTeam,
         channel: &ChannelRecord,
@@ -1372,7 +1403,7 @@ impl SidebarView {
         let state = self.state.clone();
         let menu_state = self.state.clone();
         let menu_channel_id = channel_id.to_owned();
-        let selection = Selection::Channel(channel_id.to_owned());
+        let selection = Selection::channel(scope_key.clone(), channel_id.to_owned());
         let time = channel_activity(channel);
         h_flex()
             .id(SharedString::from(format!("pinned-{channel_id}")))
@@ -1473,6 +1504,7 @@ impl SidebarView {
         team_photo: Option<&AvatarState>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let scope_key = self.state.read(cx).shown.clone();
         let team_id = entry.team.id.clone();
         let expanded =
             self.channel_filter.is_active() || team_expanded(&team_id, &self.collapsed_teams);
@@ -1527,7 +1559,7 @@ impl SidebarView {
                     if !this.collapsed_teams.remove(&toggle_id) {
                         this.collapsed_teams.insert(toggle_id.clone());
                     }
-                    save_collapsed_teams(&this.state.read(cx).store, &this.collapsed_teams);
+                    save_collapsed_teams(&this.state.read(cx).shown().store, &this.collapsed_teams);
                     cx.notify();
                 }))
                 .context_menu(move |popup, _, _| {
@@ -1542,12 +1574,14 @@ impl SidebarView {
         if !expanded {
             return list;
         }
-        let is_selected =
-            |channel: &ChannelRecord| selected == Some(&Selection::Channel(channel.id.clone()));
+        let is_selected = |channel: &ChannelRecord| {
+            selected == Some(&Selection::channel(scope_key.clone(), channel.id.clone()))
+        };
         let revealed = self.revealed_channel_teams.contains(&team_id);
         let rows = team_channel_rows(entry, hoisted_only, revealed, is_selected);
         for channel in &rows.shown {
             list = list.child(self.team_channel_row(
+                &scope_key,
                 channel,
                 is_selected(channel),
                 channel_name_style(
@@ -1564,6 +1598,7 @@ impl SidebarView {
         }
         for channel in rows.revealed {
             list = list.child(self.team_channel_row(
+                &scope_key,
                 channel,
                 false,
                 channel_name_style(channel_shows_unread(entry, channel), false, false),
@@ -1653,6 +1688,7 @@ impl SidebarView {
 
     fn team_channel_row(
         &self,
+        scope_key: &ScopeKey,
         channel: &ChannelRecord,
         is_selected: bool,
         name_style: NameStyle,
@@ -1662,7 +1698,7 @@ impl SidebarView {
         let state = self.state.clone();
         let menu_state = self.state.clone();
         let menu_channel_id = channel.id.clone();
-        let selection = Selection::Channel(channel.id.clone());
+        let selection = Selection::channel(scope_key.clone(), channel.id.clone());
         h_flex()
             .id(SharedString::from(format!("channel-{}", channel.id)))
             .debug_selector(|| CHANNEL_ROW_TAG.into())
@@ -1729,25 +1765,30 @@ impl SidebarView {
 
     fn collapse_all_teams(&mut self, team_ids: Vec<String>, cx: &mut Context<Self>) {
         self.collapsed_teams.extend(team_ids);
-        save_collapsed_teams(&self.state.read(cx).store, &self.collapsed_teams);
+        save_collapsed_teams(&self.state.read(cx).shown().store, &self.collapsed_teams);
         cx.notify();
     }
 
     fn channels_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scope_key = self.state.read(cx).shown.clone();
         let (sidebar, pinned_ids, selected, team_photos) = {
             let state = self.state.read(cx);
             let team_photos: HashMap<String, AvatarState> = state
+                .shown()
                 .sidebar
                 .teams
                 .iter()
                 .filter_map(|entry| {
-                    let photo = state.directory.avatar(&team_avatar_key(&entry.team.id))?;
+                    let photo = state
+                        .shown()
+                        .directory
+                        .avatar(&team_avatar_key(&entry.team.id))?;
                     Some((entry.team.id.clone(), photo.clone()))
                 })
                 .collect();
             (
-                state.sidebar.clone(),
-                state.directory.pinned_channels.clone(),
+                state.shown().sidebar.clone(),
+                state.shown().directory.pinned_channels.clone(),
                 state.selection.clone().filter(|_| !state.new_chat),
                 team_photos,
             )
@@ -1781,8 +1822,10 @@ impl SidebarView {
         if !pinned.is_empty() {
             list = list.child(self.plain_header(tr("sidebar.pinned")));
             for (entry, channel) in pinned {
-                let is_selected = selected == Some(Selection::Channel(channel.id.clone()));
+                let is_selected =
+                    selected == Some(Selection::channel(scope_key.clone(), channel.id.clone()));
                 list = list.child(self.channel_row(
+                    &scope_key,
                     &channel.id,
                     entry,
                     channel,
@@ -1805,7 +1848,7 @@ impl SidebarView {
         if !hidden_teams.is_empty() {
             let holds_selection = hidden_teams
                 .iter()
-                .any(|entry| team_holds(entry, selected.as_ref()));
+                .any(|entry| team_holds(entry, selected.as_ref(), &scope_key));
             let open = self.hidden_teams_open || holds_selection;
             list = list.child(self.reveal_row(
                 "hidden-teams".into(),
@@ -2020,8 +2063,9 @@ fn notifications_submenu(
                             include_replies: notifications.include_replies
                                 && level != ChannelNotificationLevel::Off,
                         };
+                        let scope_key = state.read(cx).shown.clone();
                         state.update(cx, |state, cx| {
-                            state.set_channel_notifications(&channel_id, changed, cx)
+                            state.set_channel_notifications(&scope_key, &channel_id, changed, cx)
                         });
                     })
             };
@@ -2050,7 +2094,13 @@ fn notifications_submenu(
                                 include_replies: !notifications.include_replies,
                             };
                             replies_state.update(cx, |state, cx| {
-                                state.set_channel_notifications(&replies_id, changed, cx)
+                                let scope_key = state.shown.clone();
+                                state.set_channel_notifications(
+                                    &scope_key,
+                                    &replies_id,
+                                    changed,
+                                    cx,
+                                )
                             });
                         }),
                 )
@@ -2088,11 +2138,11 @@ fn parse_collapsed_teams(value: &str) -> HashSet<String> {
     serde_json::from_str(value).unwrap_or_default()
 }
 
-fn team_holds(entry: &SidebarTeam, selected: Option<&Selection>) -> bool {
+fn team_holds(entry: &SidebarTeam, selected: Option<&Selection>, scope_key: &ScopeKey) -> bool {
     entry
         .channels
         .iter()
-        .any(|channel| selected == Some(&Selection::Channel(channel.id.clone())))
+        .any(|channel| selected == Some(&Selection::channel(scope_key.clone(), channel.id.clone())))
 }
 
 fn is_private_channel(channel: &ChannelRecord) -> bool {

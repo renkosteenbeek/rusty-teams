@@ -16,6 +16,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::browser_sign_in::BrowserSignInState;
 use crate::call::{CallLauncher, fetch_window};
 use crate::presence_link::{self, LinkSignal};
+use crate::scope::ScopeKey;
 
 pub type Engine = SyncEngine<Graph>;
 
@@ -59,13 +60,20 @@ pub enum LiveState {
 }
 
 pub enum BackendEvent {
-    Connection(ConnectionState),
+    Scope(ScopeKey, ScopeEvent),
     BrowserSignIn(BrowserSignInState),
-    Engine(Arc<Engine>),
     Calls(Arc<CallLauncher>),
     Calendar(Vec<CalendarEvent>),
     CalendarNudge(mpsc::UnboundedSender<()>),
     Ring(EngineEvent),
+    Orgs(Vec<app_base::orgs::Org>),
+    OrgMessage(crate::org_watch::OrgMessage),
+}
+
+/// What the backend of one scope reports about its account in its org.
+pub enum ScopeEvent {
+    Connection(ConnectionState),
+    Engine(Arc<Engine>),
     ThreadChanged(String),
     Core(CoreEvent),
     Live(LiveState),
@@ -73,38 +81,58 @@ pub enum BackendEvent {
     Favorites(Vec<String>),
     Synced(DateTime<Utc>),
     LiveRetry(Arc<Notify>),
-    Orgs(Vec<app_base::orgs::Org>),
-    OrgMessage(crate::org_watch::OrgMessage),
 }
 
 impl BackendEvent {
     pub fn kind(&self) -> String {
         match self {
-            BackendEvent::Connection(_) => "Connection".into(),
+            BackendEvent::Scope(_, event) => event.kind(),
             BackendEvent::BrowserSignIn(_) => "BrowserSignIn".into(),
-            BackendEvent::Engine(_) => "Engine".into(),
             BackendEvent::Calls(_) => "Calls".into(),
             BackendEvent::Calendar(_) => "Calendar".into(),
             BackendEvent::CalendarNudge(_) => "CalendarNudge".into(),
             BackendEvent::Ring(_) => "Ring".into(),
-            BackendEvent::ThreadChanged(_) => "ThreadChanged".into(),
-            BackendEvent::Core(event) => {
-                let debug = format!("{event:?}");
-                let name = debug.split(['{', '(', ' ']).next().unwrap_or_default();
-                format!("Core::{name}")
-            }
-            BackendEvent::Live(_) => "Live".into(),
-            BackendEvent::Typing(_) => "Typing".into(),
-            BackendEvent::Favorites(_) => "Favorites".into(),
-            BackendEvent::Synced(_) => "Synced".into(),
-            BackendEvent::LiveRetry(_) => "LiveRetry".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
             BackendEvent::OrgMessage(_) => "OrgMessage".into(),
         }
     }
 }
 
+impl ScopeEvent {
+    pub fn kind(&self) -> String {
+        match self {
+            ScopeEvent::Connection(_) => "Connection".into(),
+            ScopeEvent::Engine(_) => "Engine".into(),
+            ScopeEvent::ThreadChanged(_) => "ThreadChanged".into(),
+            ScopeEvent::Core(event) => {
+                let debug = format!("{event:?}");
+                let name = debug.split(['{', '(', ' ']).next().unwrap_or_default();
+                format!("Core::{name}")
+            }
+            ScopeEvent::Live(_) => "Live".into(),
+            ScopeEvent::Typing(_) => "Typing".into(),
+            ScopeEvent::Favorites(_) => "Favorites".into(),
+            ScopeEvent::Synced(_) => "Synced".into(),
+            ScopeEvent::LiveRetry(_) => "LiveRetry".into(),
+        }
+    }
+}
+
 type EventSender = mpsc::UnboundedSender<BackendEvent>;
+
+/// Sends the events of one scope, each tagged with that scope.
+#[derive(Clone)]
+struct ScopeSender {
+    key: ScopeKey,
+    events: EventSender,
+}
+
+impl ScopeSender {
+    fn send(&self, event: ScopeEvent) -> Result<(), mpsc::error::SendError<BackendEvent>> {
+        self.events
+            .send(BackendEvent::Scope(self.key.clone(), event))
+    }
+}
 
 pub fn classify_session_error(error: &session::Error) -> ConnectionState {
     match error {
@@ -162,41 +190,40 @@ fn link_signal_for(kind: StatusKind) -> Option<LinkSignal> {
 }
 
 pub fn start(
+    key: ScopeKey,
     store: Arc<Store>,
     settings: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
-    guest_tenant: Option<String>,
 ) -> mpsc::UnboundedReceiver<BackendEvent> {
     let (sender, receiver) = mpsc::unbounded_channel();
     crate::runtime::handle().spawn(supervise(
-        store,
-        settings,
-        transport,
-        ringable,
-        activity,
-        guest_tenant,
-        sender,
+        key, store, settings, transport, ringable, activity, sender,
     ));
     receiver
 }
 
 async fn supervise(
+    key: ScopeKey,
     store: Arc<Store>,
     settings: Arc<Store>,
     transport: Arc<dyn Transport>,
     ringable: bool,
     activity: watch::Receiver<bool>,
-    guest_tenant: Option<String>,
     events: EventSender,
 ) {
-    let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
+    let guest_tenant = key.tenant_id().map(str::to_owned);
+    let scope_events = ScopeSender {
+        key,
+        events: events.clone(),
+    };
+    let _ = scope_events.send(ScopeEvent::Connection(ConnectionState::Connecting));
     let home = loop {
         match Session::with_transport(transport.clone(), SessionConfig::for_app()).await {
             Ok(session) => break session,
             Err(error) => {
-                let _ = events.send(BackendEvent::Connection(classify_session_error(&error)));
+                let _ = scope_events.send(ScopeEvent::Connection(classify_session_error(&error)));
                 tokio::time::sleep(CONNECT_RETRY).await;
             }
         }
@@ -223,22 +250,22 @@ async fn supervise(
         None => build(),
     };
     let engine = Arc::new(engine);
-    let _ = events.send(BackendEvent::Engine(engine.clone()));
+    let _ = scope_events.send(ScopeEvent::Engine(engine.clone()));
     let ring_events = events.clone();
     let launcher = CallLauncher::start(transport, ringable, move |event| {
         let _ = ring_events.send(BackendEvent::Ring(event));
     });
     let _ = events.send(BackendEvent::Calls(launcher));
-    tokio::spawn(forward_core_events(engine.clone(), events.clone()));
+    tokio::spawn(forward_core_events(engine.clone(), scope_events.clone()));
     let (nudge, nudges) = mpsc::unbounded_channel();
     let resend = Arc::new(Notify::new());
     let link = presence_link::start(&session, activity.clone(), resend.clone());
     let live_retry = Arc::new(Notify::new());
-    let _ = events.send(BackendEvent::LiveRetry(live_retry.clone()));
+    let _ = scope_events.send(ScopeEvent::LiveRetry(live_retry.clone()));
     tokio::spawn(realtime_loop(
         session.clone(),
         engine.clone(),
-        events.clone(),
+        scope_events.clone(),
         nudge,
         activity,
         resend,
@@ -247,9 +274,9 @@ async fn supervise(
     ));
     // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
     tokio::spawn(calendar_loop(home, settings, events.clone()));
-    tokio::spawn(pins_loop(session, events.clone()));
+    tokio::spawn(pins_loop(session, scope_events.clone()));
     tokio::spawn(presence_resubscribe_loop(engine.clone()));
-    refresh_loop(engine, events, nudges).await;
+    refresh_loop(engine, scope_events, nudges).await;
 }
 
 /// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
@@ -299,7 +326,7 @@ async fn org_list(home: Session, open_guest: Option<String>, events: EventSender
                         guest: tenant.guest,
                     };
                     let open = match &open_guest {
-                        Some(open) => *open == org.id,
+                        Some(open) => open.eq_ignore_ascii_case(&org.id),
                         None => !org.guest,
                     };
                     if !open {
@@ -328,7 +355,7 @@ async fn org_list(home: Session, open_guest: Option<String>, events: EventSender
     }
 }
 
-async fn forward_core_events(engine: Arc<Engine>, events: EventSender) {
+async fn forward_core_events(engine: Arc<Engine>, events: ScopeSender) {
     let mut receiver = engine.subscribe();
     loop {
         let event = match receiver.recv().await {
@@ -336,7 +363,7 @@ async fn forward_core_events(engine: Arc<Engine>, events: EventSender) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => CoreEvent::SidebarChanged,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
-        if events.send(BackendEvent::Core(event)).is_err() {
+        if events.send(ScopeEvent::Core(event)).is_err() {
             return;
         }
     }
@@ -344,7 +371,7 @@ async fn forward_core_events(engine: Arc<Engine>, events: EventSender) {
 
 async fn refresh_loop(
     engine: Arc<Engine>,
-    events: EventSender,
+    events: ScopeSender,
     mut nudges: mpsc::UnboundedReceiver<()>,
 ) {
     let mut interval = tokio::time::interval(REFRESH_INTERVAL);
@@ -372,11 +399,11 @@ async fn refresh_loop(
                         "sync: chat folders and channel layout not refreshed: {error}"
                     ));
                 }
-                let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
-                let _ = events.send(BackendEvent::Synced(Utc::now()));
+                let _ = events.send(ScopeEvent::Connection(ConnectionState::Online));
+                let _ = events.send(ScopeEvent::Synced(Utc::now()));
             }
             Err(error) => {
-                let _ = events.send(BackendEvent::Connection(classify_core_error(&error)));
+                let _ = events.send(ScopeEvent::Connection(classify_core_error(&error)));
                 tokio::time::sleep(CONNECT_RETRY).await;
             }
         }
@@ -386,7 +413,7 @@ async fn refresh_loop(
 async fn realtime_loop(
     session: Session,
     engine: Arc<Engine>,
-    events: EventSender,
+    events: ScopeSender,
     nudge: mpsc::UnboundedSender<()>,
     mut activity: watch::Receiver<bool>,
     resend: Arc<Notify>,
@@ -394,7 +421,7 @@ async fn realtime_loop(
     live_retry: Arc<Notify>,
 ) {
     loop {
-        let _ = events.send(BackendEvent::Live(LiveState::Connecting));
+        let _ = events.send(ScopeEvent::Live(LiveState::Connecting));
         let config = RealtimeConfig {
             initially_active: *activity.borrow(),
             retry: Some(live_retry.clone()),
@@ -417,9 +444,9 @@ async fn realtime_loop(
                     let Some(event) = event else { break };
                     match event {
                         RealtimeEvent::Message(message) => {
-                            let _ = events.send(BackendEvent::Live(LiveState::Live));
+                            let _ = events.send(ScopeEvent::Live(LiveState::Live));
                             if let Some(conversation_id) = thread_signal(&message) {
-                                let _ = events.send(BackendEvent::ThreadChanged(conversation_id));
+                                let _ = events.send(ScopeEvent::ThreadChanged(conversation_id));
                             }
                             let receipt_engine = engine.clone();
                             let receipt_event = message.clone();
@@ -441,7 +468,7 @@ async fn realtime_loop(
                             ));
                         }
                         RealtimeEvent::Typing(typing) => {
-                            let _ = events.send(BackendEvent::Typing(typing));
+                            let _ = events.send(ScopeEvent::Typing(typing));
                         }
                         RealtimeEvent::Status(status) => {
                             if status.kind != StatusKind::Connected {
@@ -450,7 +477,7 @@ async fn realtime_loop(
                                     status.kind, status.detail
                                 ));
                             }
-                            let _ = events.send(BackendEvent::Live(live_state_for(status.kind)));
+                            let _ = events.send(ScopeEvent::Live(live_state_for(status.kind)));
                             if let Some(signal) = link_signal_for(status.kind) {
                                 let _ = link.send(signal);
                             }
@@ -474,12 +501,12 @@ async fn realtime_loop(
                         }
                     }
                 }
-                let _ = events.send(BackendEvent::Live(LiveState::Reconnecting));
+                let _ = events.send(ScopeEvent::Live(LiveState::Reconnecting));
                 let _ = link.send(LinkSignal::Disconnected);
             }
             Err(error) => {
                 crate::diagnostics::record(format!("live: start failed: {error}"));
-                let _ = events.send(BackendEvent::Live(LiveState::Failed));
+                let _ = events.send(ScopeEvent::Live(LiveState::Failed));
                 let _ = link.send(LinkSignal::Disconnected);
             }
         }
@@ -672,7 +699,7 @@ async fn calendar_loop(session: Session, settings: Arc<Store>, events: EventSend
     }
 }
 
-async fn pins_loop(session: Session, events: EventSender) {
+async fn pins_loop(session: Session, events: ScopeSender) {
     let pins = Pins::new(&session);
     let mut chat_ids: Vec<String> = Vec::new();
     let mut channel_ids: Vec<String> = Vec::new();
@@ -687,7 +714,7 @@ async fn pins_loop(session: Session, events: EventSender) {
             channel_ids = pinned.channel_ids;
         }
         let combined = chat_ids.iter().chain(channel_ids.iter()).cloned().collect();
-        if events.send(BackendEvent::Favorites(combined)).is_err() {
+        if events.send(ScopeEvent::Favorites(combined)).is_err() {
             return;
         }
     }

@@ -40,6 +40,7 @@ fn live_engine(
 ) -> Option<std::sync::Arc<crate::backend::Engine>> {
     let state = state.read(cx);
     state
+        .shown()
         .engine
         .clone()
         .filter(|_| !state.mode.read_only && !state.mode.demo)
@@ -53,6 +54,7 @@ fn message(
 ) -> Option<MessageRecord> {
     state
         .read(cx)
+        .shown()
         .store
         .messages_by_id(conversation_id, &[message_id.to_owned()])
         .ok()
@@ -100,6 +102,7 @@ fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
     };
     let in_channel = state
         .read(cx)
+        .shown()
         .store
         .channel(&conversation_id)
         .ok()
@@ -125,7 +128,8 @@ fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
     });
     let outgoing = outgoing_for(&entry, quote);
     let outbox_id = new_outbox_id();
-    let store = state.read(cx).store.clone();
+    let scope_key = state.read(cx).shown.clone();
+    let store = state.read(cx).shown().store.clone();
     if let Some(record) = outbox_record(
         &outbox_id,
         &conversation_id,
@@ -138,7 +142,7 @@ fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
     }
     agent_api::resolve_proposal(&conversation_id, Outcome::Sent, cx);
     state.update(cx, |state, cx| {
-        state.outbox_changed(conversation_id.clone(), cx)
+        state.outbox_changed(&scope_key, conversation_id.clone(), cx)
     });
     let receiver = runtime::spawn({
         let conversation_id = conversation_id.clone();
@@ -165,7 +169,9 @@ fn send_message(state: &Entity<AppState>, entry: ProposalEntry, cx: &mut App) {
             Some(error) => store.mark_outbox_failed(&outbox_id, &error).ok(),
         };
         state
-            .update(cx, |state, cx| state.outbox_changed(conversation_id, cx))
+            .update(cx, |state, cx| {
+                state.outbox_changed(&scope_key, conversation_id, cx)
+            })
             .ok();
     })
     .detach();

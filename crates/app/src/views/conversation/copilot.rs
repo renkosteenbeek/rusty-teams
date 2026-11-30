@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::ConversationView;
 use crate::agents::message_context;
-use crate::app_state::Selection;
+use crate::app_state::{Selection, Target};
 use crate::render::{layout_card_blocks, render_blocks};
 use crate::runtime;
 use crate::theme;
@@ -63,8 +63,14 @@ enum CopilotAnswer {
 impl ConversationView {
     fn copilot_chat_id(&self) -> Option<String> {
         match &self.current.as_ref()?.selection {
-            Selection::Chat(chat_id) => Some(chat_id.clone()),
-            Selection::Channel(_) => None,
+            Selection {
+                target: Target::Chat(chat_id),
+                ..
+            } => Some(chat_id.clone()),
+            Selection {
+                target: Target::Channel(_),
+                ..
+            } => None,
         }
     }
 
@@ -183,7 +189,7 @@ impl ConversationView {
             .detach();
             return;
         }
-        let Some(engine) = self.app.read(cx).engine.clone() else {
+        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
             self.settle_copilot(
                 generation,
                 index,

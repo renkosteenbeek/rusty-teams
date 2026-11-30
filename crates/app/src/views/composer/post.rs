@@ -247,7 +247,7 @@ impl Composer {
             self.audience = Some((channel_id, DEMO_AUDIENCE));
             return;
         }
-        let Some(engine) = state.engine.clone() else {
+        let Some(engine) = self.scope(state).engine.clone() else {
             return;
         };
         let lookup = channel_id.clone();
@@ -349,7 +349,7 @@ impl Composer {
 
     fn render_announcement(&self, cx: &mut Context<Self>) -> Option<Div> {
         let draft = self.announcement.as_ref()?;
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.scope(self.app.read(cx)).directory;
         let swatches = h_flex()
             .absolute()
             .right(px(SWATCH_INSET))
@@ -430,7 +430,7 @@ impl Composer {
             .post_subject
             .clone()
             .filter(|_| self.editing.is_none())?;
-        let directory = &self.app.read(cx).directory;
+        let directory = &self.scope(self.app.read(cx)).directory;
         let author = directory.me.as_ref().map(|me| {
             h_flex()
                 .gap(px(8.))

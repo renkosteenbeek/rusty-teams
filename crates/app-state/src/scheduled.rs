@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -6,7 +7,9 @@ use gpui_kit::Context;
 use teams_core::ScheduledDraft;
 
 use crate::app_state::{AppEvent, AppState};
+use crate::backend::Engine;
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const DELIVERY_SETTLE: Duration = Duration::from_secs(3);
@@ -65,35 +68,55 @@ pub fn due_conversations(drafts: &[ScheduledDraft], now: DateTime<Utc>) -> Vec<S
 }
 
 impl AppState {
-    pub fn refresh_scheduled(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_scheduled(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
         if self.mode.demo {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.engine_for(key) else {
             return;
         };
         let receiver = runtime::spawn(async move { engine.scheduled_messages().await });
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(drafts)) = receiver.await {
-                this.update(cx, |state, cx| state.apply_scheduled(drafts, cx))
+                this.update(cx, |state, cx| state.apply_scheduled(&key, drafts, cx))
                     .ok();
             }
         })
         .detach();
     }
 
-    pub fn apply_scheduled(&mut self, drafts: Vec<ScheduledDraft>, cx: &mut Context<Self>) {
+    pub fn apply_scheduled(
+        &mut self,
+        key: &ScopeKey,
+        drafts: Vec<ScheduledDraft>,
+        cx: &mut Context<Self>,
+    ) {
+        let demo = self.mode.demo;
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
         let now = Utc::now();
-        let delivered = due_conversations(&self.scheduled, now);
-        self.scheduled = pending_drafts(keep_unconfirmed(drafts, &self.scheduled), now);
-        self.fetch_delivered(delivered);
-        self.poll_scheduled(cx);
+        let delivered = due_conversations(&scope.scheduled, now);
+        scope.scheduled = pending_drafts(keep_unconfirmed(drafts, &scope.scheduled), now);
+        if !demo {
+            fetch_delivered(scope.engine.clone(), delivered);
+        }
+        self.poll_scheduled(key, cx);
         cx.emit(AppEvent::Scheduled);
         cx.notify();
     }
 
-    pub fn scheduled_upserted(&mut self, draft: ScheduledDraft, cx: &mut Context<Self>) {
-        let mut drafts = std::mem::take(&mut self.scheduled);
+    pub fn scheduled_upserted(
+        &mut self,
+        key: &ScopeKey,
+        draft: ScheduledDraft,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        let mut drafts = std::mem::take(&mut scope.scheduled);
         let unconfirmed = draft.id.is_empty();
         let same = |known: &ScheduledDraft| {
             if draft.id.is_empty() || known.id.is_empty() {
@@ -106,40 +129,34 @@ impl AppState {
             Some(known) => *known = draft,
             None => drafts.push(draft),
         }
-        self.apply_scheduled(drafts, cx);
+        self.apply_scheduled(key, drafts, cx);
         if unconfirmed {
-            self.refresh_scheduled(cx);
+            self.refresh_scheduled(key, cx);
         }
     }
 
-    pub fn scheduled_removed(&mut self, draft_id: &str, cx: &mut Context<Self>) {
-        let mut drafts = std::mem::take(&mut self.scheduled);
-        drafts.retain(|draft| draft.id != draft_id);
-        self.apply_scheduled(drafts, cx);
-    }
-
-    fn fetch_delivered(&self, conversation_ids: Vec<String>) {
-        let Some(engine) = self.engine.clone().filter(|_| !self.mode.demo) else {
+    pub fn scheduled_removed(&mut self, key: &ScopeKey, draft_id: &str, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope_mut(key) else {
             return;
         };
-        for conversation_id in conversation_ids {
-            let engine = engine.clone();
-            runtime::handle().spawn(async move {
-                tokio::time::sleep(DELIVERY_SETTLE).await;
-                let _ = engine.fetch_newer(&conversation_id).await;
-            });
-        }
+        let mut drafts = std::mem::take(&mut scope.scheduled);
+        drafts.retain(|draft| draft.id != draft_id);
+        self.apply_scheduled(key, drafts, cx);
     }
 
-    fn poll_scheduled(&mut self, cx: &mut Context<Self>) {
-        if self.scheduled.is_empty() || self.scheduled_polling {
+    fn poll_scheduled(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
+        if scope.scheduled.is_empty() || scope.scheduled_polling {
             return;
         }
-        self.scheduled_polling = true;
+        scope.scheduled_polling = true;
+        let key = key.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH_INTERVAL).await;
-                let keep_going = this.update(cx, |state, cx| state.tick_scheduled(cx));
+                let keep_going = this.update(cx, |state, cx| state.tick_scheduled(&key, cx));
                 if !keep_going.unwrap_or(false) {
                     break;
                 }
@@ -148,13 +165,29 @@ impl AppState {
         .detach();
     }
 
-    fn tick_scheduled(&mut self, cx: &mut Context<Self>) -> bool {
-        let keep_going = !self.scheduled.is_empty();
-        self.scheduled_polling = keep_going;
-        let current = self.scheduled.clone();
-        self.apply_scheduled(current, cx);
-        self.refresh_scheduled(cx);
+    fn tick_scheduled(&mut self, key: &ScopeKey, cx: &mut Context<Self>) -> bool {
+        let Some(scope) = self.scope_mut(key) else {
+            return false;
+        };
+        let keep_going = !scope.scheduled.is_empty();
+        scope.scheduled_polling = keep_going;
+        let current = scope.scheduled.clone();
+        self.apply_scheduled(key, current, cx);
+        self.refresh_scheduled(key, cx);
         keep_going
+    }
+}
+
+fn fetch_delivered(engine: Option<Arc<Engine>>, conversation_ids: Vec<String>) {
+    let Some(engine) = engine else {
+        return;
+    };
+    for conversation_id in conversation_ids {
+        let engine = engine.clone();
+        runtime::handle().spawn(async move {
+            tokio::time::sleep(DELIVERY_SETTLE).await;
+            let _ = engine.fetch_newer(&conversation_id).await;
+        });
     }
 }
 

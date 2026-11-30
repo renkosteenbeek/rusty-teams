@@ -78,12 +78,12 @@ impl Composer {
     fn rewrite_available(&self, cx: &App) -> bool {
         let state = self.app.read(cx);
         self.editing.is_none()
-            && (state.mode.demo || local_writer(cx).is_some() || state.engine.is_some())
+            && (state.mode.demo || local_writer(cx).is_some() || self.scope(state).engine.is_some())
             && self
                 .conversation_id
                 .as_deref()
                 .is_some_and(|conversation_id| {
-                    state
+                    self.scope(state)
                         .sidebar
                         .chats
                         .iter()
@@ -161,7 +161,7 @@ impl Composer {
         let generation = self.rewrite.generation;
         let draft = self.current_draft(cx);
         let demo = self.app.read(cx).mode.demo;
-        let engine = self.app.read(cx).engine.clone();
+        let engine = self.scope(self.app.read(cx)).engine.clone();
         let Some(chat_id) = self.conversation_id.clone() else {
             return;
         };

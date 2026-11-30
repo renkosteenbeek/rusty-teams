@@ -20,6 +20,7 @@ use crate::app_state::AppState;
 use crate::emoji;
 use crate::emoticons;
 use crate::rows::reaction_glyph;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const PICKER_QUICK: [&str; 6] = [
@@ -65,6 +66,7 @@ struct PickTarget {
 
 pub struct ReactionPicker {
     app: Entity<AppState>,
+    scope: ScopeKey,
     input: Entity<InputState>,
     query: String,
     recent: Entity<emoji::Recent>,
@@ -85,8 +87,10 @@ impl ReactionPicker {
     ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
+        let scope = app.read(cx).shown.clone();
         ReactionPicker {
             app,
+            scope,
             input,
             query: String::new(),
             recent,
@@ -122,10 +126,16 @@ impl ReactionPicker {
             .collect();
     }
 
+    /// The account whose skin tone the picker shows.
+    pub fn set_scope(&mut self, scope: ScopeKey) {
+        self.scope = scope;
+    }
+
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (store, settings) = {
             let state = self.app.read(cx);
-            (state.store.clone(), state.settings.clone())
+            let owner = state.scope(&self.scope).unwrap_or_else(|| state.shown());
+            (owner.store.clone(), state.settings.clone())
         };
         self.skin_tone = teams_core::skin_tone(&store);
         self.tone_menu = None;

@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{NEW_CHAT_BUTTON_SIZE, SidebarEvent, SidebarView};
-use crate::app_state::Selection;
+use crate::app_state::{Selection, Target};
 use crate::channel_filter::{channel_filter_placeholder, channel_unread_pill};
 use crate::chat_filter::{filter_close_box, filter_show_box};
 use crate::i18n::tr;
@@ -98,9 +98,19 @@ impl SidebarView {
         let state = self.state.clone();
         let sidebar = cx.entity().downgrade();
         let app = self.state.read(cx);
-        let channel_selected = matches!(app.selection, Some(Selection::Channel(_)));
+        let channel_selected = matches!(
+            app.selection,
+            Some(Selection {
+                target: Target::Channel(_),
+                ..
+            })
+        );
         let team_id = match &app.selection {
-            Some(Selection::Channel(channel_id)) => app
+            Some(Selection {
+                target: Target::Channel(channel_id),
+                ..
+            }) => app
+                .shown()
                 .sidebar
                 .teams
                 .iter()

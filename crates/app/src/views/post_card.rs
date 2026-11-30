@@ -153,6 +153,7 @@ fn message_content(
     }));
     content = content.children(cards_view(
         &row.adaptive_cards,
+        &actions.scope,
         &row.conversation_id,
         &row.key,
         cx,

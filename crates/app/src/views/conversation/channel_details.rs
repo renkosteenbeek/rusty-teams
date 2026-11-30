@@ -9,7 +9,7 @@ use store::MessageRecord;
 use teams_core::FileKind;
 
 use super::{ChannelPane, ConversationView};
-use crate::app_state::Selection;
+use crate::app_state::{Selection, Target};
 use crate::channel_files::{SharedContent, SharedItem};
 use crate::find_in_chat::FIND_IN_CHANNEL;
 use crate::format;
@@ -126,16 +126,31 @@ pub(super) fn shown_pin_count(total: usize, expanded: bool) -> usize {
 impl ConversationView {
     fn details_channel_id(&self) -> Option<String> {
         match &self.current.as_ref()?.selection {
-            Selection::Channel(channel_id) => Some(channel_id.clone()),
-            Selection::Chat(_) => None,
+            Selection {
+                target: Target::Channel(channel_id),
+                ..
+            } => Some(channel_id.clone()),
+            Selection {
+                target: Target::Chat(_),
+                ..
+            } => None,
         }
     }
 
     fn details_conversation_id(&self) -> Option<String> {
         match &self.current.as_ref()?.selection {
-            Selection::Channel(channel_id) => Some(channel_id.clone()),
-            Selection::Chat(chat_id) if !self.draft_active && !self.pinned => Some(chat_id.clone()),
-            Selection::Chat(_) => None,
+            Selection {
+                target: Target::Channel(channel_id),
+                ..
+            } => Some(channel_id.clone()),
+            Selection {
+                target: Target::Chat(chat_id),
+                ..
+            } if !self.draft_active && !self.pinned => Some(chat_id.clone()),
+            Selection {
+                target: Target::Chat(_),
+                ..
+            } => None,
         }
     }
 
@@ -201,12 +216,14 @@ impl ConversationView {
         let (_, close_label) = self.details_labels();
         let is_chat = self.details_channel_id().is_none();
         let state = self.app.read(cx);
-        let ids: Vec<String> = state
+        let ids: Vec<String> = self
+            .scope(state)
             .pinned_messages(&channel_id)
             .iter()
             .map(|pin| pin.message_id.clone())
             .collect();
-        let records = state
+        let records = self
+            .scope(state)
             .store
             .messages_by_id(&channel_id, &ids)
             .unwrap_or_default();
@@ -225,7 +242,7 @@ impl ConversationView {
                 .map(|current| current.title.clone())
                 .unwrap_or_default()
         };
-        let directory = &state.directory;
+        let directory = &self.scope(state).directory;
         let mut body = v_flex()
             .w_full()
             .px(px(PANE_PADDING))

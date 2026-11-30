@@ -50,20 +50,29 @@ struct MenuContext {
 }
 
 pub fn own_status_button(app: &Entity<AppState>, state: &AppState) -> Option<AnyElement> {
-    let person = state.directory.me.clone()?;
-    let presence = state.directory.presence_of(&person.user_id);
-    let summary = state_summary(&state.own_status, state.own_presence_kind(), &Local::now());
+    let person = state.shown().directory.me.clone()?;
+    let presence = state.shown().directory.presence_of(&person.user_id);
+    let summary = state_summary(
+        &state.shown().own_status,
+        state.own_presence_kind(),
+        &Local::now(),
+    );
     let context = MenuContext {
         app: app.clone(),
-        email: state.own_email.clone(),
-        note: state.own_status.note.as_ref().map(|note| note.text.clone()),
-        status: state.own_status.clone(),
+        email: state.shown().own_email.clone(),
+        note: state
+            .shown()
+            .own_status
+            .note
+            .as_ref()
+            .map(|note| note.text.clone()),
+        status: state.shown().own_status.clone(),
         summary,
         person: person.clone(),
     };
     let avatar = with_presence_badge(
         person_avatar(
-            &state.directory,
+            &state.shown().directory,
             Some(&person.user_id),
             &person.display_name,
             TITLE_AVATAR_SIZE,
@@ -120,10 +129,10 @@ fn status_icon(kind: PresenceKind) -> gpui_kit::component::Icon {
 
 fn header(context: &MenuContext, cx: &App) -> Div {
     let state = context.app.read(cx);
-    let presence = state.directory.presence_of(&context.person.user_id);
+    let presence = state.shown().directory.presence_of(&context.person.user_id);
     let avatar = with_presence(
         person_avatar(
-            &state.directory,
+            &state.shown().directory,
             Some(&context.person.user_id),
             &context.person.display_name,
             HEADER_AVATAR_SIZE,

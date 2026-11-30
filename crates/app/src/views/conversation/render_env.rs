@@ -14,6 +14,7 @@ use crate::app_state::AppState;
 use crate::forward_selection::block_reason;
 use crate::rows::{Delivery, MessageRow, PostRow, ReactionChip, RecordingCard};
 use crate::scheduled_rows::SCHEDULED_KEY_PREFIX;
+use crate::scope::{Scope, ScopeKey};
 use crate::translation::TranslationLine;
 use crate::views::adaptive_card::{ensure_cards_inputs, request_card_refreshes};
 use crate::views::attachments::ImageActions;
@@ -31,6 +32,7 @@ use crate::views::translation_line::{LineAction, TranslationActions};
 pub(super) struct RenderEnv {
     pub view: WeakEntity<ConversationView>,
     pub app: Entity<AppState>,
+    pub scope: ScopeKey,
     pub highlighted: Option<String>,
     pub drafting: bool,
     pub reply_editor: Option<(String, Entity<Composer>)>,
@@ -46,6 +48,10 @@ fn boxed(action: impl Fn(&mut App) + 'static) -> Box<dyn Fn(&mut App)> {
 }
 
 impl RenderEnv {
+    pub fn scope<'a>(&self, state: &'a AppState) -> &'a Scope {
+        state.scope(&self.scope).unwrap_or_else(|| state.shown())
+    }
+
     fn request_missing_media(&self, message: &MessageRow, cx: &mut App) {
         let senders: Vec<String> = (!message.own && !message.series.has_prev)
             .then(|| message.sender_id.clone())
@@ -58,12 +64,17 @@ impl RenderEnv {
                     .flat_map(|chip| chip.reactors.iter())
                     .filter_map(|reactor| reactor.user_id.clone()),
             )
-            .filter(|sender| self.app.read(cx).directory.avatar(sender).is_none())
+            .filter(|sender| {
+                self.scope(self.app.read(cx))
+                    .directory
+                    .avatar(sender)
+                    .is_none()
+            })
             .collect();
         if !senders.is_empty() {
-            let app = self.app.clone();
+            let (app, key) = (self.app.clone(), self.scope.clone());
             cx.defer(move |cx| {
-                app.update(cx, |state, cx| state.request_avatars(senders, cx));
+                app.update(cx, |state, cx| state.request_avatars(&key, senders, cx));
             });
         }
         let missing_images: Vec<ImageRef> = message
@@ -90,12 +101,19 @@ impl RenderEnv {
                     .into_iter()
                     .map(inline_emoji_image),
             )
-            .filter(|image| self.app.read(cx).directory.image(&image.url).is_none())
+            .filter(|image| {
+                self.scope(self.app.read(cx))
+                    .directory
+                    .image(&image.url)
+                    .is_none()
+            })
             .collect();
         if !missing_images.is_empty() {
-            let app = self.app.clone();
+            let (app, key) = (self.app.clone(), self.scope.clone());
             cx.defer(move |cx| {
-                app.update(cx, |state, cx| state.request_images(missing_images, cx));
+                app.update(cx, |state, cx| {
+                    state.request_images(&key, missing_images, cx)
+                });
             });
         }
     }
@@ -140,14 +158,17 @@ impl RenderEnv {
     ) -> Option<crate::card_state::BotIdentity> {
         let application_id = message.application_id.as_deref()?;
         let known = self
-            .app
-            .read(cx)
+            .scope(self.app.read(cx))
             .bot_identity(&message.conversation_id, application_id);
         if known.is_none() {
-            let (app, conversation_id) = (self.app.clone(), message.conversation_id.clone());
+            let (app, key, conversation_id) = (
+                self.app.clone(),
+                self.scope.clone(),
+                message.conversation_id.clone(),
+            );
             cx.defer(move |cx| {
                 app.update(cx, |state, cx| {
-                    state.request_chat_apps(&conversation_id, cx)
+                    state.request_chat_apps(&key, &conversation_id, cx)
                 });
             });
         }
@@ -246,7 +267,7 @@ impl RenderEnv {
                 (visible.then_some(menu), Some(react), controls, adder)
             })
             .unwrap_or((None, None, None, None));
-        let right_click_opens_actions = self.app.read(cx).actions_on_right_click;
+        let right_click_opens_actions = self.scope(self.app.read(cx)).actions_on_right_click;
         let open_context = (right_click_opens_actions && actionable).then(|| {
             let (view, key) = (view.clone(), message.key.clone());
             Rc::new(move |position: Point<Pixels>, cx: &mut App| {
@@ -341,6 +362,7 @@ impl RenderEnv {
             .flatten();
         ensure_cards_inputs(
             &self.app,
+            &self.scope,
             &message.adaptive_cards,
             &message.conversation_id,
             &message.key,
@@ -349,6 +371,7 @@ impl RenderEnv {
         );
         request_card_refreshes(
             &self.app,
+            &self.scope,
             &message.adaptive_cards,
             &message.conversation_id,
             &message.key,
@@ -360,6 +383,7 @@ impl RenderEnv {
             .map(|snapshot| self.row_select(snapshot, message));
         let selecting = select.is_some();
         RowActions {
+            scope: self.scope.clone(),
             select,
             bot,
             delivery,
@@ -376,12 +400,10 @@ impl RenderEnv {
             open_image: open_image.filter(|_| !selecting),
             highlighted: self.highlighted.as_deref() == Some(message.key.as_str()),
             saved: self
-                .app
-                .read(cx)
+                .scope(self.app.read(cx))
                 .is_saved(&message.conversation_id, &message.key),
             pinned: self
-                .app
-                .read(cx)
+                .scope(self.app.read(cx))
                 .is_pinned(&message.conversation_id, &message.key),
             translation,
             timeline: self.timeline.clone(),
@@ -389,7 +411,10 @@ impl RenderEnv {
             call: self.call_actions(message, cx),
             reaction_proposal,
             undo_delete: self.undo_delete_action(message, is_real, view, cx),
-            compact: self.app.read(cx).account_chat_settings().message_density
+            compact: self
+                .scope(self.app.read(cx))
+                .account_chat_settings()
+                .message_density
                 == teams_core::MessageDensity::Compact,
             appear: self.appearing.get(&message.key).copied(),
         }
@@ -414,7 +439,7 @@ impl RenderEnv {
         cx: &App,
     ) -> SharedRowAction {
         let restorable = is_real
-            && self.app.read(cx).restorable_deletes.can_undo(
+            && self.scope(self.app.read(cx)).restorable_deletes.can_undo(
                 &message.conversation_id,
                 &message.key,
                 message.own,
@@ -434,7 +459,11 @@ impl RenderEnv {
         };
         let app = self.app.clone();
         let conversation_id = message.conversation_id.clone();
-        let joinable = call.started && app.read(cx).running_meeting(&conversation_id).is_some();
+        let joinable = call.started
+            && self
+                .scope(app.read(cx))
+                .running_meeting(&conversation_id)
+                .is_some();
         let join = joinable.then(|| {
             boxed(move |cx| {
                 app.update(cx, |state, cx| {
@@ -480,10 +509,15 @@ impl RenderEnv {
             message.key.clone(),
         );
         let translate: LineAction = {
-            let (app, conversation_id, key) = (app.clone(), conversation_id.clone(), key.clone());
+            let (app, scope, conversation_id, key) = (
+                app.clone(),
+                self.scope.clone(),
+                conversation_id.clone(),
+                key.clone(),
+            );
             Rc::new(move |cx: &mut App| {
                 app.update(cx, |state, cx| {
-                    state.translate_message(&conversation_id, &key, cx)
+                    state.translate_message(&scope, &conversation_id, &key, cx)
                 });
             })
         };
@@ -517,9 +551,11 @@ impl RenderEnv {
         let Some(sender_id) = message.sender_id.clone().filter(|_| !message.own) else {
             return;
         };
-        let app = self.app.clone();
+        let (app, key) = (self.app.clone(), self.scope.clone());
         cx.defer(move |cx| {
-            app.update(cx, |state, cx| state.request_presence(vec![sender_id], cx));
+            app.update(cx, |state, cx| {
+                state.request_presence(&key, vec![sender_id], cx)
+            });
         });
     }
 

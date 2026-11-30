@@ -26,9 +26,10 @@ impl ActivityCenter {
         let snapshot = if state.mode.demo {
             demo::activity_snapshot()
         } else {
-            stored_activity_feed(&state.store).unwrap_or_default()
+            stored_activity_feed(&state.shown().store).unwrap_or_default()
         };
         let seen_locally_ms = state
+            .shown()
             .store
             .meta(SEEN_KEY)
             .ok()
@@ -82,6 +83,7 @@ impl ActivityCenter {
         let _ = self
             .app
             .read(cx)
+            .shown()
             .store
             .set_meta(SEEN_KEY, &self.seen_locally_ms.to_string());
         self.rebuild(cx);
@@ -122,7 +124,7 @@ impl ActivityCenter {
         if state.mode.demo {
             return;
         }
-        let Some(snapshot) = stored_activity_feed(&state.store) else {
+        let Some(snapshot) = stored_activity_feed(&state.shown().store) else {
             return;
         };
         self.snapshot = snapshot;
@@ -185,7 +187,9 @@ impl ActivityCenter {
         if user_ids.is_empty() {
             return;
         }
-        self.app
-            .update(cx, |state, cx| state.request_avatars(user_ids, cx));
+        self.app.update(cx, |state, cx| {
+            let shown = state.shown.clone();
+            state.request_avatars(&shown, user_ids, cx)
+        });
     }
 }

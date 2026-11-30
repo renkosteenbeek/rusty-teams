@@ -238,6 +238,7 @@ pub fn default_wsl_distro(demo: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use chrono::TimeZone;
 
     use super::*;
@@ -256,7 +257,11 @@ mod tests {
     #[test]
     fn runs_that_never_created_a_session_are_left_out() {
         let state = AppState::new(
-            std::sync::Arc::new(store::Store::open_in_memory().unwrap()),
+            Scope::open(
+                ScopeKey::home(AccountId::PRIMARY),
+                std::sync::Arc::new(store::Store::open_in_memory().unwrap()),
+                crate::app_state::Mode::default(),
+            ),
             std::sync::Arc::new(store::Store::open_in_memory().unwrap()),
             crate::app_state::Mode::default(),
         );

@@ -45,10 +45,11 @@ impl AppState {
             self.show_call(true, cx);
             return;
         }
-        let title = selection_for(&self.sidebar, &target.thread_id)
-            .map(|selection| selection_title(&self.sidebar, &selection))
+        let title = selection_for(self.shown(), &target.thread_id)
+            .map(|selection| selection_title(&self.shown().sidebar, &selection))
             .unwrap_or_else(|| MEETING_TITLE.to_owned());
         let organizer = self
+            .shown()
             .directory
             .me
             .as_ref()
@@ -108,11 +109,12 @@ impl AppState {
 
     /// Teams offers Join in every meeting chat; without a running call the meeting starts from its join link.
     pub fn join_chat_meeting(&mut self, chat_id: &str, cx: &mut Context<Self>) {
-        if self.call.is_some() || self.running_meeting(chat_id).is_some() || self.mode.demo {
+        if self.call.is_some() || self.shown().running_meeting(chat_id).is_some() || self.mode.demo
+        {
             self.join_meeting_call(chat_id, cx);
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.shown().engine.clone() else {
             self.raise_notice(NOT_CONNECTED_NOTICE.to_owned(), None, cx);
             return;
         };
@@ -203,6 +205,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
 
     use gpui_kit::{AppContext as _, TestAppContext};
@@ -219,7 +222,15 @@ mod tests {
             demo: true,
             ..Mode::default()
         };
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, mode)));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, mode),
+                    settings,
+                    mode,
+                )
+            })
+        });
         app.update(cx, |state, cx| state.start_meet_now(cx));
         app.read_with(cx, |state, _| {
             assert!(state.prejoin.is_some());

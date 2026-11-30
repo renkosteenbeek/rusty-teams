@@ -15,7 +15,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::ConversationView;
-use crate::app_state::{AppState, Selection};
+use crate::app_state::{AppState, Selection, Target};
 use crate::channel_files::SharedContent;
 use crate::demo_recap;
 use crate::downloads::{self, DownloadState};
@@ -24,6 +24,7 @@ use crate::notice::short_error;
 use crate::recap::{DELETE_QUESTION, Load, save_name};
 use crate::rows::{MeetingInfo, MeetingSlot};
 use crate::runtime;
+use crate::scope::Scope;
 use crate::views::channel_tabs::{ChannelPane, render_chat_bar};
 use crate::views::recap_tab::{RecapCommand, RecapDownload, RecapRun, RecapView, render_recap};
 use crate::views::shared_tab::{SharedCommand, SharedRun};
@@ -75,13 +76,14 @@ enum SaveEvent {
 
 impl ConversationView {
     fn is_meeting_chat(&self, cx: &App) -> bool {
-        let Some(Selection::Chat(chat_id)) =
-            self.current.as_ref().map(|current| &current.selection)
+        let Some(Selection {
+            target: Target::Chat(chat_id),
+            ..
+        }) = self.current.as_ref().map(|current| &current.selection)
         else {
             return false;
         };
-        self.app
-            .read(cx)
+        self.scope(self.app.read(cx))
             .sidebar
             .chats
             .iter()
@@ -125,7 +127,7 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         if demo {
             let now = Utc::now();
             let occurrences = demo_recap::occurrences(&conversation_id, now);
@@ -145,7 +147,10 @@ impl ConversationView {
         let Some(engine) = engine else {
             return;
         };
-        self.recap.expiry_days = expiry_days(&cached_expiry(state, &conversation_id), Utc::now());
+        self.recap.expiry_days = expiry_days(
+            &cached_expiry(self.scope(state), &conversation_id),
+            Utc::now(),
+        );
         let generation = self.recap.generation;
         let receiver = runtime::spawn(async move {
             Recap::new(engine.remote().session())
@@ -182,9 +187,11 @@ impl ConversationView {
     /// The chat's recording lines and recap cards say when a recording expires; the value comes
     /// from the same SharePoint list item the Recap tab reads.
     fn load_expiry(&mut self, occurrences: &[Occurrence], cx: &mut Context<Self>) {
-        let (Some(engine), Some(conversation_id)) =
-            (self.app.read(cx).engine.clone(), self.conversation_id())
-        else {
+        let scope_key = self.active_scope(cx);
+        let (Some(engine), Some(conversation_id)) = (
+            self.app.read(cx).engine_for(&scope_key),
+            self.conversation_id(),
+        ) else {
             return;
         };
         let newest: Vec<Occurrence> = occurrences
@@ -210,11 +217,15 @@ impl ConversationView {
                 return;
             };
             this.update(cx, |this, cx| {
-                if this.conversation_id().as_deref() != Some(conversation_id.as_str()) {
+                if this.scope_key() != Some(&scope_key)
+                    || this.conversation_id().as_deref() != Some(conversation_id.as_str())
+                {
                     return;
                 }
-                let state = this.app.read(cx);
-                let mut cached = cached_expiry(state, &conversation_id);
+                let Some(scope) = this.app.read(cx).scope(&scope_key) else {
+                    return;
+                };
+                let mut cached = cached_expiry(scope, &conversation_id);
                 cached.extend(
                     found
                         .into_iter()
@@ -222,7 +233,7 @@ impl ConversationView {
                 );
                 if let Ok(json) = serde_json::to_string(&cached) {
                     let key = format!("{EXPIRY_CACHE_PREFIX}{conversation_id}");
-                    state.store.set_meta(&key, &json).ok();
+                    scope.store.set_meta(&key, &json).ok();
                 }
                 let expiry = expiry_days(&cached, Utc::now());
                 if expiry != this.recap.expiry_days {
@@ -299,7 +310,7 @@ impl ConversationView {
         let generation = self.recap.generation;
         cx.notify();
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         if demo {
             let now = Utc::now();
             self.recap.details = Load::Ready(demo_recap::details(&occurrence, now));
@@ -458,8 +469,7 @@ impl ConversationView {
 
     fn can_delete_recording(&self, cx: &App) -> bool {
         let my_user_id = self
-            .app
-            .read(cx)
+            .scope(self.app.read(cx))
             .directory
             .me
             .as_ref()
@@ -515,7 +525,7 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         if demo {
             self.finish_delete(&occurrence, Ok(()), cx);
             return;
@@ -607,7 +617,7 @@ impl ConversationView {
         cx.notify();
         let generation = self.recap.generation;
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, state.engine.clone());
+        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
         let details = self.recap.details.ready().cloned();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<SaveEvent>();
         if demo {
@@ -704,8 +714,8 @@ async fn save_download(
 }
 
 /// Expiry from the last open, so the recording lines have their final text in the first frame.
-fn cached_expiry(state: &AppState, conversation_id: &str) -> HashMap<String, DateTime<Utc>> {
-    state
+fn cached_expiry(scope: &Scope, conversation_id: &str) -> HashMap<String, DateTime<Utc>> {
+    scope
         .store
         .meta(&format!("{EXPIRY_CACHE_PREFIX}{conversation_id}"))
         .ok()

@@ -36,7 +36,7 @@ impl AppState {
         if self.mode.demo {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.primary().engine.clone() else {
             return;
         };
         let receiver = crate::runtime::spawn(async move { engine.remote().working_hours().await });
@@ -80,7 +80,7 @@ impl AppState {
         if self.mode.demo {
             return;
         }
-        let Some(engine) = self.engine.clone() else {
+        let Some(engine) = self.primary().engine.clone() else {
             self.revert_work_hours(previous, "no session".to_owned(), cx);
             return;
         };
@@ -124,6 +124,7 @@ fn work_hours_from(mailbox: &MailboxWorkingHours) -> WorkHours {
 
 #[cfg(test)]
 mod tests {
+    use crate::scope::{AccountId, Scope, ScopeKey};
     use std::sync::Arc;
 
     use chrono::Weekday;
@@ -139,7 +140,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 state
@@ -164,7 +173,17 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
         let first = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         cx.update(|cx| {
             first.update(cx, |state, cx| {
@@ -176,7 +195,17 @@ mod tests {
             })
         });
         let second = cx.update(|cx| {
-            cx.new(|_| AppState::new(store.clone(), settings.clone(), Mode::default()))
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        store.clone(),
+                        Mode::default(),
+                    ),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
         });
         cx.update(|cx| {
             second.update(cx, |state, cx| {
@@ -185,7 +214,15 @@ mod tests {
                 state.set_calendar_span(CalendarSpan::Day, cx);
             })
         });
-        let third = cx.update(|cx| cx.new(|_| AppState::new(store, settings, Mode::default())));
+        let third = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings,
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             third.update(cx, |state, _| {
                 assert_eq!(state.calendar_week.span, CalendarSpan::Week)
@@ -198,8 +235,15 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Arc::new(Store::open_in_memory().unwrap());
         let settings = Arc::new(Store::open_in_memory().unwrap());
-        let app =
-            cx.update(|cx| cx.new(|_| AppState::new(store, settings.clone(), Mode::default())));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::new(
+                    Scope::open(ScopeKey::home(AccountId::PRIMARY), store, Mode::default()),
+                    settings.clone(),
+                    Mode::default(),
+                )
+            })
+        });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
                 let mut hours = WorkHours::default();
