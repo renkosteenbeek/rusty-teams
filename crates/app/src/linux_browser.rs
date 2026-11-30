@@ -40,6 +40,13 @@ pub fn attach_ui_events(sender: mpsc::UnboundedSender<BackendEvent>) {
     let _ = UI_EVENTS.set(sender);
 }
 
+/// Opens later sign-in windows in the guest org's tenant, so its own sign-in (MFA) can run.
+pub fn set_sign_in_tenant(tenant: Option<String>) {
+    if let Some(browser) = LINUX_BROWSER.get() {
+        browser.set_sign_in_tenant(tenant);
+    }
+}
+
 fn publish_sign_in(state: BrowserSignInState) {
     crate::browser_sign_in::set(state.clone());
     if let Some(sender) = UI_EVENTS.get() {

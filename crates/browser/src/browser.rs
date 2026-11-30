@@ -84,6 +84,8 @@ struct Inner {
     bidi: Option<Bidi>,
     /// How long the Teams page has fresh tokens but none for IC3, for the sign-in fallback.
     other_wait: std::sync::Mutex<Option<crate::sign_in_ready::OtherWait>>,
+    /// The guest tenant the sign-in window opens on, so its own sign-in (MFA) can run.
+    sign_in_tenant: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -112,6 +114,22 @@ fn remove_mcas_marker(marker: &std::path::Path) -> std::io::Result<()> {
 pub(crate) fn start_urls(mcas: bool) -> Vec<String> {
     APPS.iter()
         .map(|app| app.start_url(mcas).to_owned())
+        .collect()
+}
+
+/// The sign-in window's pages: on the plain host, in `tenant` when it is a tenant id.
+pub(crate) fn sign_in_urls(tenant: Option<&str>) -> Vec<String> {
+    let tenant = tenant.filter(|tenant| {
+        !tenant.is_empty()
+            && tenant
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() || character == '-')
+    });
+    APPS.iter()
+        .map(|app| match tenant {
+            Some(tenant) => format!("{}?tenantId={tenant}", app.start_url(false)),
+            None => app.start_url(false).to_owned(),
+        })
         .collect()
 }
 
@@ -156,12 +174,28 @@ impl Browser {
                 wanted: AtomicBool::new(false),
                 mcas,
                 other_wait: std::sync::Mutex::new(None),
+                sign_in_tenant: std::sync::Mutex::new(None),
             }),
         }
     }
 
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    /// Opens later sign-in windows in `tenant`, the guest org the app shows.
+    pub fn set_sign_in_tenant(&self, tenant: Option<String>) {
+        if let Ok(mut slot) = self.inner.sign_in_tenant.lock() {
+            *slot = tenant;
+        }
+    }
+
+    fn sign_in_tenant(&self) -> Option<String> {
+        self.inner
+            .sign_in_tenant
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// The shared BiDi session of a Firefox browser; `None` for Chromium.
@@ -404,15 +438,16 @@ impl Browser {
     }
 
     async fn page_tokens_of(&self, tab: &Tab) -> crate::sign_in_ready::PageTokens {
-        use crate::sign_in_ready::{PageTokens, page_tokens};
+        use crate::sign_in_ready::{PageTokens, page_tokens_in};
         let expression = crate::sign_in_ready::PAGE_EXPRESSION.as_str();
+        let tenant = self.sign_in_tenant();
         if let Some(bidi) = &self.inner.bidi {
             let evaluate = tokio::time::timeout(
                 self.inner.timeouts.probe,
                 bidi.evaluate(&tab.id, expression),
             );
             return match evaluate.await {
-                Ok(Ok(value)) => page_tokens(&value),
+                Ok(Ok(value)) => page_tokens_in(&value, tenant.as_deref()),
                 _ => PageTokens::None,
             };
         }
@@ -429,7 +464,9 @@ impl Browser {
             .await
             .ok()
             .and_then(|value| value.pointer("/result/value").cloned())
-            .map_or(PageTokens::None, |value| page_tokens(&value))
+            .map_or(PageTokens::None, |value| {
+                page_tokens_in(&value, tenant.as_deref())
+            })
     }
 
     pub async fn login_window(&self) -> Result<(), BrowserError> {
@@ -441,7 +478,8 @@ impl Browser {
         self.stop_locked(false).await?;
         // the window starts on the plain host, behind MCAS the sign-in redirects to the proxy
         // by itself. So a user who is not behind MCAS anymore gets the plain origin back.
-        self.launch_with_urls_locked(false, start_urls(false)).await
+        let urls = sign_in_urls(self.sign_in_tenant().as_deref());
+        self.launch_with_urls_locked(false, urls).await
     }
 
     pub async fn headless(&self) -> Result<(), BrowserError> {
@@ -783,6 +821,20 @@ mod tests {
     fn only_teams_starts() {
         assert_eq!(start_urls(false), ["https://teams.cloud.microsoft/"]);
         assert_eq!(start_urls(true), ["https://teams.cloud.microsoft.mcas.ms/"]);
+    }
+
+    #[test]
+    fn sign_in_opens_in_the_guest_tenant() {
+        assert_eq!(sign_in_urls(None), ["https://teams.cloud.microsoft/"]);
+        assert_eq!(
+            sign_in_urls(Some("e42312e3-8858-4461-b314-24825bcbd5aa")),
+            ["https://teams.cloud.microsoft/?tenantId=e42312e3-8858-4461-b314-24825bcbd5aa"]
+        );
+        assert_eq!(
+            sign_in_urls(Some("x&y=z")),
+            ["https://teams.cloud.microsoft/"]
+        );
+        assert_eq!(sign_in_urls(Some("")), ["https://teams.cloud.microsoft/"]);
     }
 
     #[test]

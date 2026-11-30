@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// Page script. Returns `{opened, freshResources}`. `opened` counts sealed entries decrypted with
-/// the `msal.cache.encryption` cookie. `freshResources` lists the origins (never the tokens) of
-/// bearer access tokens whose `expiresOn` is still in the future, in the clear or opened.
+/// Page script. Returns `{opened, freshResources, freshByRealm}`. `opened` counts sealed entries
+/// decrypted with the `msal.cache.encryption` cookie. `freshResources` lists the origins (never the
+/// tokens) of bearer access tokens whose `expiresOn` is still in the future, in the clear or
+/// opened. `freshByRealm` lists the same origins per tenant (lowercase realm).
 pub(crate) static PAGE_EXPRESSION: LazyLock<String> =
     LazyLock::new(|| PAGE_TEMPLATE.replace("__UNSEAL__", session::UNSEAL_SCRIPT));
 
@@ -35,9 +36,15 @@ const PAGE_TEMPLATE: &str = r#"(async () => {
   const now = Date.now();
   const fresh = (entry) => entry && entry.credentialType === 'AccessToken' && (!entry.tokenType || entry.tokenType === 'Bearer') && Number(entry.expiresOn) * 1000 > now && typeof entry.secret === 'string' && entry.secret.length > 0;
   const origin = (scope) => { try { return new URL(scope).origin; } catch (error) { return null; } };
-  const freshResources = [...new Set(plain.concat(openedEntries).filter(fresh)
-    .flatMap((entry) => String(entry.target || '').split(' ').map(origin).filter(Boolean)))];
-  return {opened: openedEntries.length, freshResources};
+  const origins = (entry) => String(entry.target || '').split(' ').map(origin).filter(Boolean);
+  const freshEntries = plain.concat(openedEntries).filter(fresh);
+  const freshResources = [...new Set(freshEntries.flatMap(origins))];
+  const freshByRealm = {};
+  for (const entry of freshEntries) {
+    const realm = String(entry.realm || '').toLowerCase();
+    freshByRealm[realm] = [...new Set((freshByRealm[realm] || []).concat(origins(entry)))];
+  }
+  return {opened: openedEntries.length, freshResources, freshByRealm};
 })()"#;
 
 /// Without an IC3 token after this long, other fresh tokens are enough. Normaly Teams has it
@@ -55,8 +62,23 @@ pub(crate) enum PageTokens {
 
 /// What the page report holds. Key names, expired entries and a malformed report count as none.
 pub(crate) fn page_tokens(value: &Value) -> PageTokens {
-    let resources = value
-        .get("freshResources")
+    classify(value.get("freshResources"))
+}
+
+/// Like [`page_tokens`], counting only the tokens of `tenant` when one is given.
+pub(crate) fn page_tokens_in(value: &Value, tenant: Option<&str>) -> PageTokens {
+    match tenant {
+        Some(tenant) => classify(
+            value
+                .get("freshByRealm")
+                .and_then(|realms| realms.get(tenant.to_lowercase())),
+        ),
+        None => page_tokens(value),
+    }
+}
+
+fn classify(resources: Option<&Value>) -> PageTokens {
+    let resources = resources
         .and_then(Value::as_array)
         .map(|resources| {
             resources
@@ -182,6 +204,35 @@ mod tests {
         ] {
             assert_eq!(page_tokens(&report), PageTokens::None, "{report}");
         }
+    }
+
+    #[test]
+    fn a_guest_tenant_counts_only_its_own_tokens() {
+        let report = json!({
+            "opened": 0,
+            "freshResources": [IC3],
+            "freshByRealm": {"home-tenant": [IC3], "guest-tenant": ["https://graph.microsoft.com"]}
+        });
+        assert_eq!(page_tokens_in(&report, None), PageTokens::Ic3);
+        assert_eq!(
+            page_tokens_in(&report, Some("home-tenant")),
+            PageTokens::Ic3
+        );
+        assert_eq!(
+            page_tokens_in(&report, Some("GUEST-TENANT")),
+            PageTokens::OnlyOther
+        );
+        assert_eq!(
+            page_tokens_in(&report, Some("other-tenant")),
+            PageTokens::None
+        );
+        assert_eq!(
+            page_tokens_in(
+                &json!({"opened": 0, "freshResources": [IC3]}),
+                Some("guest-tenant")
+            ),
+            PageTokens::None
+        );
     }
 
     /// Checks `OnlyOther` every half second from `from` until `until`, the last result.

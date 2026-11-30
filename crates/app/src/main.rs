@@ -295,6 +295,8 @@ fn main() {
         let transport = transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
         let activity = user_activity::track(user_input.clone());
         let guest_tenant = orgs.active_guest().map(|org| org.id.clone());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        linux_browser::set_sign_in_tenant(guest_tenant.clone());
         let mut backend_events = backend::start(
             store.clone(),
             transport,
