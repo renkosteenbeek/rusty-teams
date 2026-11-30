@@ -285,6 +285,11 @@ impl NewChatDraft {
         moved
     }
 
+    /// The account and org the new chat is created in.
+    pub fn scope(&self) -> Option<&ScopeKey> {
+        self.scope.as_ref()
+    }
+
     pub fn compact(mut self) -> Self {
         self.form_field = true;
         self.popup_open = false;

@@ -165,11 +165,7 @@ impl ConversationView {
     ) {
         let fallback = fallback_tab_link(&tab, &channel_id);
         let state = self.app.read(cx);
-        let engine = self
-            .scope(state)
-            .engine
-            .clone()
-            .filter(|_| !state.mode.demo);
+        let engine = self.engine(state).filter(|_| !state.mode.demo);
         let Some(engine) = engine else {
             app_base::open_link::open_url(cx, &fallback);
             return;
@@ -413,7 +409,7 @@ impl ConversationView {
         self.shared.listing = Listing::Loading;
         cx.notify();
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         let folder = self.shared.path.as_ref().map(|path| path.current().clone());
         if demo {
             self.load_demo_library(&channel_id, folder.is_none());
@@ -555,7 +551,7 @@ impl ConversationView {
         }
         self.shared.new_folder_open = false;
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         if demo {
             self.demo_library.create_folder(&parent.item_id, &name);
             self.load_library(cx);
@@ -624,7 +620,7 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         for path in paths {
             self.shared.uploads_running += 1;
             let (folder, engine) = (folder.clone(), engine.clone());

@@ -460,8 +460,7 @@ impl ConversationView {
         if state.mode.demo || state.mode.read_only {
             return;
         }
-        let (Some(engine), Some(conversation_id)) =
-            (self.scope(state).engine.clone(), self.conversation_id())
+        let (Some(engine), Some(conversation_id)) = (self.engine(state), self.conversation_id())
         else {
             return;
         };

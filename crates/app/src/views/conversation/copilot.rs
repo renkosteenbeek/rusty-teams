@@ -189,7 +189,7 @@ impl ConversationView {
             .detach();
             return;
         }
-        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
+        let Some(engine) = self.engine(self.app.read(cx)) else {
             self.settle_copilot(
                 generation,
                 index,

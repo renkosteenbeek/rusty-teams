@@ -38,6 +38,9 @@ const ORG_LIST_RETRY: Duration = Duration::from_secs(2 * 60);
 const GUEST_START_WAIT: Duration = Duration::from_secs(60);
 const IDENTITY_RETRY: Duration = Duration::from_secs(60);
 const REALTIME_RETRY: Duration = Duration::from_secs(15);
+const SIGN_IN_BACKOFF_FIRST: Duration = Duration::from_secs(30);
+const SIGN_IN_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+const SIGN_IN_MARKERS: [&str; 3] = ["invalid_grant", "interaction_required", "AADSTS"];
 const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
@@ -168,6 +171,49 @@ fn classify_graph_error(error: &graph::Error) -> ConnectionState {
     match error {
         graph::Error::Session(inner) => classify_session_error(inner),
         other => ConnectionState::Failed(shorten(&other.to_string())),
+    }
+}
+
+/// True when only a sign-in in the account's browser fixes `error`: no fresh token, a pending
+/// login, or a refresh Microsoft refused (`invalid_grant`, an AADSTS error such as MFA required).
+fn needs_sign_in(error: &session::Error) -> bool {
+    match error {
+        session::Error::LoginRequired(_) | session::Error::NoFreshToken { .. } => true,
+        other => {
+            let text = other.to_string();
+            SIGN_IN_MARKERS.iter().any(|marker| text.contains(marker))
+        }
+    }
+}
+
+fn sync_needs_sign_in(error: &teams_core::Error) -> bool {
+    matches!(error, teams_core::Error::Graph(graph::Error::Session(inner)) if needs_sign_in(inner))
+}
+
+fn realtime_needs_sign_in(error: &chatsvc::Error) -> bool {
+    matches!(error, chatsvc::Error::Session(inner) if needs_sign_in(inner))
+}
+
+/// How long one scope waits before it tries again after sign-in errors: 30 s, doubling up to
+/// 30 minutes, so an org that waits for MFA does not keep asking for tokens. A success or a
+/// finished sign-in starts over.
+#[derive(Debug, Default)]
+struct SignInBackoff {
+    failures: u32,
+}
+
+impl SignInBackoff {
+    /// The wait after one more sign-in error.
+    fn next_wait(&mut self) -> Duration {
+        let wait = SIGN_IN_BACKOFF_FIRST
+            .saturating_mul(1u32 << self.failures.min(16))
+            .min(SIGN_IN_BACKOFF_MAX);
+        self.failures = self.failures.saturating_add(1);
+        wait
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
     }
 }
 
@@ -477,6 +523,42 @@ impl ScopeStarter {
     }
 }
 
+/// An engine on a browser that never answers, for tests that need a scope with an engine.
+#[cfg(any(test, feature = "test-support"))]
+pub fn offline_engine(store: Arc<Store>) -> Arc<Engine> {
+    struct Offline;
+
+    impl Transport for Offline {
+        fn check(&self) -> session::BoxFuture<'_, session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open(
+            &self,
+            _: session::App,
+            _: bool,
+        ) -> session::BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn wake(&self, _: session::App) -> session::BoxFuture<'_, session::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn diagnose(&self) -> session::BoxFuture<'_, session::Result<session::Diagnosis>> {
+            Box::pin(async { Err(session::Error::NoAppTab) })
+        }
+    }
+
+    let session = crate::runtime::handle()
+        .block_on(Session::with_transport(
+            Arc::new(Offline),
+            SessionConfig::default(),
+        ))
+        .expect("an offline session");
+    Arc::new(SyncEngine::new(Graph::new(session), store))
+}
+
 fn build_engine(session: &Session, home_drive: Option<Session>, store: Arc<Store>) -> Engine {
     let graph = Graph::new(session.clone());
     let graph = match home_drive {
@@ -690,7 +772,8 @@ async fn forward_core_events(engine: Arc<Engine>, events: ScopeSender) {
     }
 }
 
-/// Syncs the sidebar every `every` and at once after a realtime event asked for it.
+/// Syncs the sidebar every `every` and at once after a realtime event or a finished sign-in
+/// asked for it. After sign-in errors it skips the ticks of its sign-in backoff.
 async fn refresh_loop(
     engine: Arc<Engine>,
     events: ScopeSender,
@@ -702,19 +785,28 @@ async fn refresh_loop(
     let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut forwards_healing = false;
+    let mut backoff = SignInBackoff::default();
+    let mut held_until: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
-            _ = interval.tick() => {}
+            _ = interval.tick() => {
+                if held_until.is_some_and(|until| tokio::time::Instant::now() < until) {
+                    continue;
+                }
+            }
             nudge = nudges.recv() => {
                 if nudge.is_none() {
                     return;
                 }
                 tokio::time::sleep(REFRESH_SETTLE).await;
                 while nudges.try_recv().is_ok() {}
+                backoff.reset();
             }
         }
+        held_until = None;
         match engine.refresh_sidebar().await {
             Ok(_) => {
+                backoff.reset();
                 if !std::mem::replace(&mut forwards_healing, true) {
                     let engine = engine.clone();
                     tasks.spawn(async move { engine.heal_all_forwards(FORWARD_HEAL_PAUSE).await });
@@ -731,12 +823,19 @@ async fn refresh_loop(
             Err(error) => {
                 let _ = events.send(ScopeEvent::Connection(classify_core_error(&error)));
                 note_first_refresh(&first, FirstRefresh::Tried);
-                tokio::time::sleep(CONNECT_RETRY).await;
+                if sync_needs_sign_in(&error) {
+                    held_until = Some(tokio::time::Instant::now() + backoff.next_wait());
+                } else {
+                    tokio::time::sleep(CONNECT_RETRY).await;
+                }
             }
         }
     }
 }
 
+/// Keeps the realtime socket of one scope up. A start that fails on sign-in waits out the
+/// sign-in backoff; a finished sign-in or the banner's Retry tries again at once and asks the
+/// sidebar to refresh too.
 async fn realtime_loop(
     session: Session,
     engine: Arc<Engine>,
@@ -747,6 +846,7 @@ async fn realtime_loop(
     presence: Arc<Mutex<PresenceGate>>,
     live_retry: Arc<Notify>,
 ) {
+    let mut backoff = SignInBackoff::default();
     loop {
         let _ = events.send(ScopeEvent::Live(LiveState::Connecting));
         let config = RealtimeConfig {
@@ -754,8 +854,9 @@ async fn realtime_loop(
             retry: Some(live_retry.clone()),
             ..RealtimeConfig::default()
         };
-        match Realtime::start_with(&session, config).await {
+        let wait = match Realtime::start_with(&session, config).await {
             Ok(mut realtime) => {
+                backoff.reset();
                 loop {
                     let event = tokio::select! {
                         event = realtime.recv() => event,
@@ -833,16 +934,25 @@ async fn realtime_loop(
                 }
                 let _ = events.send(ScopeEvent::Live(LiveState::Reconnecting));
                 link_signal(&presence, LinkSignal::Disconnected);
+                REALTIME_RETRY
             }
             Err(error) => {
                 crate::diagnostics::record(format!("live: start failed: {error}"));
                 let _ = events.send(ScopeEvent::Live(LiveState::Failed));
                 link_signal(&presence, LinkSignal::Disconnected);
+                if realtime_needs_sign_in(&error) {
+                    backoff.next_wait()
+                } else {
+                    REALTIME_RETRY
+                }
             }
-        }
+        };
         tokio::select! {
-            _ = tokio::time::sleep(REALTIME_RETRY) => {}
-            _ = live_retry.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+            _ = live_retry.notified() => {
+                backoff.reset();
+                let _ = nudge.send(());
+            }
         }
     }
 }
@@ -1141,6 +1251,52 @@ mod tests {
             ConnectionState::LoginRequired
         );
         assert_eq!(live_state_for(StatusKind::Connected), LiveState::Live);
+    }
+
+    #[test]
+    fn sign_in_errors_back_off_from_half_a_minute_to_half_an_hour_until_reset() {
+        let mut backoff = SignInBackoff::default();
+        let waits: Vec<u64> = (0..9).map(|_| backoff.next_wait().as_secs()).collect();
+        assert_eq!(waits, vec![30, 60, 120, 240, 480, 960, 1800, 1800, 1800]);
+        for _ in 0..100 {
+            backoff.next_wait();
+        }
+        assert_eq!(backoff.next_wait(), SIGN_IN_BACKOFF_MAX);
+        backoff.reset();
+        assert_eq!(backoff.next_wait(), SIGN_IN_BACKOFF_FIRST);
+        assert_eq!(backoff.next_wait(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn only_sign_in_errors_back_off() {
+        let api = |status: u16, message: &str| {
+            session::Error::api(
+                status,
+                "https://teams.microsoft.com/api",
+                serde_json::json!({ "error": { "message": message } }),
+            )
+        };
+        let no_token = || session::Error::NoFreshToken {
+            scope: "chatsvc".into(),
+            detail: " (token refresh failed in teams: invalid_grant)".into(),
+        };
+        assert!(needs_sign_in(&session::Error::LoginRequired("x".into())));
+        assert!(needs_sign_in(&no_token()));
+        assert!(needs_sign_in(&api(400, "AADSTS50076: multi-factor needed")));
+        assert!(needs_sign_in(&session::Error::Cdp(
+            "refresh failed: interaction_required".into()
+        )));
+        assert!(!needs_sign_in(&session::Error::NoAppTab));
+        assert!(!needs_sign_in(&api(503, "service busy")));
+        assert!(sync_needs_sign_in(&teams_core::Error::Graph(
+            graph::Error::Session(no_token())
+        )));
+        assert!(!sync_needs_sign_in(&teams_core::Error::Graph(
+            graph::Error::Session(api(500, "boom"))
+        )));
+        assert!(!sync_needs_sign_in(&teams_core::Error::Unsupported("x")));
+        assert!(realtime_needs_sign_in(&chatsvc::Error::Session(no_token())));
+        assert!(!realtime_needs_sign_in(&chatsvc::Error::Decode("x".into())));
     }
 
     #[test]

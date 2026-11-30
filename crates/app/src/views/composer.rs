@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::views::title_bar::TITLE_BAR_HEIGHT;
@@ -73,6 +74,7 @@ use super::fun_picker::{FunPicker, FunPickerEvent};
 use super::link_preview::{ComposeLink, draft_link, link_preview_card, meeting_join_chip};
 use super::widgets::{icon, symbol};
 use crate::app_state::AppState;
+use crate::backend::Engine;
 use crate::data::Directory;
 use crate::emoji;
 pub use crate::outgoing::{EditPreview, Outgoing, ReplyPreview};
@@ -1659,7 +1661,7 @@ impl Composer {
         };
         let (demo, engine) = {
             let state = self.app.read(cx);
-            (state.mode.demo, self.scope(state).engine.clone())
+            (state.mode.demo, self.engine(state))
         };
         if demo {
             let candidates = crate::demo::mention_candidates(&conversation_id, &query);
@@ -1715,7 +1717,7 @@ impl Composer {
     fn fetch_link_preview(&mut self, url: String, cx: &mut Context<Self>) {
         let (demo, engine) = {
             let state = self.app.read(cx);
-            (state.mode.demo, self.scope(state).engine.clone())
+            (state.mode.demo, self.engine(state))
         };
         if demo {
             let preview = crate::demo::link_preview(&url);
@@ -1920,11 +1922,18 @@ impl Composer {
         }
     }
 
-    /// The scope of the conversation this composer writes into.
+    /// The scope of the conversation this composer writes into, for showing things; the shown
+    /// one once that scope is gone.
     fn scope<'a>(&self, state: &'a AppState) -> &'a Scope {
         state
             .scope(&self.scope_key)
             .unwrap_or_else(|| state.shown())
+    }
+
+    /// The engine of the conversation's own scope; `None` once that scope is gone, so no upload
+    /// or lookup goes through another account.
+    fn engine(&self, state: &AppState) -> Option<Arc<Engine>> {
+        state.engine_for(&self.scope_key)
     }
 
     /// The draft's images follow the user into this chat; any other switch clears the tray.
@@ -1933,7 +1942,7 @@ impl Composer {
     }
 
     fn discard_uploaded(&self, files: Vec<UploadedFile>, cx: &App) {
-        discard_uploaded(self.scope(self.app.read(cx)).engine.clone(), files);
+        discard_uploaded(self.engine(self.app.read(cx)), files);
     }
 
     pub fn set_reply(&mut self, reply: Option<ReplyPreview>, cx: &mut Context<Self>) {
@@ -2365,7 +2374,7 @@ impl Composer {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         if demo {
             self.simulate_upload(job, cx);
             return;

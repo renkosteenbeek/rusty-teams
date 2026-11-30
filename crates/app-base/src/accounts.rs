@@ -140,7 +140,8 @@ pub enum IdentityVerdict {
     Same,
     /// Another user than the one recorded; the account's orgs stay stopped.
     OtherUser,
-    /// The user of another registered account: this account is a second copy of it.
+    /// The user of another registered account while this account has none yet: it is a second
+    /// copy of that account.
     Duplicate(AccountId),
 }
 
@@ -171,6 +172,7 @@ impl Accounts {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        accounts.list.retain(|account| account.id.0 != 0);
         if accounts.get(AccountId::PRIMARY).is_none() {
             accounts.list.insert(0, Account::primary());
         }
@@ -255,11 +257,18 @@ impl Accounts {
     }
 
     /// Registers a new account with the lowest free id and the lowest free port from
-    /// `first_port` on; `listening` says whether something already listens on a port.
-    pub fn add(&mut self, first_port: u16, listening: impl Fn(u16) -> bool) -> Option<AccountId> {
-        let id = (2..=u8::MAX)
-            .map(AccountId)
-            .find(|id| self.get(*id).is_none())?;
+    /// `first_port` on; `listening` says whether something already listens on a port. An id
+    /// whose `folders` (browser profile, data folder) still exist is skipped: a removed account
+    /// may still be deleting them.
+    pub fn add(
+        &mut self,
+        first_port: u16,
+        listening: impl Fn(u16) -> bool,
+        folders: impl Fn(AccountId) -> Vec<PathBuf>,
+    ) -> Option<AccountId> {
+        let id = (2..=u8::MAX).map(AccountId).find(|id| {
+            self.get(*id).is_none() && !folders(*id).iter().any(|folder| folder.exists())
+        })?;
         let used: Vec<u16> = self.list.iter().map(|account| account.port).collect();
         let port = free_port(first_port, &used, listening)?;
         self.list.push(Account::new(id, port));
@@ -291,20 +300,17 @@ impl Accounts {
         if same_user(account) {
             return IdentityVerdict::Same;
         }
-        if let Some(other) = self
+        if account.user_id.is_some() {
+            return IdentityVerdict::OtherUser;
+        }
+        match self
             .list
             .iter()
             .find(|other| other.id != id && same_user(other))
         {
-            return if id.is_primary() {
-                IdentityVerdict::OtherUser
-            } else {
-                IdentityVerdict::Duplicate(other.id)
-            };
-        }
-        match account.user_id {
+            Some(_) if id.is_primary() => IdentityVerdict::OtherUser,
+            Some(other) => IdentityVerdict::Duplicate(other.id),
             None => IdentityVerdict::Record,
-            Some(_) => IdentityVerdict::OtherUser,
         }
     }
 
@@ -366,6 +372,10 @@ mod tests {
         false
     }
 
+    fn no_folders(_: AccountId) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     #[test]
     fn a_missing_file_is_the_primary_account_alone() {
         let directory = tempfile::tempdir().unwrap();
@@ -383,7 +393,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join(ACCOUNTS_FILE);
         let mut accounts = Accounts::default();
-        let second = accounts.add(FIRST_EXTRA_PORT, nothing_listens).unwrap();
+        let second = accounts
+            .add(FIRST_EXTRA_PORT, nothing_listens, no_folders)
+            .unwrap();
         accounts.replace_orgs(second, vec![org("aaaa-01", false), org("bbbb-02", true)]);
         accounts.record(second, &identity("u2"));
         accounts.show(&ScopeKey::guest(second, "bbbb-02"));
@@ -402,7 +414,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(ACCOUNTS_FILE);
         let mut accounts = Accounts::default();
-        let second = accounts.add(FIRST_EXTRA_PORT, nothing_listens).unwrap();
+        let second = accounts
+            .add(FIRST_EXTRA_PORT, nothing_listens, no_folders)
+            .unwrap();
         accounts.show(&ScopeKey::home(second));
         accounts.show_all();
         assert_eq!(accounts.view(), View::All);
@@ -511,13 +525,77 @@ mod tests {
     #[test]
     fn a_new_account_takes_the_lowest_free_id_and_port() {
         let mut accounts = Accounts::default();
-        assert_eq!(accounts.add(9223, |port| port == 9223), Some(AccountId(2)));
+        assert_eq!(
+            accounts.add(9223, |port| port == 9223, no_folders),
+            Some(AccountId(2))
+        );
         assert_eq!(accounts.get(AccountId(2)).unwrap().port, 9224);
-        assert_eq!(accounts.add(9223, nothing_listens), Some(AccountId(3)));
+        assert_eq!(
+            accounts.add(9223, nothing_listens, no_folders),
+            Some(AccountId(3))
+        );
         assert_eq!(accounts.get(AccountId(3)).unwrap().port, 9223);
         accounts.remove(AccountId(2));
-        assert_eq!(accounts.add(9223, nothing_listens), Some(AccountId(2)));
+        assert_eq!(
+            accounts.add(9223, nothing_listens, no_folders),
+            Some(AccountId(2))
+        );
         assert_eq!(accounts.get(AccountId(2)).unwrap().port, 9224);
+    }
+
+    #[test]
+    fn a_new_account_skips_ids_whose_profile_or_data_folder_is_still_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = |id: AccountId| {
+            directory
+                .path()
+                .join(format!("rusty-teams-chrome-{}", id.0))
+        };
+        let folders = |id: AccountId| vec![profile(id), account_dir(directory.path(), id)];
+        let mut accounts = Accounts::default();
+        std::fs::create_dir_all(profile(AccountId(2))).unwrap();
+        std::fs::create_dir_all(account_dir(directory.path(), AccountId(3))).unwrap();
+        assert_eq!(
+            accounts.add(9223, nothing_listens, folders),
+            Some(AccountId(4))
+        );
+        std::fs::remove_dir_all(profile(AccountId(2))).unwrap();
+        assert_eq!(
+            accounts.add(9223, nothing_listens, folders),
+            Some(AccountId(2))
+        );
+        assert_eq!(
+            accounts.add(9223, nothing_listens, folders),
+            Some(AccountId(5)),
+            "the data folder of account 3 is still being deleted"
+        );
+    }
+
+    #[test]
+    fn an_account_with_id_zero_is_dropped_on_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(ACCOUNTS_FILE);
+        Accounts {
+            list: vec![
+                Account::primary(),
+                Account::new(AccountId(0), 9223),
+                Account::new(AccountId(2), 9224),
+            ],
+            shown: ScopeKey::home(AccountId(0)),
+            all: false,
+        }
+        .save(&path)
+        .unwrap();
+        let loaded = Accounts::load(&path);
+        assert_eq!(
+            loaded
+                .list
+                .iter()
+                .map(|account| account.id)
+                .collect::<Vec<_>>(),
+            vec![AccountId::PRIMARY, AccountId(2)]
+        );
+        assert_eq!(loaded.shown, ScopeKey::home(AccountId::PRIMARY));
     }
 
     #[test]
@@ -538,7 +616,7 @@ mod tests {
     fn the_primary_account_cannot_be_removed() {
         let mut accounts = Accounts::default();
         assert_eq!(accounts.remove(AccountId::PRIMARY), None);
-        let second = accounts.add(9223, nothing_listens).unwrap();
+        let second = accounts.add(9223, nothing_listens, no_folders).unwrap();
         accounts.show(&ScopeKey::home(second));
         assert_eq!(
             accounts.remove(second).map(|account| account.id),
@@ -561,7 +639,7 @@ mod tests {
     #[test]
     fn the_identity_guard_records_matches_and_finds_other_users_and_duplicates() {
         let mut accounts = Accounts::default();
-        let second = accounts.add(9223, nothing_listens).unwrap();
+        let second = accounts.add(9223, nothing_listens, no_folders).unwrap();
         assert_eq!(
             accounts.verdict(AccountId::PRIMARY, &identity("u1")),
             IdentityVerdict::Record
@@ -596,6 +674,28 @@ mod tests {
         assert_eq!(
             accounts.verdict(AccountId(9), &identity("u3")),
             IdentityVerdict::OtherUser
+        );
+    }
+
+    #[test]
+    fn only_a_new_account_is_a_duplicate_and_one_with_a_user_is_another_user() {
+        let mut accounts = Accounts::default();
+        accounts.record(AccountId::PRIMARY, &identity("u1"));
+        let second = accounts.add(9223, nothing_listens, no_folders).unwrap();
+        accounts.record(second, &identity("u2"));
+        assert_eq!(
+            accounts.verdict(second, &identity("u1")),
+            IdentityVerdict::OtherUser,
+            "an account with its own user is never removed as a duplicate"
+        );
+        let third = accounts.add(9223, nothing_listens, no_folders).unwrap();
+        assert_eq!(
+            accounts.verdict(third, &identity("U2")),
+            IdentityVerdict::Duplicate(second)
+        );
+        assert_eq!(
+            accounts.verdict(third, &identity("u3")),
+            IdentityVerdict::Record
         );
     }
 

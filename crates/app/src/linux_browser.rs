@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -469,6 +469,12 @@ impl AccountBrowsers for Browsers {
 
     fn remove(&self, account: &Account) {
         remove(account)
+    }
+
+    fn profile_dir(&self, account: AccountId) -> Option<PathBuf> {
+        let config = browser::Config::detect().ok()?;
+        let port = config.port;
+        Some(config.for_account(account.0, port).local_profile())
     }
 }
 

@@ -127,7 +127,7 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         if demo {
             let now = Utc::now();
             let occurrences = demo_recap::occurrences(&conversation_id, now);
@@ -310,7 +310,7 @@ impl ConversationView {
         let generation = self.recap.generation;
         cx.notify();
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         if demo {
             let now = Utc::now();
             self.recap.details = Load::Ready(demo_recap::details(&occurrence, now));
@@ -525,7 +525,7 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         if demo {
             self.finish_delete(&occurrence, Ok(()), cx);
             return;
@@ -617,7 +617,7 @@ impl ConversationView {
         cx.notify();
         let generation = self.recap.generation;
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         let details = self.recap.details.ready().cloned();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<SaveEvent>();
         if demo {

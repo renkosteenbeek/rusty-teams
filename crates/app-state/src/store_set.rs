@@ -55,14 +55,11 @@ impl StoreSet {
         Ok(store)
     }
 
-    /// The folder of `account`'s caches; `None` for the primary account, whose caches share the
-    /// data folder, and for caches in memory.
+    /// The folder of `account`'s caches; `None` for the data folder itself, which holds the
+    /// primary account's caches, and for caches in memory.
     pub fn account_dir(&self, account: AccountId) -> Option<PathBuf> {
-        if account.is_primary() {
-            return None;
-        }
         let root = self.primary_home.as_ref()?.parent()?;
-        Some(account_dir(root, account))
+        Some(account_dir(root, account)).filter(|directory| directory != root)
     }
 
     /// Closes the caches of `account` and deletes its folder.
@@ -177,6 +174,13 @@ mod tests {
         assert!(!Arc::ptr_eq(&first_store, &stores.open(&second).unwrap()));
         stores.remove_account(AccountId::PRIMARY).unwrap();
         assert!(directory.path().join("cache.sqlite3").exists());
+        assert_eq!(
+            stores.account_dir(AccountId(0)),
+            Some(directory.path().join("accounts/0"))
+        );
+        stores.remove_account(AccountId(0)).unwrap();
+        assert!(directory.path().join("cache.sqlite3").exists());
+        assert!(directory.path().join("accounts/3/cache.sqlite3").exists());
         assert_eq!(StoreSet::in_memory().account_dir(AccountId(2)), None);
     }
 

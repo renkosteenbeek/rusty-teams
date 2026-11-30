@@ -318,8 +318,14 @@ impl Config {
     }
 
     /// Deletes the profile folder with its mode file and MCAS marker. Files that are gone already
-    /// are fine.
+    /// are fine. The primary account's profile is never deleted.
     pub fn remove_profile(&self) -> std::io::Result<()> {
+        if [PROFILE_NAME, FIREFOX_PROFILE_NAME].contains(&self.profile_name.as_str()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the primary account's browser profile is never removed",
+            ));
+        }
         match std::fs::remove_dir_all(self.local_profile()) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -348,7 +354,7 @@ pub fn profile_name(engine: Engine, number: u8) -> String {
         Engine::Chromium => PROFILE_NAME,
         Engine::Firefox => FIREFOX_PROFILE_NAME,
     };
-    if number <= 1 {
+    if number == 1 {
         base.to_owned()
     } else {
         format!("{base}-{number}")
@@ -875,6 +881,36 @@ mod tests {
         assert!(first.mode_file.exists());
         assert!(first.mcas_marker().exists());
         second.remove_profile().unwrap();
+    }
+
+    #[test]
+    fn only_account_one_has_the_primary_profile_and_it_is_never_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let to_local = |path: &str| path.to_owned();
+        let inputs = ConfigInputs {
+            windows_variables: HashMap::new(),
+            linux_data_dir: Some(directory.path().to_path_buf()),
+            home_dir: Some(directory.path().to_path_buf()),
+            to_local: &to_local,
+        };
+        assert_eq!(profile_name(Engine::Chromium, 0), "rusty-teams-chrome-0");
+        assert_eq!(profile_name(Engine::Firefox, 0), "rusty-teams-firefox-0");
+        let primary = Config::resolve(Platform::Linux, 9222, &inputs).unwrap();
+        let zero = primary.clone().for_account(0, 9223);
+        assert_ne!(zero.local_profile(), primary.local_profile());
+        for config in [
+            &primary,
+            &primary.clone().with_profile_name(FIREFOX_PROFILE_NAME),
+        ] {
+            std::fs::create_dir_all(config.local_profile().join("Default")).unwrap();
+            std::fs::write(&config.mode_file, "headless").unwrap();
+            let refused = config.remove_profile().unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(config.local_profile().join("Default").exists());
+            assert!(config.mode_file.exists());
+        }
+        zero.remove_profile().unwrap();
+        assert!(primary.local_profile().join("Default").exists());
     }
 
     #[test]

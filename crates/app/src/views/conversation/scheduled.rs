@@ -107,11 +107,7 @@ impl ConversationView {
 
     fn scheduled_engine(&mut self, cx: &mut Context<Self>) -> Option<Arc<Engine>> {
         let state = self.app.read(cx);
-        let engine = self
-            .scope(state)
-            .engine
-            .clone()
-            .filter(|_| !state.mode.read_only);
+        let engine = self.engine(state).filter(|_| !state.mode.read_only);
         if engine.is_none() {
             self.notice = Some("Read-only mode: nothing was changed".to_owned());
             cx.notify();
@@ -388,10 +384,7 @@ impl ConversationView {
 
     fn deliver_now(&mut self, draft: &ScheduledDraft, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (Some(engine), store) = (
-            self.scope(state).engine.clone(),
-            self.scope(state).store.clone(),
-        ) else {
+        let (Some(engine), Some(store)) = (self.engine(state), self.own_store(state)) else {
             return;
         };
         if state.mode.demo {

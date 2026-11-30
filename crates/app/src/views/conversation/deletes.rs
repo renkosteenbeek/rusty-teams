@@ -131,8 +131,7 @@ impl ConversationView {
     fn deleted_own_record(&self, message_id: &str, cx: &App) -> Option<MessageRecord> {
         let conversation_id = self.conversation_id()?;
         let my_user_id = self.row_context(cx).my_user_id?;
-        self.scope(self.app.read(cx))
-            .store
+        self.own_store(self.app.read(cx))?
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
             .ok()?
             .remove(message_id)

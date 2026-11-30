@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
@@ -16,7 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use store::{ChannelTabRecord, MessageRecord, OutboxState, OutboxTarget, is_bot_id};
+use store::{ChannelTabRecord, MessageRecord, OutboxState, OutboxTarget, Store, is_bot_id};
 use teams_core::{
     ExecuteAction, FileCard, ImageRef, JumpPlan, LinkPreview, WindowDirection, is_notes_chat,
     without_islands,
@@ -556,7 +557,7 @@ impl ConversationView {
 
     /// Downloads a Teams video clip into the image cache, then opens it in the system player.
     fn play_clip(&mut self, url: String, cx: &mut Context<Self>) {
-        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
+        let Some(engine) = self.engine(self.app.read(cx)) else {
             return;
         };
         let clip = ImageRef {
@@ -621,7 +622,7 @@ impl ConversationView {
         }
         cx.notify();
         let state = self.app.read(cx);
-        let (demo, engine) = (state.mode.demo, self.scope(state).engine.clone());
+        let (demo, engine) = (state.mode.demo, self.engine(state));
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
         if demo {
             cx.spawn(async move |this, cx| {
@@ -1036,8 +1037,7 @@ impl ConversationView {
         if state.mode.demo || state.mode.read_only || self.draft_active {
             return;
         }
-        let (Some(engine), Some(conversation_id)) =
-            (self.scope(state).engine.clone(), self.conversation_id())
+        let (Some(engine), Some(conversation_id)) = (self.engine(state), self.conversation_id())
         else {
             return;
         };
@@ -1315,15 +1315,16 @@ impl ConversationView {
         }
     }
 
+    /// The one-on-one chat that already exists with the one person picked, in the draft's scope.
     fn draft_target_chat(&self, cx: &App) -> Option<String> {
-        let chips = self.draft.read(cx).chips();
-        let [chip] = chips else {
+        let draft = self.draft.read(cx);
+        let [chip] = draft.chips() else {
             return None;
         };
-        let state = self.app.read(cx);
+        let scope = self.app.read(cx).scope(draft.scope()?)?;
         existing_one_on_one(
-            &self.scope(state).sidebar.chats,
-            self.scope(state).directory.me.as_ref(),
+            &scope.sidebar.chats,
+            scope.directory.me.as_ref(),
             &chip.user_id,
         )
         .map(|chat| chat.id.clone())
@@ -1340,8 +1341,9 @@ impl ConversationView {
                     self.composer.update(cx, |composer, _| {
                         composer.carry_images_into(chat_id.clone())
                     });
-                    let shown = self.app.read(cx).shown.clone();
-                    self.open(Selection::chat(shown, chat_id), window, cx)
+                    if let Some(scope_key) = self.draft.read(cx).scope().cloned() {
+                        self.open(Selection::chat(scope_key, chat_id), window, cx)
+                    }
                 }
                 None => {
                     let scope_key = self.active_scope(cx);
@@ -1523,9 +1525,7 @@ impl ConversationView {
 
     fn open_unloaded_post(&mut self, message_id: &str, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (Some(engine), Some(current)) =
-            (self.scope(state).engine.clone(), self.current.as_ref())
-        else {
+        let (Some(engine), Some(current)) = (self.engine(state), self.current.as_ref()) else {
             return;
         };
         if !current.selection.is_channel()
@@ -2064,7 +2064,7 @@ impl ConversationView {
             }),
             syncing_messages: current.sync.messages,
             older_blocked: current.older_blocked,
-            can_load_older: self.scope(self.app.read(cx)).engine.is_some(),
+            can_load_older: self.engine(self.app.read(cx)).is_some(),
             start: self.start_info(cx),
         })
     }
@@ -2249,7 +2249,7 @@ impl ConversationView {
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        let (engine, demo_sync) = (self.scope(state).engine.clone(), state.mode.demo_sync);
+        let (engine, demo_sync) = (self.engine(state), state.mode.demo_sync);
         if engine.is_none() && demo_sync.is_none() {
             return;
         }
@@ -2547,7 +2547,7 @@ impl ConversationView {
                 .collect();
             return (receipts, labels);
         }
-        let Some(engine) = self.scope(state).engine.as_ref() else {
+        let Some(engine) = self.engine(state) else {
             return (HashMap::new(), HashMap::new());
         };
         let mut receipts = HashMap::new();
@@ -2619,7 +2619,7 @@ impl ConversationView {
                 ..
             }),
         ) = (
-            self.scope(state).engine.clone(),
+            self.engine(state),
             self.current.as_ref().map(|c| c.selection.clone()),
         )
         else {
@@ -2649,7 +2649,7 @@ impl ConversationView {
         let Some(selection) = self.current.as_ref().map(|c| c.selection.clone()) else {
             return;
         };
-        if (self.scope(state).engine.is_none() && !state.mode.demo) || state.mode.read_only {
+        if (self.engine(state).is_none() && !state.mode.demo) || state.mode.read_only {
             return;
         }
         let unread = match &selection {
@@ -2692,7 +2692,7 @@ impl ConversationView {
         if self.is_detached() {
             return self.request_window_page(WindowDirection::Backward, cx);
         }
-        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
+        let Some(engine) = self.engine(self.app.read(cx)) else {
             return;
         };
         let Some(current) = self.current.as_mut() else {
@@ -2829,7 +2829,9 @@ impl ConversationView {
     }
 
     fn discard_outbox_row(&self, id: &str, cx: &mut Context<Self>) {
-        self.scope(self.app.read(cx)).store.delete_outbox(id).ok();
+        if let Some(store) = self.own_store(self.app.read(cx)) {
+            store.delete_outbox(id).ok();
+        }
         let scope_key = self.active_scope(cx);
         self.app
             .update(cx, |state, cx| state.refresh_local_previews(&scope_key, cx));
@@ -2866,11 +2868,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let state = self.app.read(cx);
-        let (mode, engine, store) = (
-            state.mode,
-            self.scope(state).engine.clone(),
-            self.scope(state).store.clone(),
-        );
+        let (mode, engine, store) = (state.mode, self.engine(state), self.own_store(state));
         let Some(current) = self.current.as_ref() else {
             return;
         };
@@ -2884,7 +2882,7 @@ impl ConversationView {
             );
             return;
         }
-        let Some(engine) = engine else {
+        let Some((engine, store)) = engine.zip(store) else {
             self.discard_outbox_row(&id, cx);
             self.restore_unsent(
                 "Not connected yet: nothing was sent",
@@ -3020,9 +3018,12 @@ impl ConversationView {
             self.restore_unsent("Still creating the chat", &outgoing, None, window, cx);
             return;
         }
+        let scope_key = self.draft.read(cx).scope().cloned();
         let state = self.app.read(cx);
-        let scope_key = state.shown.clone();
-        let (mode, engine) = (state.mode, state.engine_for(&scope_key));
+        let (mode, engine) = (
+            state.mode,
+            scope_key.as_ref().and_then(|key| state.engine_for(key)),
+        );
         if mode.read_only {
             self.restore_unsent(
                 "Read-only mode: nothing was sent",
@@ -3044,10 +3045,12 @@ impl ConversationView {
             return;
         }
         if mode.demo {
-            self.send_demo_new_chat(&outgoing, &recipients, topic.as_deref(), cx);
+            if let Some(scope_key) = &scope_key {
+                self.send_demo_new_chat(scope_key, &outgoing, &recipients, topic.as_deref(), cx);
+            }
             return;
         }
-        let Some(engine) = engine else {
+        let (Some(scope_key), Some(engine)) = (scope_key, engine) else {
             self.restore_unsent(
                 "Not connected yet: nothing was sent",
                 &outgoing,
@@ -3151,18 +3154,19 @@ impl ConversationView {
 
     fn send_demo_new_chat(
         &mut self,
+        scope_key: &ScopeKey,
         outgoing: &Outgoing,
         recipients: &[super::new_chat::Pick],
         topic: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let (scope_key, store, chats) = {
-            let scope = self.app.read(cx).shown();
-            (
-                scope.key.clone(),
-                scope.store.clone(),
-                scope.sidebar.chats.clone(),
-            )
+        let Some((store, chats)) = self
+            .app
+            .read(cx)
+            .scope(scope_key)
+            .map(|scope| (scope.store.clone(), scope.sidebar.chats.clone()))
+        else {
+            return;
         };
         let people: Vec<(String, String)> = recipients
             .iter()
@@ -3187,7 +3191,7 @@ impl ConversationView {
         let _ = store.upsert_chats(std::slice::from_ref(&chat));
         let _ = store.upsert_messages(std::slice::from_ref(&message));
         self.app.update(cx, |state, cx| {
-            state.reload_sidebar(&scope_key, cx);
+            state.reload_sidebar(scope_key, cx);
             state.select(Selection::chat(scope_key.clone(), chat.id.clone()), cx);
         });
     }
@@ -3204,22 +3208,41 @@ impl ConversationView {
             .map(|current| &current.selection.scope)
     }
 
-    /// The scope of the open conversation; the shown one while none is open.
+    /// The scope of the open conversation; the shown one while none is open. Only for showing
+    /// things: once the conversation's scope is gone it shows the shown scope's data instead.
     fn scope<'a>(&self, state: &'a AppState) -> &'a Scope {
         self.scope_key()
             .and_then(|key| state.scope(key))
             .unwrap_or_else(|| state.shown())
     }
 
+    /// The open conversation's own scope, the shown one while none is open. It stays the
+    /// conversation's scope once that is gone, so nothing acts on another account.
     fn active_scope(&self, cx: &App) -> ScopeKey {
-        self.scope(self.app.read(cx)).key.clone()
+        self.own_scope_key(self.app.read(cx))
+    }
+
+    fn own_scope_key(&self, state: &AppState) -> ScopeKey {
+        self.scope_key()
+            .cloned()
+            .unwrap_or_else(|| state.shown.clone())
+    }
+
+    /// The engine of the open conversation's own scope; `None` once that scope is gone, so
+    /// nothing goes out through another account.
+    fn engine(&self, state: &AppState) -> Option<Arc<Engine>> {
+        state.engine_for(&self.own_scope_key(state))
+    }
+
+    /// The cache of the open conversation's own scope, for what a write keeps locally.
+    fn own_store(&self, state: &AppState) -> Option<Arc<Store>> {
+        state.store_for(&self.own_scope_key(state))
     }
 
     fn own_record(&self, message_id: &str, cx: &App) -> Option<MessageRecord> {
         let conversation_id = self.conversation_id()?;
         let my_user_id = self.row_context(cx).my_user_id?;
-        self.scope(self.app.read(cx))
-            .store
+        self.own_store(self.app.read(cx))?
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
             .ok()?
             .remove(message_id)
@@ -3359,16 +3382,15 @@ impl ConversationView {
             return ReactionAttempt::Blocked;
         };
         let state = self.app.read(cx);
-        let (mode, engine, store) = (
-            state.mode,
-            self.scope(state).engine.clone(),
-            self.scope(state).store.clone(),
-        );
+        let (mode, engine, store) = (state.mode, self.engine(state), self.own_store(state));
         let engine = engine.filter(|_| !mode.read_only);
         if !mode.demo && engine.is_none() {
             self.show_notice("Read-only mode: reaction not sent", cx);
             return ReactionAttempt::Blocked;
         }
+        let Some(store) = store else {
+            return ReactionAttempt::Blocked;
+        };
         let my_user_id = self.row_context(cx).my_user_id;
         let Some(mut record) = store
             .messages_by_id(&conversation_id, &[message_id.to_owned()])
@@ -3477,7 +3499,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let wanted = reaction_glyph(glyph);
-        let store = self.scope(self.app.read(cx)).store.clone();
+        let store = self.own_store(self.app.read(cx));
         if let Some(proposal_id) = accepted_proposal.filter(|_| outcome.is_ok()) {
             crate::agent_api::resolve_reaction_proposal(
                 conversation_id,
@@ -3489,10 +3511,11 @@ impl ConversationView {
         }
         if outcome.is_ok() {
             let my_user_id = self.row_context(cx).my_user_id;
-            if let Some(mut record) = store
-                .messages_by_id(conversation_id, &[message_id.to_owned()])
-                .ok()
-                .and_then(|mut found| found.remove(message_id))
+            if let Some(store) = &store
+                && let Some(mut record) = store
+                    .messages_by_id(conversation_id, &[message_id.to_owned()])
+                    .ok()
+                    .and_then(|mut found| found.remove(message_id))
             {
                 let mut reactions = teams_core::reactions(&record);
                 set_own_reaction(
@@ -3596,13 +3619,10 @@ impl ConversationView {
             return;
         };
         let state = self.app.read(cx);
-        let (mode, engine, store) = (
-            state.mode,
-            self.scope(state).engine.clone(),
-            self.scope(state).store.clone(),
-        );
+        let (mode, engine, store) = (state.mode, self.engine(state), self.own_store(state));
         if mode.demo {
-            if let Some(mut record) = self.own_record(&edit.message_id, cx) {
+            if let (Some(store), Some(mut record)) = (store, self.own_record(&edit.message_id, cx))
+            {
                 record.body_html = outgoing.html();
                 record.edited_at = Some(Utc::now());
                 let _ = store.upsert_messages(std::slice::from_ref(&record));
@@ -3610,7 +3630,7 @@ impl ConversationView {
             }
             return;
         }
-        let Some(engine) = engine.filter(|_| !mode.read_only) else {
+        let Some((engine, store)) = engine.filter(|_| !mode.read_only).zip(store) else {
             self.notice = Some("Read-only mode: edit not saved".to_owned());
             self.show_main_composer(cx);
             self.composer
@@ -3969,15 +3989,19 @@ impl ConversationView {
             Ok(Err(error)) => Some(short_error(&error)),
             Err(error) => Some(short_error(&error)),
         };
-        let store = self.scope(self.app.read(cx)).store.clone();
+        let store = self.own_store(self.app.read(cx));
         match failure {
             None => {
-                store.delete_outbox(key).ok();
+                if let Some(store) = &store {
+                    store.delete_outbox(key).ok();
+                }
                 self.pending.retain(|row| row.key != key);
                 self.pending_outgoing.remove(key);
             }
             Some(error) => {
-                store.mark_outbox_failed(key, &error).ok();
+                if let Some(store) = &store {
+                    store.mark_outbox_failed(key, &error).ok();
+                }
                 if let Some(row) = self.pending.iter_mut().find(|row| row.key == key) {
                     row.delivery = Delivery::Failed(error.clone());
                     self.notice = Some(format!("Not sent: {error}"));
@@ -4969,11 +4993,133 @@ mod tests {
     };
 
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowOptions};
     use store::Store;
 
-    use super::ConversationView;
+    use super::{ConversationView, Outgoing, ReactionAttempt};
     use crate::app_state::{AppState, Mode, Selection};
+    use crate::backend::offline_engine;
+    use crate::views::new_chat::Pick;
+
+    fn outgoing(text: &str) -> Outgoing {
+        Outgoing {
+            banner: None,
+            draft: teams_core::Draft::plain(text),
+            subject: None,
+            mentions: Vec::new(),
+            reply: None,
+            edit: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            link_preview: None,
+            importance: Default::default(),
+        }
+    }
+
+    /// The primary account's home is shown and connected; account 2 has a scope that is not.
+    fn two_accounts(cx: &mut TestAppContext, home_store: Arc<Store>) -> Entity<AppState> {
+        cx.update(gpui_kit::init);
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        cx.update(|cx| {
+            cx.new(|_| {
+                let mut home = Scope::open(
+                    ScopeKey::home(AccountId::PRIMARY),
+                    home_store.clone(),
+                    Mode::default(),
+                );
+                home.engine = Some(offline_engine(home_store));
+                let mut state = AppState::new(home, settings, Mode::default());
+                state.scopes.push(Scope::open(
+                    ScopeKey::home(AccountId(2)),
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    Mode::default(),
+                ));
+                state
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn writes_for_a_gone_account_never_go_through_the_shown_one(cx: &mut TestAppContext) {
+        let home_store = Arc::new(Store::open_in_memory().unwrap());
+        let app = two_accounts(cx, home_store.clone());
+        let second = ScopeKey::home(AccountId(2));
+        let (handle, view) = cx.update(|cx| {
+            let shared = app.clone();
+            let selection = Selection::chat(second.clone(), "19:chat");
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ConversationView::pinned_to(shared, selection, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| {
+            app.update(cx, |state, _| {
+                state.scopes.retain(|scope| scope.key != second)
+            })
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                assert_eq!(this.active_scope(cx), second);
+                assert!(this.app.read(cx).shown().engine.is_some());
+                assert!(this.engine(this.app.read(cx)).is_none());
+                assert!(this.own_store(this.app.read(cx)).is_none());
+                this.send(outgoing("Hello"), window, cx);
+                assert_eq!(
+                    this.notice.as_deref(),
+                    Some("Not connected yet: nothing was sent")
+                );
+                assert!(this.pending.is_empty());
+                assert!(
+                    this.change_reaction("m1", "like", false, None, cx) == ReactionAttempt::Blocked
+                );
+            })
+        })
+        .unwrap();
+        assert!(
+            home_store
+                .outbox_for_conversation("19:chat")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_new_chat_goes_out_from_the_draft_scope_not_the_shown_one(cx: &mut TestAppContext) {
+        let home_store = Arc::new(Store::open_in_memory().unwrap());
+        let app = two_accounts(cx, home_store);
+        let second = ScopeKey::home(AccountId(2));
+        let (handle, view) = cx.update(|cx| {
+            let shared = app.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ConversationView::new(shared, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.draft.update(cx, |draft, cx| {
+                    draft.set_scope(&second, window, cx);
+                    draft.set_chips(
+                        vec![Pick {
+                            user_id: "8:orgid:lea".into(),
+                            name: "Lea".into(),
+                            mail: None,
+                            organization: None,
+                        }],
+                        cx,
+                    );
+                });
+                assert!(this.app.read(cx).shown().engine.is_some());
+                this.send_new_chat(outgoing("Hi Lea"), window, cx);
+                assert_eq!(
+                    this.notice.as_deref(),
+                    Some("Not connected yet: nothing was sent")
+                );
+                assert!(this.pending.is_empty());
+            })
+        })
+        .unwrap();
+    }
 
     #[test]
     fn chat_overlay_names_the_chat_and_the_onedrive() {

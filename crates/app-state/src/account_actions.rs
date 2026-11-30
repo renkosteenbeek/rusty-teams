@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use app_base::accounts::{Account, FIRST_EXTRA_PORT, Identity, IdentityVerdict, port_listening};
@@ -20,6 +21,8 @@ pub trait AccountBrowsers: Send + Sync {
     fn start(&self, account: &Account) -> Arc<dyn Transport>;
     /// Stops the browser of `account` and deletes its profile.
     fn remove(&self, account: &Account);
+    /// The profile folder the browser of `account` uses.
+    fn profile_dir(&self, account: AccountId) -> Option<PathBuf>;
 }
 
 /// The running backend of every account, so accounts can be added and removed while the app runs.
@@ -95,6 +98,16 @@ impl Backends {
         self.browsers.is_some()
     }
 
+    /// The browser profile and data folder `account` would use, so a new account never takes
+    /// folders a removed one is still deleting.
+    fn folders(&self, account: AccountId) -> Vec<PathBuf> {
+        self.browsers
+            .iter()
+            .filter_map(|browsers| browsers.profile_dir(account))
+            .chain(self.stores.account_dir(account))
+            .collect()
+    }
+
     /// Stops the backend and the browser of `account` and deletes its browser profile.
     fn remove(&mut self, account: &Account) {
         if let Some(tasks) = self.running.remove(&account.id) {
@@ -158,15 +171,19 @@ impl AppState {
     /// Registers a new account and starts its browser with the sign-in window. Its orgs appear
     /// once it signed in, and the window shows it once it connects.
     pub fn add_account(&mut self, cx: &mut Context<Self>) {
-        let Some((first_port, listening)) = self
+        let Some(backends) = self
             .backends
             .as_ref()
             .filter(|backends| backends.hosts_several())
-            .map(|backends| (backends.first_port, backends.listening))
         else {
             return;
         };
-        let Some(id) = self.accounts.add(first_port, listening) else {
+        let Some(id) = self
+            .accounts
+            .add(backends.first_port, backends.listening, |id| {
+                backends.folders(id)
+            })
+        else {
             return;
         };
         self.save_accounts();
@@ -252,8 +269,8 @@ impl AppState {
     }
 
     /// Checks who an account's browser signed in as before its orgs start: the first user of an
-    /// account is recorded, another user keeps them stopped, and the user of another account
-    /// removes this one again.
+    /// account is recorded, another user keeps them stopped, and a new account that signed in as
+    /// the user of another account is removed again.
     pub(crate) fn take_identity(
         &mut self,
         id: AccountId,
@@ -365,6 +382,7 @@ mod tests {
     struct Browsers {
         started: Mutex<Vec<AccountId>>,
         removed: Mutex<Vec<AccountId>>,
+        profiles: Option<PathBuf>,
     }
 
     impl AccountBrowsers for Browsers {
@@ -375,6 +393,12 @@ mod tests {
 
         fn remove(&self, account: &Account) {
             self.removed.lock().unwrap().push(account.id);
+        }
+
+        fn profile_dir(&self, account: AccountId) -> Option<PathBuf> {
+            self.profiles
+                .as_ref()
+                .map(|root| root.join(format!("profile-{}", account.0)))
         }
     }
 
@@ -559,6 +583,69 @@ mod tests {
         });
         assert!(!directory.path().join("accounts/3").exists());
         assert!(directory.path().join("accounts/2").exists());
+    }
+
+    #[gpui_kit::test]
+    fn an_account_with_its_own_user_is_kept_when_it_signs_in_as_another_account(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let browsers = Arc::new(Browsers::default());
+        let app = app(cx, directory.path(), browsers.clone());
+        let second = AccountId(2);
+        let verdict = |state: &mut AppState, id, user_id: &str, cx: &mut Context<AppState>| {
+            let (reply, mut verdict) = oneshot::channel();
+            state.apply(BackendEvent::Identity(id, identity(user_id), reply), cx);
+            verdict.try_recv().ok()
+        };
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                assert_eq!(verdict(state, AccountId::PRIMARY, "u1", cx), Some(true));
+                assert!(sign_in_new(state, "u2", cx));
+                online(state, ScopeKey::home(second), cx);
+                assert_eq!(verdict(state, second, "U1", cx), Some(false));
+                assert!(state.accounts.get(second).is_some());
+                assert!(state.scope(&ScopeKey::home(second)).is_some());
+                assert!(browsers.removed.lock().unwrap().is_empty());
+                assert!(state.other_user.contains(&second));
+                assert!(state.notice.is_none());
+                assert_eq!(
+                    state.accounts.get(second).unwrap().user_id.as_deref(),
+                    Some("u2")
+                );
+                assert_eq!(verdict(state, second, "u2", cx), Some(true));
+                assert!(!state.other_user.contains(&second));
+            })
+        });
+        assert!(directory.path().join("accounts/2").exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_new_account_skips_the_folders_a_removed_one_still_deletes(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = directory.path().join("profiles");
+        let browsers = Arc::new(Browsers {
+            profiles: Some(profiles.clone()),
+            ..Browsers::default()
+        });
+        let app = app(cx, directory.path(), browsers.clone());
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                assert!(sign_in_new(state, "u2", cx));
+                std::fs::create_dir_all(profiles.join("profile-2")).unwrap();
+                state.remove_account(AccountId(2), cx);
+                state.add_account(cx);
+                assert!(state.accounts.get(AccountId(2)).is_none());
+                assert!(state.accounts.get(AccountId(3)).is_some());
+                std::fs::remove_dir_all(profiles.join("profile-2")).unwrap();
+                state.add_account(cx);
+                assert!(state.accounts.get(AccountId(2)).is_some());
+                assert_eq!(
+                    *browsers.started.lock().unwrap(),
+                    vec![AccountId(2), AccountId(3), AccountId(2)]
+                );
+            })
+        });
     }
 
     #[gpui_kit::test]

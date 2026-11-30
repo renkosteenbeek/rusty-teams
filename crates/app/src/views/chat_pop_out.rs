@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use super::conversation::ConversationView;
 use super::shell::AppShell;
-use crate::app_state::{AppState, Selection, selection_title};
+use crate::app_state::{AppEvent, AppState, Selection, selection_title};
 use crate::scope::ScopeKey;
 use crate::theme;
 
@@ -25,6 +25,7 @@ impl Global for ChatPopOuts {}
 
 pub struct ChatPopOutView {
     conversation: Entity<ConversationView>,
+    _subscription: Subscription,
 }
 
 impl ChatPopOutView {
@@ -39,8 +40,19 @@ impl ChatPopOutView {
             forget(&closing, cx);
             true
         });
+        let gone = selection.clone();
+        let subscription =
+            cx.subscribe_in(&app, window, move |_, app, _: &AppEvent, window, cx| {
+                if app.read(cx).scope(&gone.scope).is_none() {
+                    forget(&gone, cx);
+                    window.remove_window();
+                }
+            });
         let conversation = cx.new(|cx| ConversationView::popped_out(app, selection, window, cx));
-        ChatPopOutView { conversation }
+        ChatPopOutView {
+            conversation,
+            _subscription: subscription,
+        }
     }
 }
 
@@ -133,4 +145,60 @@ pub fn return_to_main_window(
             .ok();
     }
     window.remove_window();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use app_base::accounts::Account;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::Store;
+
+    use super::{ChatPopOuts, pop_out_chat};
+    use crate::app_state::{AppState, Mode};
+    use crate::scope::{AccountId, Scope, ScopeKey};
+
+    #[gpui_kit::test]
+    fn the_pop_out_chats_of_a_removed_account_close(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let second = ScopeKey::home(AccountId(2));
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(
+                    Scope::open(
+                        ScopeKey::home(AccountId::PRIMARY),
+                        Arc::new(Store::open_in_memory().unwrap()),
+                        Mode::default(),
+                    ),
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    Mode::default(),
+                );
+                state.accounts.list.push(Account::new(AccountId(2), 9223));
+                state.scopes.push(Scope::open(
+                    second.clone(),
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    Mode::default(),
+                ));
+                state
+            })
+        });
+        cx.update(|cx| {
+            pop_out_chat(&app, &ScopeKey::home(AccountId::PRIMARY), "19:mine", cx);
+            pop_out_chat(&app, &second, "19:theirs", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        cx.update(|cx| app.update(cx, |state, cx| state.remove_account(AccountId(2), cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        cx.update(|cx| {
+            let open = &cx.global::<ChatPopOuts>().windows;
+            assert_eq!(open.len(), 1);
+            assert!(
+                open.keys()
+                    .all(|selection| selection.scope.account.is_primary())
+            );
+        });
+    }
 }

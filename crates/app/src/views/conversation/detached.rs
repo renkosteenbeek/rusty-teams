@@ -49,7 +49,7 @@ impl ConversationView {
         message_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
+        let Some(engine) = self.engine(self.app.read(cx)) else {
             return;
         };
         let Some(current) = self.current.as_mut() else {
@@ -144,7 +144,7 @@ impl ConversationView {
         direction: WindowDirection,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
+        let Some(engine) = self.engine(self.app.read(cx)) else {
             return;
         };
         let Some(chat_id) = self.chat_id() else {

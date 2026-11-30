@@ -154,7 +154,7 @@ impl ConversationView {
         message_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.scope(self.app.read(cx)).engine.clone() else {
+        let Some(engine) = self.engine(self.app.read(cx)) else {
             return;
         };
         if self.chat_id().is_none() || !self.pin_fetches.insert(message_id.clone()) {
