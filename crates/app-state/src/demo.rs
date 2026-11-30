@@ -708,6 +708,9 @@ pub fn start_session(state: &Entity<AppState>, cx: &mut App) {
         if let Some(guest) = state.scope_mut(&guest_key()) {
             seed_guest_directory(guest);
         }
+        if let Some(second) = state.scope_mut(&second_key()) {
+            seed_second_directory(second);
+        }
         let selection = first_selection(state.shown());
         state.select(selection, cx);
     });
@@ -720,16 +723,23 @@ const SVEN_ID: &str = "demo-northwind-sven";
 const AIKO_ID: &str = "demo-northwind-aiko";
 const GUEST_WELCOME_CHAT: &str = "demo-northwind-chat-sven";
 const GUEST_KICKOFF_CHAT: &str = "demo-northwind-chat-kickoff";
+const SECOND_ACCOUNT: AccountId = AccountId(2);
+const SECOND_ORG_NAME: &str = "Fabrikam";
+const SECOND_TENANT_ID: &str = "2b7c9e41-6d3a-4f08-9c15-7e2a4b6d8f90";
+const SECOND_USER_ID: &str = "demo-fabrikam-dana";
+const SECOND_USER_EMAIL: &str = "dana@fabrikam.example";
+const LENA_ID: &str = "demo-fabrikam-lena";
+const SECOND_WELCOME_CHAT: &str = "demo-fabrikam-chat-lena";
 
 /// The demo account: home in Contoso and a guest in Northwind.
-pub fn orgs() -> Vec<app_base::orgs::Org> {
+pub fn orgs() -> Vec<app_base::accounts::Org> {
     vec![
-        app_base::orgs::Org {
+        app_base::accounts::Org {
             id: DEMO_TENANT_ID.to_owned(),
             name: HOME_ORG_NAME.to_owned(),
             guest: false,
         },
-        app_base::orgs::Org {
+        app_base::accounts::Org {
             id: DEMO_GUEST_TENANT_ID.to_owned(),
             name: GUEST_ORG_NAME.to_owned(),
             guest: true,
@@ -741,11 +751,109 @@ pub fn guest_key() -> ScopeKey {
     ScopeKey::guest(AccountId::PRIMARY, DEMO_GUEST_TENANT_ID)
 }
 
-/// Seeds the home cache and the cache of the guest org; both have their own `48:notes`.
+pub fn second_key() -> ScopeKey {
+    ScopeKey::home(SECOND_ACCOUNT)
+}
+
+/// The demo accounts: Dana in Contoso with a guest org in Northwind, and a second account of
+/// Dana's in Fabrikam.
+pub fn accounts() -> app_base::accounts::Accounts {
+    let mut accounts = app_base::accounts::Accounts::default();
+    let primary = &mut accounts.list[0];
+    primary.user_id = Some(DEMO_USER_ID.to_owned());
+    primary.email = Some(DEMO_USER_EMAIL.to_owned());
+    primary.name = Some(DEMO_USER_NAME.to_owned());
+    primary.orgs = orgs();
+    primary.home_tenant = Some(DEMO_TENANT_ID.to_owned());
+    accounts.list.push(app_base::accounts::Account {
+        id: SECOND_ACCOUNT,
+        port: app_base::accounts::FIRST_EXTRA_PORT,
+        user_id: Some(SECOND_USER_ID.to_owned()),
+        home_tenant: Some(SECOND_TENANT_ID.to_owned()),
+        email: Some(SECOND_USER_EMAIL.to_owned()),
+        name: Some(DEMO_USER_NAME.to_owned()),
+        orgs: vec![app_base::accounts::Org {
+            id: SECOND_TENANT_ID.to_owned(),
+            name: SECOND_ORG_NAME.to_owned(),
+            guest: false,
+        }],
+    });
+    accounts
+}
+
+/// Seeds the home cache, the cache of the guest org and the second account's cache; each has
+/// its own `48:notes`.
 pub fn seed_stores(stores: &StoreSet) -> store::Result<()> {
     seed(&*stores.open(&ScopeKey::home(AccountId::PRIMARY))?);
     seed_guest(&*stores.open(&guest_key())?);
+    seed_second(&*stores.open(&second_key())?);
     Ok(())
+}
+
+fn seed_second(store: &Store) {
+    let me = (SECOND_USER_ID, DEMO_USER_NAME);
+    let lena = (LENA_ID, "Lena Fischer");
+    let _ = store.upsert_chats(&[
+        ChatRecord {
+            id: SECOND_WELCOME_CHAT.to_owned(),
+            kind: "oneOnOne".to_owned(),
+            member_summary: lena.1.to_owned(),
+            last_message_at: Some(at(0, 11, 20)),
+            unread: true,
+            members: vec![member(me.0, me.1), member(lena.0, lena.1)],
+            last_message_preview: Some("Can you review the Fabrikam rollout plan?".to_owned()),
+            last_message_sender_id: Some(lena.0.to_owned()),
+            last_message_sender_name: Some(lena.1.to_owned()),
+            ..Default::default()
+        },
+        ChatRecord {
+            id: NOTES_CHAT_ID.to_owned(),
+            kind: "oneOnOne".to_owned(),
+            member_summary: "Dana Demo (You)".to_owned(),
+            last_message_at: Some(at(2, 16, 0)),
+            members: vec![member(me.0, me.1)],
+            last_message_preview: Some("Fabrikam rollout notes".to_owned()),
+            last_message_sender_id: Some(me.0.to_owned()),
+            last_message_sender_name: Some(me.1.to_owned()),
+            ..Default::default()
+        },
+    ]);
+    let _ = store.set_meta("me_user_id", SECOND_USER_ID);
+    let _ = store.set_meta("me_display_name", DEMO_USER_NAME);
+    let _ = store.upsert_messages(&[
+        message(
+            SECOND_WELCOME_CHAT,
+            "fb1",
+            None,
+            lena,
+            at(0, 11, 20),
+            "<p>Can you review the Fabrikam rollout plan?</p>",
+            "[]",
+            false,
+        ),
+        message(
+            NOTES_CHAT_ID,
+            "fb2",
+            None,
+            me,
+            at(2, 16, 0),
+            "<p>Fabrikam rollout notes</p>",
+            "[]",
+            false,
+        ),
+    ]);
+}
+
+fn seed_second_directory(scope: &mut Scope) {
+    scope.own_status = crate::own_status::demo_status();
+    scope.own_email = SECOND_USER_EMAIL.to_owned();
+    scope.directory.me = Some(Person {
+        user_id: SECOND_USER_ID.to_owned(),
+        display_name: DEMO_USER_NAME.to_owned(),
+    });
+    scope
+        .directory
+        .set_presence(LENA_ID, PresenceKind::Available);
 }
 
 fn seed_guest(store: &Store) {

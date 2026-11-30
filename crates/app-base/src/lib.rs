@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod agent_api;
 pub mod agents;
 pub mod appearance;
@@ -31,7 +32,6 @@ mod linux_idle;
 pub mod native_dumps;
 pub mod notify;
 pub mod open_link;
-pub mod orgs;
 pub mod presence_link;
 pub mod read_state;
 pub mod recap;

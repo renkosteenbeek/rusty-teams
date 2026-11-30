@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use app_base::accounts::account_dir;
 use store::Store;
 
 use crate::scope::{AccountId, ScopeKey, Tenant};
 
 pub const HOME_DATABASE: &str = "cache.sqlite3";
-const ACCOUNTS_DIRECTORY: &str = "accounts";
 const OPEN_ATTEMPTS: u32 = 20;
 const OPEN_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -54,25 +54,43 @@ impl StoreSet {
         open.insert(key.clone(), store.clone());
         Ok(store)
     }
+
+    /// The folder of `account`'s caches; `None` for the primary account, whose caches share the
+    /// data folder, and for caches in memory.
+    pub fn account_dir(&self, account: AccountId) -> Option<PathBuf> {
+        if account.is_primary() {
+            return None;
+        }
+        let root = self.primary_home.as_ref()?.parent()?;
+        Some(account_dir(root, account))
+    }
+
+    /// Closes the caches of `account` and deletes its folder.
+    pub fn remove_account(&self, account: AccountId) -> std::io::Result<()> {
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| key.account != account);
+        let Some(directory) = self.account_dir(account) else {
+            return Ok(());
+        };
+        match std::fs::remove_dir_all(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
 }
 
 /// Where the cache of `key` lives. The primary account keeps its caches beside `primary_home`,
 /// every other account in `accounts/<n>/` there, with the same file names.
 pub fn store_path(primary_home: &Path, key: &ScopeKey) -> PathBuf {
     let file = match &key.tenant {
-        Tenant::Home if key.account == AccountId::PRIMARY => return primary_home.to_path_buf(),
+        Tenant::Home if key.account.is_primary() => return primary_home.to_path_buf(),
         Tenant::Home => HOME_DATABASE.to_owned(),
         Tenant::Guest(tenant) => format!("cache-{tenant}.sqlite3"),
     };
-    let directory = primary_home.parent().unwrap_or(Path::new(""));
-    if key.account == AccountId::PRIMARY {
-        directory.join(file)
-    } else {
-        directory
-            .join(ACCOUNTS_DIRECTORY)
-            .join(key.account.0.to_string())
-            .join(file)
-    }
+    let root = primary_home.parent().unwrap_or(Path::new(""));
+    account_dir(root, key.account).join(file)
 }
 
 fn open_file(path: &Path) -> store::Result<Store> {
@@ -133,6 +151,33 @@ mod tests {
         let first = stores.open(&home).unwrap();
         assert!(Arc::ptr_eq(&first, &stores.open(&home).unwrap()));
         assert!(!Arc::ptr_eq(&first, &stores.open(&guest).unwrap()));
+    }
+
+    #[test]
+    fn removing_an_account_deletes_only_its_own_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let stores = StoreSet::on_disk(directory.path().join("cache.sqlite3"));
+        let primary = ScopeKey::home(AccountId::PRIMARY);
+        let second = ScopeKey::home(AccountId(2));
+        let first_store = stores.open(&second).unwrap();
+        stores
+            .open(&ScopeKey::guest(AccountId(2), "ab-12"))
+            .unwrap();
+        stores.open(&primary).unwrap();
+        stores.open(&ScopeKey::home(AccountId(3))).unwrap();
+        assert_eq!(stores.account_dir(AccountId::PRIMARY), None);
+        assert_eq!(
+            stores.account_dir(AccountId(2)),
+            Some(directory.path().join("accounts/2"))
+        );
+        stores.remove_account(AccountId(2)).unwrap();
+        assert!(!directory.path().join("accounts/2").exists());
+        assert!(directory.path().join("accounts/3/cache.sqlite3").exists());
+        assert!(directory.path().join("cache.sqlite3").exists());
+        assert!(!Arc::ptr_eq(&first_store, &stores.open(&second).unwrap()));
+        stores.remove_account(AccountId::PRIMARY).unwrap();
+        assert!(directory.path().join("cache.sqlite3").exists());
+        assert_eq!(StoreSet::in_memory().account_dir(AccountId(2)), None);
     }
 
     #[test]

@@ -179,7 +179,7 @@ impl AppState {
             banner_kind(
                 &self.shown().connection,
                 self.shown().live,
-                &self.browser_sign_in,
+                self.shown_sign_in(),
             )
         };
         let before = self.connection_banner.visible();

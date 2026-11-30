@@ -459,11 +459,10 @@ impl RenderEnv {
         };
         let app = self.app.clone();
         let conversation_id = message.conversation_id.clone();
+        let scope = self.scope(app.read(cx));
         let joinable = call.started
-            && self
-                .scope(app.read(cx))
-                .running_meeting(&conversation_id)
-                .is_some();
+            && app.read(cx).calls_available(&scope.key)
+            && scope.running_meeting(&conversation_id).is_some();
         let join = joinable.then(|| {
             boxed(move |cx| {
                 app.update(cx, |state, cx| {

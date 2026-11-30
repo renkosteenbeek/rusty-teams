@@ -1,51 +1,66 @@
-//! Sign-in progress for the managed Chrome window (Linux/macOS).
+//! Sign-in progress of each account's managed browser window (Linux/macOS).
 //!
-//! The session transport waits on CDP while Chrome shows Microsoft login.
+//! The session transport waits on CDP while the browser shows Microsoft login.
 //! This state drives splash/banner copy so the user is not stuck on a generic
 //! «Signing in» line with no pointer to the browser window.
 
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+
+use crate::scope::AccountId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BrowserSignInState {
     #[default]
     Idle,
-    /// Chrome is starting or the login window is being opened.
+    /// The browser is starting or the login window is being opened.
     Opening,
-    /// Visible managed Chrome is waiting for the user to finish Microsoft login.
+    /// The visible managed browser waits for the user to finish Microsoft login.
     AwaitingSignIn,
-    /// Login succeeded; Chrome is moving headless / session is finishing.
+    /// Login succeeded; the browser is moving headless / session is finishing.
     Finishing,
-    /// Chrome missing or launch failed.
+    /// No browser found or the launch failed.
     Failed(String),
 }
 
-fn slot() -> &'static Mutex<BrowserSignInState> {
-    static STATE: OnceLock<Mutex<BrowserSignInState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(BrowserSignInState::Idle))
-}
+/// The sign-in state of every account's browser; an account without one is idle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserSignIns(HashMap<AccountId, BrowserSignInState>);
 
-pub fn current() -> BrowserSignInState {
-    slot().lock().map(|guard| guard.clone()).unwrap_or_default()
-}
+impl BrowserSignIns {
+    pub fn of(&self, account: AccountId) -> &BrowserSignInState {
+        const IDLE: &BrowserSignInState = &BrowserSignInState::Idle;
+        self.0.get(&account).unwrap_or(IDLE)
+    }
 
-pub fn set(state: BrowserSignInState) {
-    if let Ok(mut guard) = slot().lock() {
-        *guard = state;
+    /// False when `account` was in `state` already.
+    pub fn set(&mut self, account: AccountId, state: BrowserSignInState) -> bool {
+        self.0.insert(account, state.clone()).unwrap_or_default() != state
+    }
+
+    pub fn forget(&mut self, account: AccountId) {
+        self.0.remove(&account);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BrowserSignInState, current, set};
+    use super::{BrowserSignInState, BrowserSignIns};
+    use crate::scope::AccountId;
 
     #[test]
-    fn round_trips_through_the_slot() {
-        set(BrowserSignInState::Opening);
-        assert_eq!(current(), BrowserSignInState::Opening);
-        set(BrowserSignInState::AwaitingSignIn);
-        assert_eq!(current(), BrowserSignInState::AwaitingSignIn);
-        set(BrowserSignInState::Idle);
-        assert_eq!(current(), BrowserSignInState::Idle);
+    fn each_account_has_its_own_sign_in_state() {
+        let mut states = BrowserSignIns::default();
+        let second = AccountId(2);
+        assert_eq!(states.of(AccountId::PRIMARY), &BrowserSignInState::Idle);
+        assert!(states.set(second, BrowserSignInState::AwaitingSignIn));
+        assert!(!states.set(second, BrowserSignInState::AwaitingSignIn));
+        assert_eq!(states.of(AccountId::PRIMARY), &BrowserSignInState::Idle);
+        assert_eq!(states.of(second), &BrowserSignInState::AwaitingSignIn);
+        assert!(states.set(AccountId::PRIMARY, BrowserSignInState::Opening));
+        assert_eq!(states.of(second), &BrowserSignInState::AwaitingSignIn);
+        states.forget(second);
+        assert_eq!(states.of(second), &BrowserSignInState::Idle);
+        assert_eq!(states.of(AccountId::PRIMARY), &BrowserSignInState::Opening);
+        assert!(!states.set(AccountId(3), BrowserSignInState::Idle));
     }
 }

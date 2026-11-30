@@ -7,8 +7,8 @@ use gpui_kit::*;
 use store::{ChatRecord, Sidebar, Store};
 use teams_core::{ChatSection, ChatSectionSettings, CoreEvent, ImageRef};
 
-use crate::backend::{BackendEvent, Engine, LiveState, ScopeEvent};
-use crate::browser_sign_in::BrowserSignInState;
+use crate::backend::{BackendEvent, ConnectionState, Engine, LiveState, ScopeEvent};
+use crate::browser_sign_in::{BrowserSignInState, BrowserSignIns};
 use crate::call::{ActiveCall, CallLauncher, CallMedia, MissedCall, Rings};
 use crate::card_state::TaskDialogState;
 use crate::data;
@@ -165,14 +165,20 @@ pub struct AppState {
     pub selection: Option<Selection>,
     pub new_chat: bool,
     pub new_chat_people: Vec<store::MemberRecord>,
-    pub browser_sign_in: BrowserSignInState,
+    pub browser_sign_in: BrowserSignIns,
     pub mode: Mode,
     pub expanded_lists: HashSet<String>,
     pub start_on_channels: bool,
-    /// The primary account's organizations and the one this window shows.
-    pub orgs: app_base::orgs::Orgs,
-    /// Where `orgs` is saved; `None` keeps it in memory, as in the demo and in tests.
-    pub orgs_file: Option<std::path::PathBuf>,
+    /// Every account with its organizations, and the scope this window shows.
+    pub accounts: app_base::accounts::Accounts,
+    /// Where `accounts` is saved; `None` keeps it in memory, as in the demo and in tests.
+    pub accounts_file: Option<std::path::PathBuf>,
+    /// The running backend of every account; `None` in the demo and in tests.
+    pub backends: Option<crate::account_actions::Backends>,
+    /// Accounts whose browser is signed in as another user than the one recorded for them.
+    pub other_user: HashSet<AccountId>,
+    /// The account added in this run, shown once it connects.
+    pub pending_account: Option<AccountId>,
     pub task_dialog: Option<TaskDialogState>,
     pub notice: Option<Notice>,
     pub connection_banner: crate::connection_banner::BannerTiming,
@@ -307,12 +313,15 @@ impl AppState {
             selection: None,
             new_chat: false,
             new_chat_people: Vec::new(),
-            browser_sign_in: crate::browser_sign_in::current(),
+            browser_sign_in: BrowserSignIns::default(),
             mode,
             expanded_lists: HashSet::new(),
             start_on_channels: false,
-            orgs: app_base::orgs::Orgs::default(),
-            orgs_file: None,
+            accounts: app_base::accounts::Accounts::default(),
+            accounts_file: None,
+            backends: None,
+            other_user: HashSet::new(),
+            pending_account: None,
             task_dialog: None,
             notice: None,
             connection_banner: Default::default(),
@@ -427,6 +436,11 @@ impl AppState {
                     .find(|scope| scope.key.account == AccountId::PRIMARY)
             })
             .unwrap_or_else(|| self.shown())
+    }
+
+    /// The sign-in state of the browser of the shown scope's account.
+    pub fn shown_sign_in(&self) -> &BrowserSignInState {
+        self.browser_sign_in.of(self.shown.account)
     }
 
     pub fn engine_for(&self, key: &ScopeKey) -> Option<Arc<Engine>> {
@@ -1176,12 +1190,11 @@ impl AppState {
     pub fn apply(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
         match event {
             BackendEvent::Scope(key, event) => self.apply_scope_event(&key, event, cx),
-            BackendEvent::BrowserSignIn(sign_in) => {
-                crate::browser_sign_in::set(sign_in.clone());
-                if sign_in != self.browser_sign_in {
-                    app_base::diagnostics::record(format!("browser_sign_in: {sign_in:?}"));
+            BackendEvent::BrowserSignIn(account, sign_in) => {
+                let note = format!("browser_sign_in: {} {sign_in:?}", account.0);
+                if self.browser_sign_in.set(account, sign_in) {
+                    app_base::diagnostics::record(note);
                 }
-                self.browser_sign_in = sign_in;
                 self.refresh_connection_banner(cx);
                 cx.emit(AppEvent::Status);
                 cx.notify();
@@ -1199,6 +1212,9 @@ impl AppState {
             BackendEvent::CalendarNudge(nudge) => self.calendar_nudge = Some(nudge),
             BackendEvent::Ring(event) => self.on_engine_event(event, cx),
             BackendEvent::Orgs(account, list) => self.take_org_list(account, list, cx),
+            BackendEvent::Identity(account, identity, reply) => {
+                self.take_identity(account, identity, reply, cx)
+            }
         }
         cx.notify();
     }
@@ -1214,7 +1230,11 @@ impl AppState {
                 if connection != scope.connection {
                     app_base::diagnostics::record(format!("connection: {connection:?}"));
                 }
+                let online = connection == ConnectionState::Online;
                 scope.connection = connection;
+                if online {
+                    self.show_added_account(key, cx);
+                }
                 self.refresh_connection_banner(cx);
                 cx.emit(AppEvent::Status);
             }

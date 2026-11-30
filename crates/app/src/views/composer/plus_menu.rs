@@ -106,8 +106,11 @@ impl Composer {
         if !self.plus_menu || self.editing.is_some() {
             return None;
         }
+        let state = self.app.read(cx);
+        let meetings = state.calls_available(&self.scope(state).key);
         let rows = PlusAction::ALL
             .into_iter()
+            .filter(|action| meetings || *action != PlusAction::ScheduleMeeting)
             .map(|action| self.render_plus_item(action, cx))
             .collect::<Vec<_>>();
         Some(

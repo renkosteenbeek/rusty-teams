@@ -84,7 +84,7 @@
 - Dark theme, opens instantly from the cache
 - Windows downloads a newer release quietly and restarts when idle. Linux under `~/.local` asks first. Other installs open the release page. Flatpak does not check.
 - Single instance: a second start brings the window to the front
-- Guest orgs: every org of your account (home and guest tenants) runs live with its own cache. The avatar menu lists them with unread counts and shows the picked one in place. Messages from the other orgs show as toasts with quick reply
+- Several accounts and guest orgs: every org of every account (home and guest tenants) runs live with its own cache. The avatar menu lists the accounts with their orgs and unread counts and shows the picked one in place. Add account (Linux and macOS) signs a further work account in with a browser profile of its own. Messages from the other orgs show as toasts with quick reply
 
 ## Status
 

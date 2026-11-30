@@ -32,6 +32,9 @@ pub fn header_call_controls(
 ) -> Vec<AnyElement> {
     let conversation_id = selection.conversation_id().to_owned();
     let mut controls = Vec::new();
+    if !state.calls_available(&selection.scope) {
+        return controls;
+    }
     let Some(scope) = state.scope(&selection.scope) else {
         return controls;
     };
@@ -175,4 +178,62 @@ fn call_split_button(app: &Entity<AppState>, meet_now: bool, compact: bool) -> A
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::{ChatRecord, MemberRecord, Store};
+
+    use super::{GROUP_KIND, header_call_controls};
+    use crate::app_state::{AppState, Mode, Selection};
+    use crate::scope::{AccountId, Scope, ScopeKey};
+
+    const CHAT: &str = "19:team@thread.v2";
+
+    fn scope(key: ScopeKey) -> Scope {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let member = |user_id: &str, name: &str| MemberRecord {
+            user_id: Some(user_id.into()),
+            display_name: name.into(),
+        };
+        store
+            .upsert_chats(&[ChatRecord {
+                id: CHAT.into(),
+                kind: GROUP_KIND.into(),
+                title: "Team".into(),
+                members: vec![member("u-ann", "Ann"), member("u-bo", "Bo")],
+                ..Default::default()
+            }])
+            .unwrap();
+        Scope::open(key, store, Mode::default())
+    }
+
+    #[gpui_kit::test]
+    fn chats_of_another_account_offer_no_call_buttons(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let primary = ScopeKey::home(AccountId::PRIMARY);
+        let guest = ScopeKey::guest(AccountId::PRIMARY, "ab-12");
+        let second = ScopeKey::home(AccountId(2));
+        let settings = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(scope(primary.clone()), settings, Mode::default());
+                state.scopes.push(scope(guest.clone()));
+                state.scopes.push(scope(second.clone()));
+                state
+            })
+        });
+        cx.update(|cx| {
+            let state = app.read(cx);
+            let controls = |key: &ScopeKey| {
+                header_call_controls(&app, state, &Selection::chat(key.clone(), CHAT), false)
+            };
+            assert_eq!(controls(&primary).len(), 1);
+            assert_eq!(controls(&guest).len(), 1);
+            assert!(controls(&second).is_empty());
+        });
+    }
 }

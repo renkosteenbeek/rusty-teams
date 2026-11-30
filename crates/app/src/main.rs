@@ -30,12 +30,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use app_base::accounts::{ACCOUNTS_FILE, Accounts};
 use directories::ProjectDirs;
 use gpui_kit::*;
 use store::Store;
 
+use crate::account_actions::{AccountBrowsers, Backends};
 use crate::app_state::{AppState, Mode};
-use crate::backend::AccountStart;
 use crate::call::remote_command::{
     ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
 };
@@ -127,6 +128,8 @@ fn data_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// The transport of the primary account where it runs alone: the embedded WebView2 on Windows,
+/// else the given DevTools endpoint.
 fn transport(
     endpoint: Option<&str>,
     database: Option<&std::path::Path>,
@@ -149,13 +152,20 @@ fn transport(
     }
     #[cfg(not(windows))]
     let _ = database;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if endpoint.is_none() {
-        return linux_browser::start(session::DEFAULT_ENDPOINT);
-    }
     Arc::new(session::CdpTransport::new(
         endpoint.unwrap_or(session::DEFAULT_ENDPOINT),
     ))
+}
+
+/// Every account gets a browser of its own on Linux and macOS. Windows and an explicit DevTools
+/// endpoint run the primary account alone.
+fn account_browsers(endpoint: Option<&str>) -> Option<Arc<dyn AccountBrowsers>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if endpoint.is_none() {
+        return Some(Arc::new(linux_browser::Browsers));
+    }
+    let _ = endpoint;
+    None
 }
 
 fn main_window_options(cx: &App) -> WindowOptions {
@@ -239,12 +249,14 @@ fn main() {
     if arguments.demo {
         inline_video::configure(std::env::temp_dir().join(DEMO_WEBVIEW_FOLDER));
     }
-    let orgs = if arguments.demo {
-        app_base::orgs::Orgs::default()
+    let accounts_file = match &arguments.database {
+        Some(database) => database.with_file_name(ACCOUNTS_FILE),
+        None => data_path(ACCOUNTS_FILE),
+    };
+    let accounts = if arguments.demo {
+        demo::accounts()
     } else {
-        app_base::orgs::Orgs::path()
-            .map(|path| app_base::orgs::Orgs::load(&path))
-            .unwrap_or_default()
+        Accounts::load(&accounts_file)
     };
     let settings = if arguments.demo {
         let settings = Store::open_in_memory().expect("in-memory settings store");
@@ -273,7 +285,7 @@ fn main() {
     let stores = Arc::new(stores);
     let home_key = ScopeKey::home(AccountId::PRIMARY);
     let store = stores.open(&home_key).expect("cache database");
-    let (shown_to_backend, shown) = tokio::sync::watch::channel(orgs.shown(AccountId::PRIMARY));
+    let (shown_to_backend, shown) = tokio::sync::watch::channel(accounts.shown());
     let stored_diag = settings
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
@@ -295,33 +307,39 @@ fn main() {
         app_base::ui_locale::tr("auth.sign_in")
     );
     let user_input = user_activity::UserInput::new();
-    let receiver = (!arguments.demo).then(|| {
-        let (ui_events, ui_receiver) = tokio::sync::mpsc::unbounded_channel();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        linux_browser::attach_ui_events(ui_events.clone());
-        #[cfg(windows)]
-        let transport = transport(
-            arguments.endpoint.as_deref(),
-            arguments.database.as_deref(),
-            sign_in_title.clone(),
-        );
-        #[cfg(not(windows))]
-        let transport = transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
-        let activity = user_activity::track(user_input.clone());
-        backend::start_account(
-            AccountStart {
-                account: AccountId::PRIMARY,
-                stores: stores.clone(),
-                settings: settings.clone(),
-                transport,
-                ringable: !arguments.read_only,
+    let (backends, receiver) = (!arguments.demo)
+        .then(|| {
+            let (ui_events, ui_receiver) = tokio::sync::mpsc::unbounded_channel();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            linux_browser::attach_ui_events(ui_events.clone());
+            let activity = user_activity::track(user_input.clone());
+            let mut backends = Backends::new(
+                ui_events,
+                stores.clone(),
+                settings.clone(),
                 activity,
                 shown,
-            },
-            ui_events,
-        );
-        ui_receiver
-    });
+                !arguments.read_only,
+                account_browsers(arguments.endpoint.as_deref()),
+            );
+            for account in &accounts.list {
+                if backends.start_in_browser(account) || !account.id.is_primary() {
+                    continue;
+                }
+                #[cfg(windows)]
+                let transport = transport(
+                    arguments.endpoint.as_deref(),
+                    arguments.database.as_deref(),
+                    sign_in_title.clone(),
+                );
+                #[cfg(not(windows))]
+                let transport =
+                    transport(arguments.endpoint.as_deref(), arguments.database.as_deref());
+                backends.start(account, transport);
+            }
+            (backends, ui_receiver)
+        })
+        .unzip();
 
     let startup_zoom = appearance::load(&settings).zoom;
     let platform = zoom::wrap(gpui_kit::platform::current_platform(false), startup_zoom);
@@ -349,9 +367,10 @@ fn main() {
                 let mut state = AppState::new(scope, settings.clone(), mode);
                 state.stores = stores;
                 state.shown_to_backend = Some(shown_to_backend);
-                state.orgs_file = (!arguments.demo).then(app_base::orgs::Orgs::path).flatten();
+                state.accounts_file = (!arguments.demo).then_some(accounts_file);
+                state.backends = backends;
                 state.start_on_channels = arguments.channels_tab;
-                state.adopt_orgs(orgs);
+                state.adopt_accounts(accounts);
                 state
             });
             views::shell::install_globals(&state, user_input, cx);

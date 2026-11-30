@@ -62,25 +62,31 @@ impl ParkClock {
     }
 }
 
-pub fn spawn(clock: Arc<ParkClock>, browser: browser::Browser, endpoint: &str) {
+pub fn spawn(
+    clock: Arc<ParkClock>,
+    browser: browser::Browser,
+    endpoint: &str,
+) -> tokio::task::AbortHandle {
     let transport = session::CdpTransport::new(endpoint);
-    app_base::runtime::handle().spawn(async move {
-        loop {
-            tokio::time::sleep(PARK_POLL).await;
-            if !clock.due(Instant::now()) || browser.is_busy() || browser.is_visible_managed() {
-                continue;
+    app_base::runtime::handle()
+        .spawn(async move {
+            loop {
+                tokio::time::sleep(PARK_POLL).await;
+                if !clock.due(Instant::now()) || browser.is_busy() || browser.is_visible_managed() {
+                    continue;
+                }
+                // False for a parked tab, a login page and a Teams that has not signed in yet.
+                if !browser.teams_has_msal_cache().await || !clock.due(Instant::now()) {
+                    continue;
+                }
+                match park(&transport, browser.behind_mcas()).await {
+                    Ok(true) => log::info!("Teams tab parked"),
+                    Ok(false) => {}
+                    Err(error) => log::warn!("parking the Teams tab failed: {error}"),
+                }
             }
-            // False for a parked tab, a login page and a Teams that has not signed in yet.
-            if !browser.teams_has_msal_cache().await || !clock.due(Instant::now()) {
-                continue;
-            }
-            match park(&transport, browser.behind_mcas()).await {
-                Ok(true) => log::info!("Teams tab parked"),
-                Ok(false) => {}
-                Err(error) => log::warn!("parking the Teams tab failed: {error}"),
-            }
-        }
-    });
+        })
+        .abort_handle()
 }
 
 async fn park(transport: &session::CdpTransport, mcas: bool) -> session::Result<bool> {

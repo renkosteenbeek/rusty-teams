@@ -296,6 +296,7 @@ impl ProfileCard {
         let (video_id, audio_id) = (user_id.clone(), user_id.clone());
         let followed = self.owner(cx).is_presence_followed(&user_id);
         let (follow_id, follow_name) = (user_id.clone(), name.clone());
+        let calls = self.app.read(cx).calls_available(&self.scope);
         h_flex()
             .gap(px(8.))
             .when(!is_me, |row| {
@@ -310,47 +311,56 @@ impl ProfileCard {
                         }),
                     ),
                 )
-                .child(
-                    icon_action(
-                        "profile-video-call",
-                        IconName::Video,
-                        video_call_tooltip(&name),
+                .when(calls, |row| {
+                    row.child(
+                        icon_action(
+                            "profile-video-call",
+                            IconName::Video,
+                            video_call_tooltip(&name),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let user_id = video_id.clone();
+                            let scope = this.scope.clone();
+                            this.app.update(cx, |state, cx| {
+                                state.call_person(&scope, &user_id, true, cx)
+                            });
+                            cx.emit(ProfileCardEvent::Close);
+                        })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let user_id = video_id.clone();
-                        let scope = this.scope.clone();
-                        this.app.update(cx, |state, cx| {
-                            state.call_person(&scope, &user_id, true, cx)
-                        });
-                        cx.emit(ProfileCardEvent::Close);
-                    })),
-                )
-                .child(
-                    icon_action(
-                        "profile-audio-call",
-                        IconName::Phone,
-                        audio_call_tooltip(&name),
+                    .child(
+                        icon_action(
+                            "profile-audio-call",
+                            IconName::Phone,
+                            audio_call_tooltip(&name),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let user_id = audio_id.clone();
+                            let scope = this.scope.clone();
+                            this.app.update(cx, |state, cx| {
+                                state.call_person(&scope, &user_id, false, cx)
+                            });
+                            cx.emit(ProfileCardEvent::Close);
+                        })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let user_id = audio_id.clone();
-                        let scope = this.scope.clone();
-                        this.app.update(cx, |state, cx| {
-                            state.call_person(&scope, &user_id, false, cx)
-                        });
-                        cx.emit(ProfileCardEvent::Close);
-                    })),
-                )
-                .child(
-                    icon_action(
-                        "profile-schedule-meeting",
-                        IconName::Calendar,
-                        SCHEDULE_MEETING.to_owned(),
+                    .child(
+                        icon_action(
+                            "profile-schedule-meeting",
+                            IconName::Calendar,
+                            SCHEDULE_MEETING.to_owned(),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                open_new_meeting_with(
+                                    this.app.clone(),
+                                    vec![invitee.clone()],
+                                    window,
+                                    cx,
+                                );
+                                cx.emit(ProfileCardEvent::Close);
+                            },
+                        )),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        open_new_meeting_with(this.app.clone(), vec![invitee.clone()], window, cx);
-                        cx.emit(ProfileCardEvent::Close);
-                    })),
-                )
+                })
                 .child(
                     icon_action(
                         "profile-follow-presence",

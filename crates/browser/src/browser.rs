@@ -94,12 +94,6 @@ pub struct Browser {
     inner: Arc<Inner>,
 }
 
-/// Marker that Teams runs behind the MCAS proxy, next to the mode file
-/// (`rusty-teams-chrome.mode` gives `rusty-teams-chrome.mcas`).
-fn mcas_marker(config: &Config) -> std::path::PathBuf {
-    config.mode_file.with_extension("mcas")
-}
-
 fn write_mcas_marker(marker: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(marker, "mcas")
 }
@@ -164,7 +158,7 @@ impl Browser {
         timeouts: Timeouts,
     ) -> Browser {
         let bidi = (config.engine == Engine::Firefox).then(|| Bidi::new(config.port));
-        let mcas = AtomicBool::new(mcas_marker(&config).exists());
+        let mcas = AtomicBool::new(config.mcas_marker().exists());
         Browser {
             inner: Arc::new(Inner {
                 bidi,
@@ -297,7 +291,7 @@ impl Browser {
         }
         log::info!("Teams runs behind the Defender for Cloud Apps proxy: using the proxied origin");
         self.inner.mcas.store(true, Ordering::SeqCst);
-        let marker = mcas_marker(&self.inner.config);
+        let marker = self.inner.config.mcas_marker();
         if let Err(error) = write_mcas_marker(&marker) {
             log::warn!(
                 "could not remember the MCAS proxy in {}: {error}",
@@ -320,7 +314,7 @@ impl Browser {
             "Teams signed in without the Defender for Cloud Apps proxy: using the plain origin"
         );
         self.inner.mcas.store(false, Ordering::SeqCst);
-        let marker = mcas_marker(&self.inner.config);
+        let marker = self.inner.config.mcas_marker();
         if let Err(error) = remove_mcas_marker(&marker) {
             log::warn!("could not remove {}: {error}", marker.display());
         }

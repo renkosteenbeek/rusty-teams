@@ -109,6 +109,7 @@ impl ConversationView {
             .filter(|_| !self.popped_out && !self.pinned)?;
         let target = ChatMenuTarget::for_chat(self.scope(self.app.read(cx)), chat_id)?;
         let context = MenuContext::new(&self.app, self.active_scope(cx), cx);
+        let meetings = self.app.read(cx).calls_available(&context.scope);
         let view = cx.entity().downgrade();
         let (open_details, close_details) = self.details_labels();
         let details_label = if self.channel_details_open {
@@ -131,7 +132,7 @@ impl ConversationView {
                     } else {
                         popup
                     };
-                    let popup = if is_notes_chat(&target.id) {
+                    let popup = if is_notes_chat(&target.id) || !meetings {
                         popup
                     } else {
                         schedule_meeting_item(popup, &context, &target.id)

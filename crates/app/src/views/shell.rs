@@ -1003,7 +1003,7 @@ impl AppShell {
             let phase = splash::phase(&StartupFacts {
                 elapsed: self.splash.elapsed(),
                 connection: &state.shown().connection,
-                browser_sign_in: &state.browser_sign_in,
+                browser_sign_in: state.shown_sign_in(),
                 has_chats: !state.shown().sidebar.chats.is_empty()
                     || !state.shown().sidebar.teams.is_empty(),
                 synced: state.shown().last_sync.is_some(),
@@ -1173,11 +1173,12 @@ impl Render for AppShell {
                                     state.shown().connection,
                                     crate::backend::ConnectionState::LoginRequired
                                 ) || matches!(
-                                    state.browser_sign_in,
+                                    state.shown_sign_in(),
                                     crate::browser_sign_in::BrowserSignInState::AwaitingSignIn
                                 );
                                 if signing_in {
                                     crate::linux_browser::request_login_window(
+                                        state.shown.account,
                                         state.shown.tenant_id(),
                                         true,
                                     );

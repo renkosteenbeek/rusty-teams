@@ -117,6 +117,7 @@ pub struct Config {
     pub port: u16,
     pub profile: String,
     pub mode_file: PathBuf,
+    profile_name: String,
     profile_parent: String,
     mode_parent: PathBuf,
     pub(crate) search: BrowserSearch,
@@ -219,6 +220,7 @@ impl Config {
                     // host's separator: the string is a Linux path whoever builds it.
                     profile: format!("{}/{}", path_text(&data_dir), PROFILE_NAME),
                     mode_file: data_dir.join(format!("{PROFILE_NAME}.mode")),
+                    profile_name: PROFILE_NAME.to_owned(),
                     profile_parent: path_text(&data_dir),
                     mode_parent: data_dir,
                     search: BrowserSearch::Named(
@@ -242,6 +244,7 @@ impl Config {
                     port,
                     profile: format!("{}/{}", path_text(&data_dir), PROFILE_NAME),
                     mode_file: data_dir.join(format!("{PROFILE_NAME}.mode")),
+                    profile_name: PROFILE_NAME.to_owned(),
                     profile_parent: path_text(&data_dir),
                     mode_parent: data_dir,
                     search: BrowserSearch::FilesThenNamed {
@@ -269,6 +272,7 @@ impl Config {
                     port,
                     profile: format!("{local}\\{PROFILE_NAME}"),
                     mode_file: PathBuf::from(to_local(&format!("{local}\\{PROFILE_NAME}.mode"))),
+                    profile_name: PROFILE_NAME.to_owned(),
                     profile_parent: local.clone(),
                     mode_parent: PathBuf::from(to_local(local)),
                     search: BrowserSearch::Files(candidates),
@@ -291,7 +295,42 @@ impl Config {
         };
         self.profile = format!("{}{separator}{name}", self.profile_parent);
         self.mode_file = self.mode_parent.join(format!("{name}.mode"));
+        self.profile_name = name.to_owned();
         self
+    }
+
+    /// The browser of account `number` on `port`. The first account keeps the plain profile
+    /// name; account 2 and later get their own (`rusty-teams-chrome-2`, `rusty-teams-firefox-2`).
+    pub fn for_account(self, number: u8, port: u16) -> Config {
+        let name = profile_name(self.engine, number);
+        self.with_port(port).with_profile_name(&name)
+    }
+
+    /// The profile folder as a path of this host; on WSL the Windows folder under `/mnt`.
+    pub fn local_profile(&self) -> PathBuf {
+        self.mode_parent.join(&self.profile_name)
+    }
+
+    /// Marker that Teams runs behind the MCAS proxy, next to the mode file
+    /// (`rusty-teams-chrome.mode` gives `rusty-teams-chrome.mcas`).
+    pub(crate) fn mcas_marker(&self) -> PathBuf {
+        self.mode_file.with_extension("mcas")
+    }
+
+    /// Deletes the profile folder with its mode file and MCAS marker. Files that are gone already
+    /// are fine.
+    pub fn remove_profile(&self) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(self.local_profile()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        for file in [self.mode_file.clone(), self.mcas_marker()] {
+            match std::fs::remove_file(&file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn executable(&self) -> Result<PathBuf, BrowserError> {
@@ -300,6 +339,19 @@ impl Config {
             &crate::host::path_variable(),
             &crate::host::is_file,
         )
+    }
+}
+
+/// The profile name of account `number` for `engine`.
+pub fn profile_name(engine: Engine, number: u8) -> String {
+    let base = match engine {
+        Engine::Chromium => PROFILE_NAME,
+        Engine::Firefox => FIREFOX_PROFILE_NAME,
+    };
+    if number <= 1 {
+        base.to_owned()
+    } else {
+        format!("{base}-{number}")
     }
 }
 
@@ -741,6 +793,88 @@ mod tests {
             path == Path::new(zen)
         });
         assert_eq!(found.unwrap(), PathBuf::from(zen));
+    }
+
+    #[test]
+    fn every_account_after_the_first_gets_its_own_profile_and_port() {
+        let first = macos_config().for_account(1, 9222);
+        assert_eq!(first.port, 9222);
+        assert_eq!(
+            first.profile,
+            "/Users/joe/Library/Application Support/rusty-teams-chrome"
+        );
+        let second = macos_config().for_account(2, 9223);
+        assert_eq!(second.port, 9223);
+        assert_eq!(
+            second.profile,
+            "/Users/joe/Library/Application Support/rusty-teams-chrome-2"
+        );
+        assert!(second.mode_file.ends_with("rusty-teams-chrome-2.mode"));
+        assert_eq!(
+            second.local_profile(),
+            PathBuf::from("/Users/joe/Library/Application Support/rusty-teams-chrome-2")
+        );
+        assert!(second.mcas_marker().ends_with("rusty-teams-chrome-2.mcas"));
+    }
+
+    #[test]
+    fn a_firefox_account_profile_keeps_the_firefox_name() {
+        let zen = "/Users/joe/Applications/Zen.app/Contents/MacOS/zen";
+        let third = select(&[zen], None).for_account(3, 9224);
+        assert_eq!(third.engine, Engine::Firefox);
+        assert_eq!(
+            third.profile,
+            "/Users/joe/Library/Application Support/rusty-teams-firefox-3"
+        );
+        assert_eq!(
+            select(&[zen], None).for_account(1, 9222).profile,
+            "/Users/joe/Library/Application Support/rusty-teams-firefox"
+        );
+        assert_eq!(profile_name(Engine::Chromium, 1), PROFILE_NAME);
+        assert_eq!(profile_name(Engine::Firefox, 12), "rusty-teams-firefox-12");
+    }
+
+    #[test]
+    fn a_wsl_account_profile_is_removed_through_its_mounted_path() {
+        let to_local = |path: &str| windows_path_to_wsl(path);
+        let config = Config::resolve(Platform::Wsl, 9222, &windows_inputs(&to_local))
+            .unwrap()
+            .for_account(2, 9223);
+        assert_eq!(
+            config.profile,
+            r"C:\Users\me\AppData\Local\rusty-teams-chrome-2"
+        );
+        assert_eq!(
+            config.local_profile(),
+            PathBuf::from("/mnt/c/Users/me/AppData/Local/rusty-teams-chrome-2")
+        );
+    }
+
+    #[test]
+    fn removing_a_profile_deletes_its_folder_mode_file_and_marker_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let to_local = |path: &str| path.to_owned();
+        let inputs = ConfigInputs {
+            windows_variables: HashMap::new(),
+            linux_data_dir: Some(directory.path().to_path_buf()),
+            home_dir: Some(directory.path().to_path_buf()),
+            to_local: &to_local,
+        };
+        let first = Config::resolve(Platform::Linux, 9222, &inputs).unwrap();
+        let second = first.clone().for_account(2, 9223);
+        for config in [&first, &second] {
+            std::fs::create_dir_all(config.local_profile().join("Default")).unwrap();
+            std::fs::write(&config.mode_file, "headless").unwrap();
+            std::fs::write(config.mcas_marker(), "mcas").unwrap();
+        }
+        second.remove_profile().unwrap();
+        assert!(!second.local_profile().exists());
+        assert!(!second.mode_file.exists());
+        assert!(!second.mcas_marker().exists());
+        assert!(first.local_profile().join("Default").exists());
+        assert!(first.mode_file.exists());
+        assert!(first.mcas_marker().exists());
+        second.remove_profile().unwrap();
     }
 
     #[test]

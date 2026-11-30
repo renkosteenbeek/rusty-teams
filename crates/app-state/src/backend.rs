@@ -1,8 +1,9 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use app_base::orgs::Org;
+use app_base::accounts::{Identity, Org};
 use calling::EngineEvent;
 use chatsvc::{
     Calendar, CalendarEvent, EventKind, MessageEvent, Pins, Realtime, RealtimeConfig,
@@ -13,7 +14,7 @@ use graph::Graph;
 use session::{Session, SessionConfig, Transport};
 use store::Store;
 use teams_core::{ChatsvcFolderSource, CoreEvent, SyncEngine};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::browser_sign_in::BrowserSignInState;
 use crate::call::{CallLauncher, fetch_window};
@@ -35,6 +36,7 @@ const ORG_LIST_ATTEMPTS: usize = 5;
 const ORG_LIST_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const ORG_LIST_RETRY: Duration = Duration::from_secs(2 * 60);
 const GUEST_START_WAIT: Duration = Duration::from_secs(60);
+const IDENTITY_RETRY: Duration = Duration::from_secs(60);
 const REALTIME_RETRY: Duration = Duration::from_secs(15);
 const ARRIVAL_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -70,7 +72,9 @@ pub enum BackendEvent {
     Scope(ScopeKey, ScopeEvent),
     /// The organizations of an account, so the window can open a scope for each.
     Orgs(AccountId, Vec<Org>),
-    BrowserSignIn(BrowserSignInState),
+    /// Who an account's browser signed in as; the reply says whether its orgs may start.
+    Identity(AccountId, Identity, oneshot::Sender<bool>),
+    BrowserSignIn(AccountId, BrowserSignInState),
     Calls(Arc<CallLauncher>),
     Calendar(Vec<CalendarEvent>),
     CalendarNudge(mpsc::UnboundedSender<()>),
@@ -95,7 +99,8 @@ impl BackendEvent {
         match self {
             BackendEvent::Scope(_, event) => event.kind(),
             BackendEvent::Orgs(..) => "Orgs".into(),
-            BackendEvent::BrowserSignIn(_) => "BrowserSignIn".into(),
+            BackendEvent::Identity(..) => "Identity".into(),
+            BackendEvent::BrowserSignIn(..) => "BrowserSignIn".into(),
             BackendEvent::Calls(_) => "Calls".into(),
             BackendEvent::Calendar(_) => "Calendar".into(),
             BackendEvent::CalendarNudge(_) => "CalendarNudge".into(),
@@ -154,6 +159,13 @@ pub fn classify_session_error(error: &session::Error) -> ConnectionState {
 pub fn classify_core_error(error: &teams_core::Error) -> ConnectionState {
     match error {
         teams_core::Error::Graph(graph::Error::Session(inner)) => classify_session_error(inner),
+        other => ConnectionState::Failed(shorten(&other.to_string())),
+    }
+}
+
+fn classify_graph_error(error: &graph::Error) -> ConnectionState {
+    match error {
+        graph::Error::Session(inner) => classify_session_error(inner),
         other => ConnectionState::Failed(shorten(&other.to_string())),
     }
 }
@@ -218,6 +230,60 @@ fn note_first_refresh(first: &watch::Sender<FirstRefresh>, reached: FirstRefresh
     });
 }
 
+/// The tasks of one account's backend, so removing the account stops all of them.
+#[derive(Clone, Default)]
+pub struct AccountTasks(Arc<Mutex<TaskSet>>);
+
+#[derive(Default)]
+struct TaskSet {
+    stopped: bool,
+    tasks: Vec<tokio::task::AbortHandle>,
+    presence: Vec<Arc<Mutex<PresenceGate>>>,
+}
+
+impl AccountTasks {
+    fn lock(&self) -> MutexGuard<'_, TaskSet> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let handle = crate::runtime::handle().spawn(task).abort_handle();
+        let mut set = self.lock();
+        if set.stopped {
+            handle.abort();
+            return;
+        }
+        set.tasks.retain(|task| !task.is_finished());
+        set.tasks.push(handle);
+    }
+
+    fn keep_presence(&self, gate: Arc<Mutex<PresenceGate>>) {
+        self.lock().presence.push(gate);
+    }
+
+    /// Stops every task of the account and unregisters its presence endpoints.
+    pub fn stop(&self) {
+        let (tasks, presence) = {
+            let mut set = self.lock();
+            set.stopped = true;
+            (
+                std::mem::take(&mut set.tasks),
+                std::mem::take(&mut set.presence),
+            )
+        };
+        for task in tasks {
+            task.abort();
+        }
+        for gate in presence {
+            gate.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_running(false);
+        }
+    }
+}
+
 /// What one signed-in account needs to run all of its orgs.
 pub struct AccountStart {
     pub account: AccountId,
@@ -231,11 +297,13 @@ pub struct AccountStart {
 }
 
 /// Connects the account's home session once and runs a scope for every org of the account.
-pub fn start_account(start: AccountStart, events: EventSender) {
-    crate::runtime::handle().spawn(run_account(start, events));
+pub fn start_account(start: AccountStart, events: EventSender) -> AccountTasks {
+    let tasks = AccountTasks::default();
+    tasks.spawn(run_account(start, events, tasks.clone()));
+    tasks
 }
 
-async fn run_account(start: AccountStart, events: EventSender) {
+async fn run_account(start: AccountStart, events: EventSender, tasks: AccountTasks) {
     let home_key = ScopeKey::home(start.account);
     let home_events = ScopeSender {
         key: home_key.clone(),
@@ -251,16 +319,19 @@ async fn run_account(start: AccountStart, events: EventSender) {
             }
         }
     };
-    tokio::spawn(msal_key_loop(home.clone()));
-    // Calls stay on the home tenant's registration in every org.
-    let ring_events = events.clone();
-    let launcher = CallLauncher::start(start.transport.clone(), start.ringable, move |event| {
-        let _ = ring_events.send(BackendEvent::Ring(event));
-    });
-    let _ = events.send(BackendEvent::Calls(launcher));
-    if start.account == AccountId::PRIMARY {
+    tasks.spawn(msal_key_loop(home.clone()));
+    if !confirm_identity(start.account, &home, &home_events).await {
+        return;
+    }
+    if start.account.is_primary() {
+        // Calls stay on the primary account's home registration in every org.
+        let ring_events = events.clone();
+        let launcher = CallLauncher::start(start.transport.clone(), start.ringable, move |event| {
+            let _ = ring_events.send(BackendEvent::Ring(event));
+        });
+        let _ = events.send(BackendEvent::Calls(launcher));
         // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
-        tokio::spawn(calendar_loop(
+        tasks.spawn(calendar_loop(
             home.clone(),
             start.settings.clone(),
             events.clone(),
@@ -272,11 +343,46 @@ async fn run_account(start: AccountStart, events: EventSender) {
         activity: start.activity,
         shown: start.shown,
         events,
+        tasks,
     };
     let Some(home_refresh) = scopes.start_scope(home_key) else {
         return;
     };
     org_list(start.account, scopes, home_refresh).await;
+}
+
+/// Asks the window whether the account's browser is signed in as the account's user, and asks
+/// again a while later while it is another user. False once the window dropped the account.
+async fn confirm_identity(account: AccountId, home: &Session, home_events: &ScopeSender) -> bool {
+    let graph = Graph::new(home.clone());
+    loop {
+        let user = match graph.me().await {
+            Ok(user) => user,
+            Err(error) => {
+                let _ = home_events.send(ScopeEvent::Connection(classify_graph_error(&error)));
+                tokio::time::sleep(CONNECT_RETRY).await;
+                continue;
+            }
+        };
+        let identity = Identity {
+            user_id: user.id,
+            email: user.mail.or(user.user_principal_name),
+            name: user.display_name,
+        };
+        let (reply, verdict) = oneshot::channel();
+        if home_events
+            .events
+            .send(BackendEvent::Identity(account, identity, reply))
+            .is_err()
+        {
+            return false;
+        }
+        match verdict.await {
+            Ok(true) => return true,
+            Ok(false) => tokio::time::sleep(IDENTITY_RETRY).await,
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Starts the scopes of one account, all on the account's home session.
@@ -286,6 +392,7 @@ struct ScopeStarter {
     activity: watch::Receiver<bool>,
     shown: watch::Receiver<ScopeKey>,
     events: EventSender,
+    tasks: AccountTasks,
 }
 
 impl ScopeStarter {
@@ -314,7 +421,8 @@ impl ScopeStarter {
         };
         let engine = Arc::new(build_engine(&session, home_drive, store));
         let _ = events.send(ScopeEvent::Engine(engine.clone()));
-        tokio::spawn(forward_core_events(engine.clone(), events.clone()));
+        self.tasks
+            .spawn(forward_core_events(engine.clone(), events.clone()));
         let (nudge, nudges) = mpsc::unbounded_channel();
         let resend = Arc::new(Notify::new());
         let presence = Arc::new(Mutex::new(PresenceGate::new(
@@ -322,14 +430,15 @@ impl ScopeStarter {
             self.activity.clone(),
             resend.clone(),
         )));
-        tokio::spawn(presence_gate_loop(
+        self.tasks.keep_presence(presence.clone());
+        self.tasks.spawn(presence_gate_loop(
             presence.clone(),
             key,
             self.shown.clone(),
         ));
         let live_retry = Arc::new(Notify::new());
         let _ = events.send(ScopeEvent::LiveRetry(live_retry.clone()));
-        tokio::spawn(realtime_loop(
+        self.tasks.spawn(realtime_loop(
             session.clone(),
             engine.clone(),
             events.clone(),
@@ -339,15 +448,16 @@ impl ScopeStarter {
             presence,
             live_retry,
         ));
-        tokio::spawn(pins_loop(session, events.clone()));
-        tokio::spawn(presence_resubscribe_loop(engine.clone()));
+        self.tasks.spawn(pins_loop(session, events.clone()));
+        self.tasks.spawn(presence_resubscribe_loop(engine.clone()));
         let (first, first_refresh) = watch::channel(FirstRefresh::Pending);
-        tokio::spawn(refresh_loop(
+        self.tasks.spawn(refresh_loop(
             engine,
             events,
             nudges,
             refresh_interval,
             first,
+            self.tasks.clone(),
         ));
         Some(first_refresh)
     }
@@ -573,6 +683,7 @@ async fn refresh_loop(
     mut nudges: mpsc::UnboundedReceiver<()>,
     every: Duration,
     first: watch::Sender<FirstRefresh>,
+    tasks: AccountTasks,
 ) {
     let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -592,7 +703,7 @@ async fn refresh_loop(
             Ok(_) => {
                 if !std::mem::replace(&mut forwards_healing, true) {
                     let engine = engine.clone();
-                    tokio::spawn(async move { engine.heal_all_forwards(FORWARD_HEAL_PAUSE).await });
+                    tasks.spawn(async move { engine.heal_all_forwards(FORWARD_HEAL_PAUSE).await });
                 }
                 if let Err(error) = engine.refresh_folders().await {
                     crate::diagnostics::record(format!(
@@ -1027,6 +1138,25 @@ mod tests {
         assert!(reports_presence(&guest, &guest));
         assert!(!reports_presence(&guest, &home));
         assert!(!reports_presence(&guest, &other));
+    }
+
+    #[test]
+    fn stopping_an_account_aborts_its_tasks_and_every_later_one() {
+        let tasks = AccountTasks::default();
+        let (held, mut closed) = mpsc::unbounded_channel::<()>();
+        let later = held.clone();
+        tasks.spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        });
+        tasks.stop();
+        tasks.spawn(async move {
+            let _held = later;
+            std::future::pending::<()>().await
+        });
+        let ended = crate::runtime::handle()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), closed.recv()).await });
+        assert_eq!(ended, Ok(None));
     }
 
     #[test]

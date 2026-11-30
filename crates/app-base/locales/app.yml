@@ -1895,6 +1895,28 @@ status_menu:
   clear_work_location:
     en: Clear work location
     de: Arbeitsort löschen
+  add_account:
+    en: Add account
+    de: Konto hinzufügen
+  remove_account:
+    en: Remove account
+    de: Konto entfernen
+  new_account:
+    en: New account
+    de: Neues Konto
+  other_user:
+    en: Signed in as another user
+    de: Mit einem anderen Benutzer angemeldet
+accounts:
+  remove_title:
+    en: "Remove %{account}?"
+    de: "%{account} entfernen?"
+  remove_text:
+    en: This signs the account out of Rusty Teams and deletes its chats, drafts and browser profile from this computer. Nothing changes in Teams.
+    de: Das Konto wird in Rusty Teams abgemeldet, seine Chats, Entwürfe und das Browserprofil werden von diesem Computer gelöscht. In Teams ändert sich nichts.
+  already_added:
+    en: This account is already added.
+    de: Dieses Konto ist bereits hinzugefügt.
 sidebar:
   pinned:
     en: Pinned

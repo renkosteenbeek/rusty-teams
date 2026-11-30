@@ -156,6 +156,9 @@ impl AppState {
         with_video: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.calls_available(key) {
+            return;
+        }
         self.with_one_on_one(key, user_id, cx, move |state, chat_id, cx| {
             if with_video {
                 state.start_chat_video_call(chat_id, cx);

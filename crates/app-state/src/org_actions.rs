@@ -1,7 +1,8 @@
-use app_base::orgs::{Org, Orgs, scope_keys};
+use app_base::accounts::{Account, Accounts, Org};
 use gpui_kit::Context;
 use url::Url;
 
+use crate::account_actions::account_title;
 use crate::app_state::{AppEvent, AppState, Selection, selection_for};
 use crate::backend::ConnectionState;
 use crate::scope::{AccountId, Scope, ScopeKey};
@@ -99,23 +100,25 @@ impl AppState {
         list: Vec<Org>,
         cx: &mut Context<Self>,
     ) {
-        let keys = scope_keys(account, &list);
-        if account == AccountId::PRIMARY && self.orgs.list != list {
-            self.orgs.replace_list(list);
-            self.save_orgs();
+        if self.accounts.replace_orgs(account, list) {
+            self.save_accounts();
         }
+        let Some(keys) = self.accounts.get(account).map(Account::scope_keys) else {
+            return;
+        };
         self.open_scopes(&keys);
         cx.emit(AppEvent::Sidebar);
         cx.notify();
     }
 
-    /// Opens the scopes of the orgs saved from the last run, so the menu and the shown org are
-    /// there before the backend lists them again.
-    pub fn adopt_orgs(&mut self, orgs: Orgs) {
-        let shown = orgs.shown(AccountId::PRIMARY);
-        let keys = scope_keys(AccountId::PRIMARY, &orgs.list);
-        self.orgs = orgs;
-        self.open_scopes(&keys);
+    /// Opens the scopes of every account and org saved from the last run, so the menu and the
+    /// shown org are there before the backends list them again.
+    pub fn adopt_accounts(&mut self, accounts: Accounts) {
+        let shown = accounts.shown();
+        for account in &accounts.list {
+            self.open_scopes(&account.scope_keys());
+        }
+        self.accounts = accounts;
         if self.scope(&shown).is_some() {
             self.shown = shown;
         }
@@ -123,7 +126,7 @@ impl AppState {
 
     /// Opens a scope for each of `keys` not open yet, from its cache, and keeps the scopes of an
     /// account in the order of `keys`.
-    fn open_scopes(&mut self, keys: &[ScopeKey]) {
+    pub(crate) fn open_scopes(&mut self, keys: &[ScopeKey]) {
         for key in keys {
             if self.scope(key).is_some() {
                 continue;
@@ -154,10 +157,8 @@ impl AppState {
             return;
         };
         self.shown = key.clone();
-        if key.account == AccountId::PRIMARY {
-            self.orgs.show(key);
-            self.save_orgs();
-        }
+        self.accounts.show(key);
+        self.save_accounts();
         if let Some(backend) = &self.shown_to_backend {
             let _ = backend.send(key.clone());
         }
@@ -190,62 +191,70 @@ impl AppState {
         cx.notify();
     }
 
-    /// A guest org has no calendar for the account, like in Teams.
+    /// The calendar is the primary account's Outlook, so it shows in that account's home org
+    /// only; a guest org has no calendar for the account, like in Teams.
     pub fn calendar_available(&self) -> bool {
-        self.shown.is_home()
+        self.shown == ScopeKey::home(AccountId::PRIMARY)
     }
 
-    /// The orgs of the account menu; a single org needs no switcher, like Teams.
-    pub fn org_rows(&self) -> Vec<OrgRow> {
-        if self.orgs.list.len() < 2 {
-            return Vec::new();
-        }
-        self.orgs
-            .list
+    /// The orgs of `account` in the account menu. A single org of a single account needs no
+    /// switcher, like Teams; with several accounts every account has at least its home row.
+    pub(crate) fn org_rows(&self, account: &Account, several: bool) -> Vec<OrgRow> {
+        let mut rows: Vec<OrgRow> = account
+            .orgs
             .iter()
             .filter_map(|org| {
-                let key = org.scope_key(AccountId::PRIMARY)?;
-                let scope = self.scope(&key);
-                let shown = key == self.shown;
-                Some(OrgRow {
-                    unread: scope
-                        .filter(|_| !shown)
-                        .map_or(0, |scope| unread_chat_count(&scope.sidebar.chats) as usize),
-                    needs_sign_in: scope
-                        .is_some_and(|scope| scope.connection == ConnectionState::LoginRequired),
-                    name: org.name.clone(),
-                    guest: org.guest,
-                    shown,
-                    key,
-                })
+                let key = org.scope_key(account.id)?;
+                Some(self.org_row(key, org.name.clone(), org.guest))
             })
-            .collect()
+            .collect();
+        if !several && rows.len() < 2 {
+            return Vec::new();
+        }
+        if rows.is_empty() {
+            rows.push(self.org_row(ScopeKey::home(account.id), account_title(account), false));
+        }
+        rows
+    }
+
+    fn org_row(&self, key: ScopeKey, name: String, guest: bool) -> OrgRow {
+        let scope = self.scope(&key);
+        let shown = key == self.shown;
+        OrgRow {
+            unread: scope
+                .filter(|_| !shown)
+                .map_or(0, |scope| unread_chat_count(&scope.sidebar.chats) as usize),
+            needs_sign_in: scope
+                .is_some_and(|scope| scope.connection == ConnectionState::LoginRequired),
+            name,
+            guest,
+            shown,
+            key,
+        }
     }
 
     /// The name of the org of `key`, for toasts from an org the window does not show.
     pub fn org_name(&self, key: &ScopeKey) -> Option<String> {
-        self.listed_org(key).map(|org| org.name.clone())
+        self.accounts.org_of(key).map(|org| org.name.clone())
     }
 
-    /// The open scope of `tenant`; the shown scope when no open scope has it.
+    /// The open scope of `tenant`, of the shown account first; the shown scope when no open
+    /// scope has it.
     pub fn scope_for_tenant(&self, tenant: &str) -> ScopeKey {
-        self.scopes
-            .iter()
-            .map(|scope| &scope.key)
-            .find(|key| match key.tenant_id() {
-                Some(id) => id.eq_ignore_ascii_case(tenant),
-                None => self
-                    .listed_org(key)
-                    .is_some_and(|org| org.id.eq_ignore_ascii_case(tenant)),
-            })
+        let in_tenant = |key: &&ScopeKey| match key.tenant_id() {
+            Some(id) => id.eq_ignore_ascii_case(tenant),
+            None => self
+                .accounts
+                .get(key.account)
+                .is_some_and(|account| account.is_home_tenant(tenant)),
+        };
+        let keys = || self.scopes.iter().map(|scope| &scope.key);
+        keys()
+            .filter(|key| key.account == self.shown.account)
+            .find(in_tenant)
+            .or_else(|| keys().find(in_tenant))
             .cloned()
             .unwrap_or_else(|| self.shown.clone())
-    }
-
-    fn listed_org(&self, key: &ScopeKey) -> Option<&Org> {
-        (key.account == AccountId::PRIMARY)
-            .then(|| self.orgs.org_of(key))
-            .flatten()
     }
 
     /// Opens the chat, channel or message of `link` in the scope of its tenant. False while that
@@ -279,15 +288,6 @@ impl AppState {
             None => self.select(selection, cx),
         }
         true
-    }
-
-    fn save_orgs(&self) {
-        if let Some(Err(error)) = self.orgs_file.as_ref().map(|path| self.orgs.save(path)) {
-            crate::diagnostics::record(format!(
-                "orgs: {} not saved: {error}",
-                app_base::orgs::ORGS_FILE
-            ));
-        }
     }
 }
 
@@ -399,10 +399,10 @@ mod tests {
         let app = app(cx);
         take_list(&app, cx);
         let directory = tempfile::tempdir().unwrap();
-        let orgs_file = directory.path().join(app_base::orgs::ORGS_FILE);
+        let accounts_file = directory.path().join(app_base::accounts::ACCOUNTS_FILE);
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                state.orgs_file = Some(orgs_file.clone());
+                state.accounts_file = Some(accounts_file.clone());
                 state.select(Selection::chat(home(), "home-chat"), cx);
                 state.show_scope(&guest(), cx);
                 assert_eq!(state.shown, guest());
@@ -415,12 +415,12 @@ mod tests {
                     state.selection,
                     Some(Selection::chat(guest(), "guest-chat"))
                 );
-                assert_eq!(state.orgs.active.as_deref(), Some(GUEST));
+                assert_eq!(state.accounts.shown, guest());
                 assert!(!state.calendar_available());
             })
         });
         assert_eq!(
-            Orgs::load(&orgs_file).shown(AccountId::PRIMARY),
+            Accounts::load(&accounts_file).shown,
             guest(),
             "a restart opens the org shown last"
         );
@@ -439,7 +439,7 @@ mod tests {
                     ),
                     cx,
                 );
-                let rows = state.org_rows();
+                let rows = state.account_sections().remove(0).orgs;
                 assert_eq!(rows.len(), 2);
                 let northwind = rows.iter().find(|row| row.key == guest()).unwrap();
                 assert_eq!(northwind.unread, 2);
@@ -447,7 +447,7 @@ mod tests {
                 let contoso = rows.iter().find(|row| row.key == home()).unwrap();
                 assert!(contoso.shown && !contoso.needs_sign_in);
                 state.show_scope(&guest(), cx);
-                let rows = state.org_rows();
+                let rows = state.account_sections().remove(0).orgs;
                 assert_eq!(
                     rows.iter().find(|row| row.key == guest()).unwrap().unread,
                     0

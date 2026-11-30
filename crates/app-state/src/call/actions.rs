@@ -164,6 +164,9 @@ impl AppState {
             self.show_call(true, cx);
             return;
         }
+        if !self.calls_available(&self.shown) {
+            return;
+        }
         let chat = self
             .shown()
             .sidebar
@@ -218,6 +221,9 @@ impl AppState {
     pub fn join_meeting_call(&mut self, conversation_id: &str, cx: &mut Context<Self>) {
         if self.call.is_some() {
             self.show_call(true, cx);
+            return;
+        }
+        if !self.calls_available(&self.shown) {
             return;
         }
         let Some(meeting) = self.shown().running_meeting(conversation_id).cloned() else {

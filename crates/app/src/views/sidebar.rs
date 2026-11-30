@@ -423,6 +423,9 @@ impl SidebarView {
                 }
                 this.expand_team_of_selection(cx);
             }
+            if matches!(event, AppEvent::Sidebar) && !this.tab_available(this.tab, cx) {
+                this.open_tab(SidebarTab::Chats, cx);
+            }
             if matches!(
                 event,
                 AppEvent::Sidebar
@@ -524,11 +527,21 @@ impl SidebarView {
         self.open_tab(SidebarTab::Agents, cx);
     }
 
+    /// The calendar and calls belong to the primary account; a guest org has no calendar.
+    fn tab_available(&self, tab: SidebarTab, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        match tab {
+            SidebarTab::Calendar => state.calendar_available(),
+            SidebarTab::Calls => state.calls_available(&state.shown),
+            _ => true,
+        }
+    }
+
     pub fn open_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         if tab == SidebarTab::Agents && !crate::agents::agents_enabled(cx) {
             return;
         }
-        if tab == SidebarTab::Calendar && !self.state.read(cx).calendar_available() {
+        if !self.tab_available(tab, cx) {
             return;
         }
         let changed = self.tab != tab;

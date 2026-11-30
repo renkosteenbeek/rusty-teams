@@ -1,5 +1,7 @@
 use chrono::{Local, Utc};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::{
     Side,
     button::{Button, ButtonVariants as _},
@@ -13,14 +15,17 @@ use teams_core::{ForcedAvailability, ForcedKind, PresenceStatus, WorkLocationKin
 
 use super::avatar::{person_avatar, status_glyph, with_presence, with_presence_badge};
 use super::widgets::{count_badge, menu_icon, symbol};
+use crate::account_actions::AccountSection;
 use crate::app_state::AppState;
 use crate::data::{Person, PresenceKind};
 use crate::i18n::tr;
 use crate::notify::pause;
+use crate::org_actions::OrgRow;
 use crate::own_status::{
     STATUS_CHOICES, STATUS_DURATIONS, StateSummary, StatusDuration, choice_label, duration_target,
     presence_kind_for, state_summary, work_location_label,
 };
+use crate::scope::AccountId;
 use crate::settings_section::SettingsSection;
 use crate::theme;
 
@@ -211,7 +216,7 @@ fn status_menu(
             header(&header_context, cx)
         }))
         .separator();
-    org_items(popup, &context.app, cx)
+    account_items(popup, &context.app, cx)
         .submenu_with_icon(
             Some(status_icon(context.summary.presence)),
             row_label,
@@ -230,54 +235,156 @@ fn status_menu(
         )
 }
 
-/// One row per organization of the account, the shown one checked, the others with their count
-/// of chats with unread messages or the sign-in they wait for; picking one shows it in place.
-fn org_items(popup: PopupMenu, app: &Entity<AppState>, cx: &mut Context<PopupMenu>) -> PopupMenu {
-    let rows = app.read(cx).org_rows();
-    if rows.is_empty() {
-        return popup;
+/// One section per account, headed by its email when there are several, with a row per org:
+/// the shown one checked, the others with their count of chats with unread messages or the
+/// sign-in they wait for. Picking one shows it in place. "Add account" ends the list where every
+/// account can get a browser of its own.
+fn account_items(
+    popup: PopupMenu,
+    app: &Entity<AppState>,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let state = app.read(cx);
+    let sections = state.account_sections();
+    let can_add = state.can_add_account();
+    let mut popup = popup;
+    let mut listed = false;
+    for section in sections {
+        if listed && section.title.is_some() {
+            popup = popup.separator();
+        }
+        listed |= section.title.is_some()
+            || section.other_user
+            || section.removable
+            || !section.orgs.is_empty();
+        popup = account_section(popup, app, section);
     }
-    rows.into_iter()
-        .fold(popup, |popup, row| {
-            let app = app.clone();
-            let label = if row.guest {
-                tr("status_menu.guest_org").replace("%{name}", &row.name)
-            } else {
-                row.name.clone()
-            };
-            let (unread, needs_sign_in, shown) = (row.unread, row.needs_sign_in, row.shown);
-            popup.item(
-                PopupMenuItem::element(move |_, _| {
-                    h_flex()
-                        .w_full()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(label.clone()))
-                                .when(needs_sign_in, |column| {
-                                    column.child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child(tr("status_menu.org_needs_sign_in")),
-                                    )
-                                }),
-                        )
-                        .when(unread > 0, |row| {
-                            row.child(count_badge(unread.min(u32::MAX as usize) as u32, false))
-                        })
-                })
-                .checked(shown)
+    if can_add {
+        if listed {
+            popup = popup.separator();
+        }
+        let app = app.clone();
+        popup = popup.item(
+            PopupMenuItem::new(tr("status_menu.add_account"))
+                .icon(menu_icon(IconName::UserPlus))
                 .on_click(move |_, _, cx| {
-                    app.update(cx, |state, cx| state.show_scope(&row.key, cx));
+                    app.update(cx, |state, cx| state.add_account(cx));
                 }),
-            )
+        );
+        listed = true;
+    }
+    if listed { popup.separator() } else { popup }
+}
+
+fn account_section(popup: PopupMenu, app: &Entity<AppState>, section: AccountSection) -> PopupMenu {
+    let mut popup = match &section.title {
+        Some(title) => popup.item(PopupMenuItem::label(title.clone())),
+        None => popup,
+    };
+    if section.other_user {
+        popup = popup.item(other_user_item(section.account));
+    }
+    for row in section.orgs {
+        popup = popup.item(org_item(app, row));
+    }
+    if section.removable {
+        let app = app.clone();
+        let account = section.account;
+        let title = section.title.unwrap_or_default();
+        popup = popup.item(
+            PopupMenuItem::new(tr("status_menu.remove_account"))
+                .icon(menu_icon(IconName::Trash))
+                .on_click(move |_, window, cx| {
+                    confirm_remove_account(&app, account, &title, window, cx);
+                }),
+        );
+    }
+    popup
+}
+
+/// The account's browser is signed in as another user; on Linux and macOS the row opens the
+/// account's sign-in window to change that.
+fn other_user_item(account: AccountId) -> PopupMenuItem {
+    let item =
+        PopupMenuItem::new(tr("status_menu.other_user")).icon(menu_icon(IconName::TriangleAlert));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        item.on_click(move |_, _, _| {
+            crate::linux_browser::request_login_window(account, None, true);
         })
-        .separator()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = account;
+        item.disabled(true)
+    }
+}
+
+fn org_item(app: &Entity<AppState>, row: OrgRow) -> PopupMenuItem {
+    let app = app.clone();
+    let label = if row.guest {
+        tr("status_menu.guest_org").replace("%{name}", &row.name)
+    } else {
+        row.name.clone()
+    };
+    let (unread, needs_sign_in, shown) = (row.unread, row.needs_sign_in, row.shown);
+    PopupMenuItem::element(move |_, _| {
+        h_flex()
+            .w_full()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(label.clone()))
+                    .when(needs_sign_in, |column| {
+                        column.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(tr("status_menu.org_needs_sign_in")),
+                        )
+                    }),
+            )
+            .when(unread > 0, |row| {
+                row.child(count_badge(unread.min(u32::MAX as usize) as u32, false))
+            })
+    })
+    .checked(shown)
+    .on_click(move |_, _, cx| {
+        app.update(cx, |state, cx| state.show_scope(&row.key, cx));
+    })
+}
+
+fn confirm_remove_account(
+    app: &Entity<AppState>,
+    account: AccountId,
+    title: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let app = app.clone();
+    let heading = tr("accounts.remove_title").replace("%{account}", title);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let app = app.clone();
+        let cancel = Button::new("remove-account-cancel")
+            .label(tr("common.cancel"))
+            .on_click(|_, window, cx| window.close_dialog(cx));
+        let remove = Button::new("remove-account-confirm")
+            .label(tr("common.remove"))
+            .danger()
+            .on_click(move |_, window, cx| {
+                app.update(cx, |state, cx| state.remove_account(account, cx));
+                window.close_dialog(cx);
+            });
+        alert
+            .title(heading.clone())
+            .description(tr("accounts.remove_text"))
+            .footer(DialogFooter::new().child(cancel).child(remove))
+            .on_ok(|_, _, _| false)
+    });
 }
 
 fn pause_item(

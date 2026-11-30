@@ -11,6 +11,10 @@ pub struct AccountId(pub u8);
 
 impl AccountId {
     pub const PRIMARY: AccountId = AccountId(1);
+
+    pub fn is_primary(self) -> bool {
+        self == AccountId::PRIMARY
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
