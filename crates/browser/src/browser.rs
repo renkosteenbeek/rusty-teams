@@ -183,6 +183,26 @@ impl Browser {
         &self.inner.config
     }
 
+    /// The DevTools endpoint of this browser, from its configured port.
+    pub fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.inner.config.port)
+    }
+
+    /// Refuses a browser on the port that holds another profile, e.g. another account's.
+    fn check_owner(&self) -> Result<(), BrowserError> {
+        let config = &self.inner.config;
+        if self.inner.bidi.is_none()
+            && crate::process::port_held_by_other_profile(
+                config.platform,
+                config.port,
+                std::path::Path::new(&config.profile),
+            )
+        {
+            return Err(BrowserError::PortTaken(config.port));
+        }
+        Ok(())
+    }
+
     /// Opens later sign-in windows in `tenant`, the guest org the app shows.
     pub fn set_sign_in_tenant(&self, tenant: Option<String>) {
         if let Ok(mut slot) = self.inner.sign_in_tenant.lock() {
@@ -316,12 +336,16 @@ impl Browser {
         let _guard = self.inner.operation.lock().await;
         self.inner.wanted.store(true, Ordering::SeqCst);
         if self.is_running().await {
+            self.check_owner()?;
             self.adopt_session_locked().await?;
             return self.ensure_tabs_locked().await;
         }
         match self.launch_locked(true).await {
             Ok(()) => {}
-            Err(BrowserError::PortBusy(_)) => self.ensure_tabs_locked().await?,
+            Err(BrowserError::PortBusy(_)) => {
+                self.check_owner()?;
+                self.ensure_tabs_locked().await?
+            }
             Err(error) => return Err(error),
         }
         self.dedupe_app_tabs_locked().await;

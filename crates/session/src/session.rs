@@ -1,3 +1,4 @@
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -70,6 +71,8 @@ struct TokenSearch {
     ungranted: HashSet<App>,
 }
 
+type Extensions = Arc<std::sync::Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>;
+
 #[derive(Clone)]
 pub struct Session {
     pub(crate) transport: Arc<dyn Transport>,
@@ -78,6 +81,7 @@ pub struct Session {
     force_refresh: Arc<AtomicBool>,
     native: Option<Arc<NativeHttp>>,
     tenant: Option<Arc<str>>,
+    extensions: Extensions,
 }
 
 impl Session {
@@ -97,6 +101,7 @@ impl Session {
         Ok(Session {
             native: native_http(&config),
             tenant: None,
+            extensions: Extensions::default(),
             transport,
             config,
             tabs: Arc::new(
@@ -116,8 +121,24 @@ impl Session {
             native: native_http(&self.config),
             force_refresh: Arc::new(AtomicBool::new(false)),
             tenant: Some(tenant_id.to_ascii_lowercase().into()),
+            extensions: Extensions::default(),
             ..self.clone()
         }
+    }
+
+    /// State kept for this session's account and tenant, created on first use.
+    /// Clones share it; a session for another tenant or browser has its own.
+    pub fn scoped<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
+        let mut extensions = self
+            .extensions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        extensions
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone()
+            .downcast::<T>()
+            .unwrap_or_else(|_| unreachable!("extension stored under its own type id"))
     }
 
     /// The tenant set with [`Session::in_tenant`]; `None` is the account's home tenant.

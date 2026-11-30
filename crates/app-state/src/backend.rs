@@ -124,9 +124,20 @@ pub fn classify_core_error(error: &teams_core::Error) -> ConnectionState {
     }
 }
 
-fn image_directory() -> Option<std::path::PathBuf> {
-    directories::ProjectDirs::from("", "", store::DATA_DIR_NAME)
-        .map(|directories| directories.data_local_dir().join(IMAGE_DIRECTORY))
+/// The one image file cache of the app, shared by every engine so one budget owns the folder.
+fn image_files() -> Option<Arc<store::ImageFileCache>> {
+    static FILES: std::sync::OnceLock<Option<Arc<store::ImageFileCache>>> =
+        std::sync::OnceLock::new();
+    FILES
+        .get_or_init(|| {
+            let directory = directories::ProjectDirs::from("", "", store::DATA_DIR_NAME)?
+                .data_local_dir()
+                .join(IMAGE_DIRECTORY);
+            store::ImageFileCache::open(&directory, IMAGE_CACHE_MAX_BYTES)
+                .ok()
+                .map(Arc::new)
+        })
+        .clone()
 }
 
 fn shorten(text: &str) -> String {
@@ -204,13 +215,10 @@ async fn supervise(
         SyncEngine::new(graph, store.clone())
             .with_folder_source(Arc::new(ChatsvcFolderSource::new(&session)))
     };
-    let engine = image_directory()
-        .and_then(|directory| {
-            build()
-                .with_image_dir(&directory, IMAGE_CACHE_MAX_BYTES)
-                .ok()
-        })
-        .unwrap_or_else(build);
+    let engine = match image_files() {
+        Some(files) => build().with_image_files(files),
+        None => build(),
+    };
     let engine = Arc::new(engine);
     let _ = events.send(BackendEvent::Engine(engine.clone()));
     let ring_events = events.clone();

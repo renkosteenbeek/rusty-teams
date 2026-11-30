@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::config::Platform;
@@ -52,6 +53,26 @@ fn listener_pid(platform: Platform, port: u16) -> Result<u32, BrowserError> {
         Platform::Wsl => parse_netstat_pid(&run("netstat.exe", &["-ano", "-p", "TCP"])?, port),
     };
     pid.ok_or_else(|| BrowserError::Cdp(format!("no process listens on port {port}")))
+}
+
+/// The PID in a Chromium profile's `SingletonLock` link (`host-PID`): the process holding the profile.
+pub(crate) fn singleton_pid(link_target: &str) -> Option<u32> {
+    link_target.rsplit('-').next()?.parse().ok()
+}
+
+/// Whether the browser listening on `port` holds another profile than `profile`.
+/// A profile without a lock, Firefox and Windows count as ours, as before.
+pub(crate) fn port_held_by_other_profile(platform: Platform, port: u16, profile: &Path) -> bool {
+    if matches!(platform, Platform::Windows | Platform::Wsl) {
+        return false;
+    }
+    let Some(owner) = std::fs::read_link(profile.join("SingletonLock"))
+        .ok()
+        .and_then(|target| target.to_str().and_then(singleton_pid))
+    else {
+        return false;
+    };
+    listener_pid(platform, port).is_ok_and(|listener| listener != owner)
 }
 
 /// Lowercased basename: macOS `ps -o comm=` may return a full path.
@@ -162,6 +183,16 @@ fn kill_pid(platform: Platform, pid: &str) -> Result<(), BrowserError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_pid_from_a_singleton_lock_target() {
+        assert_eq!(
+            super::singleton_pid("Renkos-MacBook-Pro-2.local-83225"),
+            Some(83225)
+        );
+        assert_eq!(super::singleton_pid("host-with-dashes-42"), Some(42));
+        assert_eq!(super::singleton_pid("no-pid-here"), None);
+    }
+
     use super::*;
 
     #[test]

@@ -17,6 +17,7 @@ use super::avatar::person_avatar;
 use super::switcher::clamp_highlight;
 use super::widgets::icon;
 use crate::app_state::AppState;
+use crate::backend::Engine;
 use crate::data::{self, Directory, Person};
 use crate::runtime;
 use crate::theme::{self, ElevatedSurface as _};
@@ -157,11 +158,12 @@ fn pick_detail(pick: &Pick) -> String {
     }
 }
 
-fn pick_from_user(user: graph::User) -> Option<Pick> {
+fn pick_from_user(user: graph::User, engine: Option<&Engine>) -> Option<Pick> {
     let mail = user.mail.or(user.user_principal_name);
     let name = user.display_name.or_else(|| mail.clone())?;
-    let organization =
-        teams_core::native::known_profile(&user.id).and_then(|profile| profile.tenant_name);
+    let organization = engine
+        .and_then(|engine| engine.known_profile(&user.id))
+        .and_then(|profile| profile.tenant_name);
     Some(Pick {
         user_id: user.id,
         name,
@@ -444,6 +446,7 @@ impl NewChatDraft {
             .into_iter()
             .nth(self.highlighted)
             .map(|pick| pick.user_id);
+        let engine = self.app.read(cx).engine.clone();
         match result {
             Ok((Ok(users), suggestions)) => {
                 self.search_failed = false;
@@ -452,7 +455,10 @@ impl NewChatDraft {
                         .iter()
                         .filter_map(pick_from_search_person)
                         .collect(),
-                    users.into_iter().filter_map(pick_from_user).collect(),
+                    users
+                        .into_iter()
+                        .filter_map(|user| pick_from_user(user, engine.as_deref()))
+                        .collect(),
                 );
             }
             Ok((Err(_), suggestions)) if !suggestions.is_empty() => {

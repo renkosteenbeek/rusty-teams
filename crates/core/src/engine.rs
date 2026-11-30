@@ -123,7 +123,7 @@ pub struct SyncEngine<R: Remote = Graph> {
     pub(crate) presence_subscribing: tokio::sync::Mutex<()>,
     pub(crate) avatars_in_flight: Mutex<HashSet<String>>,
     pub(crate) images_in_flight: Mutex<HashSet<String>>,
-    pub(crate) image_files: Option<ImageFileCache>,
+    pub(crate) image_files: Option<Arc<ImageFileCache>>,
     pub(crate) directory_cache: Mutex<DirectoryCache>,
     pub(crate) tag_cache: Mutex<TagCache>,
     preview_changed: AtomicBool,
@@ -187,6 +187,11 @@ impl<R: Remote> SyncEngine<R> {
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// What the directory lookups of this engine's account and tenant learned about a user.
+    pub fn known_profile(&self, user_id: &str) -> Option<chatsvc::UserProfile> {
+        self.remote.known_profile(user_id)
     }
 
     pub fn remote(&self) -> &R {

@@ -2699,9 +2699,9 @@ async fn a_sent_image_is_cached_under_the_server_url_without_a_download() {
     let directory = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     *fake.chats.lock().unwrap() = vec![chat(CHAT, Some("Planning"), 5, 5, ME, false)];
-    let engine = engine_with(&fake, small_pages())
-        .with_image_dir(directory.path(), 1024 * 1024)
-        .unwrap();
+    let engine = engine_with(&fake, small_pages()).with_image_files(Arc::new(
+        store::ImageFileCache::open(directory.path(), 1024 * 1024).unwrap(),
+    ));
     engine.refresh_sidebar().await.unwrap();
     let extras = MessageExtras {
         kept: Vec::new(),
@@ -4484,9 +4484,9 @@ async fn images_land_as_lru_files_and_are_served_by_path() {
     let directory = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
     *fake.chats.lock().unwrap() = vec![chat(CHAT, Some("Planning"), 5, 5, ME, false)];
-    let engine = engine_with(&fake, small_pages())
-        .with_image_dir(directory.path(), 1024 * 1024)
-        .unwrap();
+    let engine = engine_with(&fake, small_pages()).with_image_files(Arc::new(
+        store::ImageFileCache::open(directory.path(), 1024 * 1024).unwrap(),
+    ));
     engine.refresh_sidebar().await.unwrap();
     let image = teams_core::ImageRef {
         id: "h1".to_owned(),

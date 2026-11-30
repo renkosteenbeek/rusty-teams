@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use chatsvc::{ChatListing, UserProfile, UserProfiles};
 use chrono::{DateTime, Utc};
@@ -19,16 +19,20 @@ use crate::remote::{ChatsPage, RemotePage};
 const THREADS_IN_FLIGHT: usize = 6;
 const OLDER_PAGE_MARKER: &str = "chatsvc:older";
 
-/// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
-static PROFILES: LazyLock<Mutex<HashMap<String, Option<UserProfile>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static EXTERNAL: LazyLock<Mutex<HashMap<String, Option<String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static TENANTS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Thread members by chat, kept while the thread's roster version stays the same.
-static ROSTERS: LazyLock<Mutex<HashMap<String, (String, Vec<NativeMember>)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// What the lookups of one account and tenant learned, kept with its session.
+#[derive(Default)]
+struct NativeDirectory {
+    /// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
+    profiles: Mutex<HashMap<String, Option<UserProfile>>>,
+    external: Mutex<HashMap<String, Option<String>>>,
+    tenants: Mutex<HashMap<String, String>>,
+    /// Thread members by chat, kept while the thread's roster version stays the same.
+    rosters: Mutex<HashMap<String, (String, Vec<NativeMember>)>>,
+}
+
+fn directory(session: &Session) -> Arc<NativeDirectory> {
+    session.scoped::<NativeDirectory>()
+}
 
 /// Chats, members and messages read from the Teams chat service instead of Graph.
 pub struct NativeChats<'a> {
@@ -97,12 +101,17 @@ impl<'a> NativeChats<'a> {
         self.learn_profiles(&user_ids).await;
         for member in &mut members {
             if member.name.is_none() {
-                member.name = profile_name(&member.user_id);
+                member.name = known_profile(self.session, &member.user_id)
+                    .and_then(|profile| profile.display_name);
             }
         }
         let members = members
             .iter()
-            .map(|member| graph_member(member, profile_email(&member.user_id).as_deref()))
+            .map(|member| {
+                let email =
+                    known_profile(self.session, &member.user_id).and_then(|profile| profile.email);
+                graph_member(member, email.as_deref())
+            })
             .collect();
         graph_chat_from_aggregator(&chat, members)
             .ok_or_else(|| Error::Unsupported("a chat the chat service aggregator cannot describe"))
@@ -206,22 +215,25 @@ impl<'a> NativeChats<'a> {
                 })
                 .collect();
         }
-        if let Some((known, members)) = ROSTERS.lock().unwrap().get(chat_id)
+        let directory = directory(self.session);
+        if let Some((known, members)) = directory.rosters.lock().unwrap().get(chat_id)
             && *known == version
         {
             return members.clone();
         }
         match listing.thread(chat_id).await {
             Ok(thread) => {
-                remember_tenants(&thread);
+                remember_tenants(&directory, &thread);
                 let members = thread_members(&thread);
-                ROSTERS
+                directory
+                    .rosters
                     .lock()
                     .unwrap()
                     .insert(chat_id.to_owned(), (version, members.clone()));
                 members
             }
-            Err(_) => ROSTERS
+            Err(_) => directory
+                .rosters
                 .lock()
                 .unwrap()
                 .get(chat_id)
@@ -231,8 +243,9 @@ impl<'a> NativeChats<'a> {
     }
 
     async fn learn_profiles(&self, user_ids: &[String]) {
+        let directory = directory(self.session);
         let unknown: Vec<String> = {
-            let known = PROFILES.lock().unwrap();
+            let known = directory.profiles.lock().unwrap();
             let mut unknown: Vec<String> = user_ids
                 .iter()
                 .filter(|user_id| !known.contains_key(*user_id))
@@ -257,13 +270,13 @@ impl<'a> NativeChats<'a> {
         if !missing.is_empty()
             && let Ok(federated) = lookup.fetch_federated(&missing).await
         {
-            let mut external = EXTERNAL.lock().unwrap();
+            let mut external = directory.external.lock().unwrap();
             for profile in &federated {
                 external.insert(profile.user_id.clone(), profile.tenant_name.clone());
             }
             profiles.extend(federated);
         }
-        let mut known = PROFILES.lock().unwrap();
+        let mut known = directory.profiles.lock().unwrap();
         for user_id in unknown {
             known.insert(user_id, None);
         }
@@ -274,7 +287,8 @@ impl<'a> NativeChats<'a> {
 
     /// `drop_unknown` leaves out ids the directory does not know, which in a 1:1 is a bot.
     fn named(&self, members: Vec<NativeMember>, drop_unknown: bool) -> Vec<Value> {
-        let known = PROFILES.lock().unwrap();
+        let directory = directory(self.session);
+        let known = directory.profiles.lock().unwrap();
         members
             .into_iter()
             .filter(|member| !drop_unknown || !matches!(known.get(&member.user_id), Some(None)))
@@ -297,9 +311,10 @@ impl<'a> NativeChats<'a> {
 }
 
 /// Directory people for profiles found outside the own organization, remembered as external.
-pub fn remember_external(profiles: Vec<UserProfile>) -> Vec<graph::User> {
-    let mut external = EXTERNAL.lock().unwrap();
-    let mut known = PROFILES.lock().unwrap();
+pub fn remember_external(session: &Session, profiles: Vec<UserProfile>) -> Vec<graph::User> {
+    let directory = directory(session);
+    let mut external = directory.external.lock().unwrap();
+    let mut known = directory.profiles.lock().unwrap();
     profiles
         .into_iter()
         .map(|profile| {
@@ -337,8 +352,8 @@ pub fn is_email_address(query: &str) -> bool {
     })
 }
 
-fn remember_tenants(thread: &Value) {
-    let mut tenants = TENANTS.lock().unwrap();
+fn remember_tenants(directory: &NativeDirectory, thread: &Value) {
+    let mut tenants = directory.tenants.lock().unwrap();
     for member in thread["members"].as_array().into_iter().flatten() {
         if let (Some(user_id), Some(tenant)) = (
             member["id"]
@@ -355,10 +370,20 @@ fn remember_tenants(thread: &Value) {
 
 /// People of other organizations the lookups met, with their organization's name when known.
 /// A chat member whose tenant is not `home_tenant` counts too.
-pub fn external_people(home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
-    let mut people: HashMap<String, Option<String>> = EXTERNAL.lock().unwrap().clone();
+pub fn external_people(
+    session: &Session,
+    home_tenant: Option<&str>,
+) -> Vec<(String, Option<String>)> {
+    people_outside(&directory(session), home_tenant)
+}
+
+fn people_outside(
+    directory: &NativeDirectory,
+    home_tenant: Option<&str>,
+) -> Vec<(String, Option<String>)> {
+    let mut people: HashMap<String, Option<String>> = directory.external.lock().unwrap().clone();
     if let Some(home_tenant) = home_tenant {
-        for (user_id, tenant) in TENANTS.lock().unwrap().iter() {
+        for (user_id, tenant) in directory.tenants.lock().unwrap().iter() {
             if tenant != home_tenant {
                 people.entry(user_id.clone()).or_default();
             }
@@ -368,27 +393,29 @@ pub fn external_people(home_tenant: Option<&str>) -> Vec<(String, Option<String>
 }
 
 /// What the directory lookups learned about a user, for callers outside the chat path.
-pub fn known_profile(user_id: &str) -> Option<UserProfile> {
-    PROFILES.lock().unwrap().get(user_id).cloned().flatten()
-}
-
-fn profile_name(user_id: &str) -> Option<String> {
-    known_profile(user_id).and_then(|profile| profile.display_name)
-}
-
-fn profile_email(user_id: &str) -> Option<String> {
-    known_profile(user_id).and_then(|profile| profile.email)
+pub fn known_profile(session: &Session, user_id: &str) -> Option<UserProfile> {
+    directory(session)
+        .profiles
+        .lock()
+        .unwrap()
+        .get(user_id)
+        .cloned()
+        .flatten()
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_chat_member_of_another_tenant_is_external() {
-        super::remember_tenants(&serde_json::json!({"members": [
-            {"id": "8:orgid:tenant-test-home", "tenantId": "home"},
-            {"id": "8:orgid:tenant-test-guest", "tenantId": "other"},
-        ]}));
-        let people = super::external_people(Some("home"));
+        let directory = super::NativeDirectory::default();
+        super::remember_tenants(
+            &directory,
+            &serde_json::json!({"members": [
+                {"id": "8:orgid:tenant-test-home", "tenantId": "home"},
+                {"id": "8:orgid:tenant-test-guest", "tenantId": "other"},
+            ]}),
+        );
+        let people = super::people_outside(&directory, Some("home"));
         assert!(
             people
                 .iter()

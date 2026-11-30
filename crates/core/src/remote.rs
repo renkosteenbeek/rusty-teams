@@ -190,6 +190,16 @@ pub trait Remote {
     ) -> Result<Chat>;
     async fn search_people(&self, query: &str) -> Result<Vec<User>>;
 
+    /// What the directory lookups of this account and tenant learned about a user.
+    fn known_profile(&self, _user_id: &str) -> Option<chatsvc::UserProfile> {
+        None
+    }
+
+    /// People of other organizations the lookups met, see [`crate::native::external_people`].
+    fn external_people(&self, _home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
+        Vec::new()
+    }
+
     async fn team_tags(&self, _team_id: &str) -> Result<Vec<Tag>> {
         Err(Error::Unsupported("team tags"))
     }
@@ -674,6 +684,14 @@ impl Remote for Graph {
         Ok(Graph::me(self).await?)
     }
 
+    fn known_profile(&self, user_id: &str) -> Option<chatsvc::UserProfile> {
+        crate::native::known_profile(self.session(), user_id)
+    }
+
+    fn external_people(&self, home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
+        crate::native::external_people(self.session(), home_tenant)
+    }
+
     async fn chats_page(&self, top: usize) -> Result<ChatsPage> {
         NativeChats::new(self.session()).first_page(top).await
     }
@@ -1082,7 +1100,7 @@ impl Remote for Graph {
                 .await
             {
                 Ok(external) => {
-                    let found = crate::native::remember_external(external);
+                    let found = crate::native::remember_external(self.session(), external);
                     if let Some(error) = directory_error {
                         let matched: Vec<User> = found
                             .into_iter()

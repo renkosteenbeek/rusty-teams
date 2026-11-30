@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::Utc;
 use graph::HostedImage;
@@ -23,10 +24,11 @@ pub struct StoredImage {
 }
 
 impl<R: Remote> SyncEngine<R> {
-    /// Keeps downloaded images as files in `directory` (least recently used evicted above `max_total_bytes`) instead of the database.
-    pub fn with_image_dir(mut self, directory: &Path, max_total_bytes: u64) -> Result<Self> {
-        self.image_files = Some(ImageFileCache::open(directory, max_total_bytes)?);
-        Ok(self)
+    /// Keeps downloaded images as files in `files` instead of the database.
+    /// Several engines share one cache, so a single budget and index own the folder.
+    pub fn with_image_files(mut self, files: Arc<ImageFileCache>) -> Self {
+        self.image_files = Some(files);
+        self
     }
 
     /// Cached file of the image, `None` when not downloaded yet or no image directory is set.
