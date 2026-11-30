@@ -2155,3 +2155,14 @@ regional:
     us:
       en: United States
       de: Vereinigte Staaten
+composer:
+  spelling:
+    no_guesses:
+      en: No Guesses Found
+      de: Keine Vorschläge gefunden
+    ignore:
+      en: Ignore Spelling
+      de: Schreibweise ignorieren
+    learn:
+      en: Learn Spelling
+      de: Schreibweise lernen

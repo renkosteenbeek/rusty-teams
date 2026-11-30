@@ -139,6 +139,9 @@ pub struct Input {
     /// If set, this overrides the built-in context menu.
     context_menu_builder: Option<Rc<dyn Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu>>,
 
+    /// Items placed above the built-in context menu, followed by a separator when not empty.
+    context_menu_prefix: Option<Rc<dyn Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu>>,
+
     /// An optional paste handler. If set, it is invoked with the clipboard item
     /// before the default text insertion. Return `true` if handled.
     paste_handler: Option<Rc<dyn Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool>>,
@@ -246,6 +249,7 @@ impl Input {
             accessibility_id: None,
             aria_label: None,
             context_menu_builder: None,
+            context_menu_prefix: None,
             paste_handler: None,
             line_box_height: None,
             token_renderer: None,
@@ -383,6 +387,19 @@ impl Input {
         f: impl Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu + 'static,
     ) -> Self {
         self.context_menu_builder = Some(Rc::new(f));
+        self
+    }
+
+    /// Adds items above the built-in context menu.
+    ///
+    /// The closure receives an empty menu and returns the items to show first.
+    /// When it returns items, a separator follows them. A custom menu set with
+    /// [`Input::context_menu`] replaces the built-in one and ignores these items.
+    pub fn context_menu_prefix(
+        mut self,
+        f: impl Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu + 'static,
+    ) -> Self {
+        self.context_menu_prefix = Some(Rc::new(f));
         self
     }
 
@@ -622,6 +639,7 @@ impl RenderOnce for Input {
         state.set_readonly(self.readonly, cx);
         state.set_text_align(text_align, cx);
         let custom = self.context_menu_builder.clone();
+        let prefix = self.context_menu_prefix.clone();
         state.on_context_menu(
             Rc::new(move |_, capabilities, position, window, cx| {
                 let menu = if let Some(custom) = custom.as_ref() {
@@ -631,7 +649,13 @@ impl RenderOnce for Input {
                     // A read-only input can still navigate the code, it only
                     // rejects the items that would change the text.
                     let editable = enabled && !capabilities.is_readonly();
-                    let mut menu = NativeMenu::new();
+                    let mut menu = match prefix.as_ref() {
+                        Some(prefix) => prefix(NativeMenu::new(), window, cx),
+                        None => NativeMenu::new(),
+                    };
+                    if !menu.is_empty() {
+                        menu = menu.separator();
+                    }
                     if capabilities.is_code_editor() {
                         menu = menu
                             .menu_with_disabled(

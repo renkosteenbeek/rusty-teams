@@ -2159,7 +2159,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         if let Some(handler) = self.context_menu_handler.clone() {
             let capabilities = self.context_menu_capabilities();
-            cx.defer_in(window, move |_, window, cx| {
+            window.defer(cx, move |window, cx| {
                 handler(NativeMenu::new(), capabilities, position, window, cx);
             });
         }

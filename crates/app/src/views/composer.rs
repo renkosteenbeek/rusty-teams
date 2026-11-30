@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::views::title_bar::TITLE_BAR_HEIGHT;
 use chrono::{DateTime, Utc};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -48,6 +49,7 @@ pub use post::{
 mod rule;
 mod schedule;
 mod slash;
+mod spelling;
 mod table;
 
 use super::actions::{
@@ -83,6 +85,7 @@ use code_language::is_code_header_token;
 use format_menus::{FormatPopup, paragraph_label};
 use rule::{is_rule_token, render_rule_token};
 use slash::SlashPopup;
+use spelling::{IgnoreSpelling, LearnSpelling, ReplaceMisspelling, Spelling};
 use table::{TableKey, TableLineMenu, TableMenu, TablePicker, TableViews, is_table_token};
 
 const MIN_ROWS: usize = 1;
@@ -242,6 +245,7 @@ pub struct Composer {
     typing: OutgoingTyping,
     draft: Draft,
     decorations: DraftDecorations,
+    spelling: Spelling,
     pending_style: Option<TypingStyle>,
     history: Vec<HistoryStep>,
     history_index: usize,
@@ -478,6 +482,7 @@ impl Composer {
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         let observer = cx.observe_in(&input, window, |this, _, window, cx| {
             this.redirect_caret_from_table(window, cx);
+            this.refresh_spelling(cx);
             cx.notify();
         });
         let image_observer = cx.observe(&app, |this, _, cx| {
@@ -493,6 +498,9 @@ impl Composer {
                 state.create_range_decorations_collection(Vec::new(), cx),
             )
         });
+        let spelling = Spelling::new(input.update(cx, |state, cx| {
+            state.create_decorations_collection(Vec::new(), cx)
+        }));
         let recent_emoji = emoji::Recent::load(&app.read(cx).store);
         Composer {
             app,
@@ -516,6 +524,7 @@ impl Composer {
             typing: OutgoingTyping::default(),
             draft: Draft::default(),
             decorations,
+            spelling,
             pending_style: None,
             history: vec![HistoryStep {
                 draft: Draft::default(),
@@ -939,6 +948,56 @@ impl Composer {
             state.set_line_labels(style.labels, theme::text_faint(), cx);
             state.set_hanging_indents(style.markers, cx);
         });
+        self.refresh_spelling(cx);
+    }
+
+    fn refresh_spelling(&mut self, cx: &mut Context<Self>) {
+        let state = self.input.read(cx);
+        let text = state.value().to_string();
+        let selection = state.selected_range();
+        let typing_at = selection.is_empty().then_some(selection.start);
+        let skipped =
+            spelling::skipped_ranges(&self.draft, state.tokens().iter().map(|span| span.range()));
+        self.spelling.refresh(&text, &skipped, typing_at, cx);
+    }
+
+    fn spelling_menu(&self, menu: NativeMenu, cx: &App) -> NativeMenu {
+        let state = self.input.read(cx);
+        match self.spelling.misspelling_at(state.selected_range().start) {
+            Some(range) => spelling::menu(menu, &state.value(), range),
+            None => menu,
+        }
+    }
+
+    fn replace_misspelling(
+        &mut self,
+        action: &ReplaceMisspelling,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unchanged =
+            self.input.read(cx).value().get(action.range.clone()) == Some(action.word.as_str());
+        if unchanged {
+            self.replace_text(
+                action.range.clone(),
+                &action.replacement,
+                action.range.end,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn ignore_spelling(&mut self, action: &IgnoreSpelling, _: &mut Window, cx: &mut Context<Self>) {
+        app_base::spell_check::ignore(&action.word);
+        self.spelling.forget();
+        self.refresh_spelling(cx);
+    }
+
+    fn learn_spelling(&mut self, action: &LearnSpelling, _: &mut Window, cx: &mut Context<Self>) {
+        app_base::spell_check::learn(&action.word);
+        self.spelling.forget();
+        self.refresh_spelling(cx);
     }
 
     fn load_draft(
@@ -971,6 +1030,7 @@ impl Composer {
         self.history.clear();
         self.history_index = 0;
         self.record(StepKind::Other, cx);
+        self.spelling.forget();
         self.refresh_style(cx);
     }
 
@@ -3148,8 +3208,13 @@ impl Render for Composer {
         let post_header = self.render_post_header(cx);
         let composer = cx.weak_entity();
         let tokens_composer = composer.clone();
+        let spelling_composer = composer.clone();
         let input = Textarea::new(&self.input)
             .line_box_height(px(COMPOSER_BUTTON_SIZE))
+            .context_menu_prefix(move |menu, _, cx| match spelling_composer.upgrade() {
+                Some(composer) => composer.read(cx).spelling_menu(menu, cx),
+                None => menu,
+            })
             .appearance(false)
             .bordered(false)
             .on_paste(move |item, window, cx| {
@@ -3261,6 +3326,9 @@ impl Render for Composer {
             .pt(px(top))
             .pb(px(bottom))
             .key_context(COMPOSER_KEY_CONTEXT)
+            .on_action(cx.listener(Self::replace_misspelling))
+            .on_action(cx.listener(Self::ignore_spelling))
+            .on_action(cx.listener(Self::learn_spelling))
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
                 if this.link_editor.is_none() && !this.cell_has_focus(window, cx) {
                     this.toggle_mark(MarkKind::Bold, cx);
