@@ -55,30 +55,37 @@ impl SectionChanges {
 }
 
 impl AppState {
-    pub fn create_section(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub fn create_section(&mut self, key: &ScopeKey, name: &str, cx: &mut Context<Self>) {
         let change = FolderChange::Create {
             name: name.to_owned(),
         };
-        self.change_sections(change, "New section", cx);
+        self.change_sections(key, change, "New section", cx);
     }
 
-    pub fn rename_section(&mut self, folder_id: &str, name: &str, cx: &mut Context<Self>) {
+    pub fn rename_section(
+        &mut self,
+        key: &ScopeKey,
+        folder_id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
         let change = FolderChange::Rename {
             folder_id: folder_id.to_owned(),
             name: name.to_owned(),
         };
-        self.change_sections(change, "Rename section", cx);
+        self.change_sections(key, change, "Rename section", cx);
     }
 
-    pub fn delete_section(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+    pub fn delete_section(&mut self, key: &ScopeKey, folder_id: &str, cx: &mut Context<Self>) {
         let change = FolderChange::Delete {
             folder_id: folder_id.to_owned(),
         };
-        self.change_sections(change, "Delete section", cx);
+        self.change_sections(key, change, "Delete section", cx);
     }
 
     pub fn move_section(
         &mut self,
+        key: &ScopeKey,
         folder_id: &str,
         target_folder_id: &str,
         cx: &mut Context<Self>,
@@ -87,11 +94,12 @@ impl AppState {
             folder_id: folder_id.to_owned(),
             target_folder_id: target_folder_id.to_owned(),
         };
-        self.change_sections(change, "Move section", cx);
+        self.change_sections(key, change, "Move section", cx);
     }
 
     fn change_sections(
         &mut self,
+        key: &ScopeKey,
         change: FolderChange,
         label: &'static str,
         cx: &mut Context<Self>,
@@ -100,9 +108,10 @@ impl AppState {
             self.raise_notice(READ_ONLY_SECTIONS.to_owned(), None, cx);
             return;
         }
-        let key = self.shown.clone();
         let demo = self.mode.demo;
-        let scope = self.shown_mut();
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
         if scope.engine.is_none() {
             if demo {
                 let demo_id = uuid::Uuid::new_v4().to_string();
@@ -118,7 +127,7 @@ impl AppState {
             .apply_folder_change(&queued.change, &queued.created_id);
         self.notify_sections(cx);
         if starts_now {
-            self.run_next_section_change(&key, cx);
+            self.run_next_section_change(key, cx);
         }
     }
 

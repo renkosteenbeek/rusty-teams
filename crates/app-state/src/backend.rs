@@ -19,7 +19,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::browser_sign_in::BrowserSignInState;
 use crate::call::{CallLauncher, fetch_window};
 use crate::presence_link::{self, LinkSignal, PresenceLink};
-use crate::scope::{AccountId, ScopeKey};
+use crate::scope::{AccountId, ScopeKey, View};
 use crate::store_set::StoreSet;
 
 pub type Engine = SyncEngine<Graph>;
@@ -208,8 +208,9 @@ fn link_signal_for(kind: StatusKind) -> Option<LinkSignal> {
 }
 
 /// The home org always reports presence; a guest org only while the window shows it, like Teams.
-pub fn reports_presence(key: &ScopeKey, shown: &ScopeKey) -> bool {
-    key.is_home() || key == shown
+/// The All accounts view shows every org.
+pub fn reports_presence(key: &ScopeKey, view: &View) -> bool {
+    key.is_home() || view.shows(key)
 }
 
 /// How far the first sidebar refresh of a scope got; it only moves forward.
@@ -292,8 +293,8 @@ pub struct AccountStart {
     pub transport: Arc<dyn Transport>,
     pub ringable: bool,
     pub activity: watch::Receiver<bool>,
-    /// The scope the window shows; a guest org reports presence only while it is shown.
-    pub shown: watch::Receiver<ScopeKey>,
+    /// What the window shows; a guest org reports presence only while it is shown.
+    pub view: watch::Receiver<View>,
 }
 
 /// Connects the account's home session once and runs a scope for every org of the account.
@@ -341,7 +342,7 @@ async fn run_account(start: AccountStart, events: EventSender, tasks: AccountTas
         home,
         stores: start.stores,
         activity: start.activity,
-        shown: start.shown,
+        view: start.view,
         events,
         tasks,
     };
@@ -390,7 +391,7 @@ struct ScopeStarter {
     home: Session,
     stores: Arc<StoreSet>,
     activity: watch::Receiver<bool>,
-    shown: watch::Receiver<ScopeKey>,
+    view: watch::Receiver<View>,
     events: EventSender,
     tasks: AccountTasks,
 }
@@ -431,11 +432,8 @@ impl ScopeStarter {
             resend.clone(),
         )));
         self.tasks.keep_presence(presence.clone());
-        self.tasks.spawn(presence_gate_loop(
-            presence.clone(),
-            key,
-            self.shown.clone(),
-        ));
+        self.tasks
+            .spawn(presence_gate_loop(presence.clone(), key, self.view.clone()));
         let live_retry = Arc::new(Notify::new());
         let _ = events.send(ScopeEvent::LiveRetry(live_retry.clone()));
         self.tasks.spawn(realtime_loop(
@@ -542,14 +540,14 @@ fn link_signal(gate: &Mutex<PresenceGate>, signal: LinkSignal) {
 async fn presence_gate_loop(
     gate: Arc<Mutex<PresenceGate>>,
     key: ScopeKey,
-    mut shown: watch::Receiver<ScopeKey>,
+    mut view: watch::Receiver<View>,
 ) {
     loop {
-        let running = reports_presence(&key, &shown.borrow_and_update());
+        let running = reports_presence(&key, &view.borrow_and_update());
         gate.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_running(running);
-        if shown.changed().await.is_err() {
+        if view.changed().await.is_err() {
             return;
         }
     }
@@ -615,14 +613,14 @@ async fn org_list(
         {
             return;
         }
-        let shown = scopes.shown.borrow().clone();
+        let view = scopes.view.borrow().clone();
         let mut guests: Vec<ScopeKey> = orgs
             .iter()
             .filter(|org| org.guest)
             .filter_map(|org| org.scope_key(account))
             .filter(|key| !started.contains(key))
             .collect();
-        guests.sort_by_key(|key| *key != shown);
+        guests.sort_by_key(|key| !view.shows(key));
         for key in guests {
             started.insert(key.clone());
             let Some(mut first) = scopes.start_scope(key) else {
@@ -1134,10 +1132,11 @@ mod tests {
         let home = ScopeKey::home(AccountId::PRIMARY);
         let guest = ScopeKey::guest(AccountId::PRIMARY, "ab-12");
         let other = ScopeKey::guest(AccountId::PRIMARY, "cd-34");
-        assert!(reports_presence(&home, &guest));
-        assert!(reports_presence(&guest, &guest));
-        assert!(!reports_presence(&guest, &home));
-        assert!(!reports_presence(&guest, &other));
+        assert!(reports_presence(&home, &View::Scope(guest.clone())));
+        assert!(reports_presence(&guest, &View::Scope(guest.clone())));
+        assert!(!reports_presence(&guest, &View::Scope(home.clone())));
+        assert!(!reports_presence(&guest, &View::Scope(other.clone())));
+        assert!(reports_presence(&guest, &View::All));
     }
 
     #[test]

@@ -1232,6 +1232,20 @@ impl ConversationView {
     }
 
     fn enter_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope_key = self.app.read(cx).shown.clone();
+        let moved = self
+            .draft
+            .update(cx, |draft, cx| draft.set_scope(&scope_key, window, cx));
+        if moved && self.draft_active {
+            self.draft_created = None;
+            self.draft_error = None;
+            self.clear_pending();
+            self.composer.update(cx, |composer, cx| {
+                composer.set_conversation(&scope_key, "", window, cx)
+            });
+            self.on_draft_changed(window, cx);
+            self.rebuild(true, cx);
+        }
         if !self.draft_active {
             self.stop_typing(cx);
             self.draft_active = true;

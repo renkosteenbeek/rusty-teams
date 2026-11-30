@@ -48,13 +48,11 @@ impl AppState {
 
     pub fn rebuild_calls_list(&mut self, cx: &mut Context<Self>) {
         let now = Utc::now();
+        let key = self.calls_scope();
         let AppState {
-            scopes,
-            shown,
-            calls_list,
-            ..
+            scopes, calls_list, ..
         } = self;
-        if let Some(scope) = scopes.iter().find(|scope| scope.key == *shown) {
+        if let Some(scope) = scopes.iter().find(|scope| scope.key == key) {
             calls_list.rebuild(
                 &scope.call_history,
                 &scope.sidebar.chats,

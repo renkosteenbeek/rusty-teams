@@ -10,7 +10,7 @@ use tokio::sync::{oneshot, watch};
 use crate::app_state::{AppEvent, AppState};
 use crate::backend::{AccountStart, AccountTasks, EventSender, start_account};
 use crate::org_actions::OrgRow;
-use crate::scope::{AccountId, ScopeKey};
+use crate::scope::{AccountId, ScopeKey, View};
 use crate::store_set::StoreSet;
 
 /// The sign-in browsers of the accounts, each with its own profile and port.
@@ -28,7 +28,7 @@ pub struct Backends {
     stores: Arc<StoreSet>,
     settings: Arc<Store>,
     activity: watch::Receiver<bool>,
-    shown: watch::Receiver<ScopeKey>,
+    view: watch::Receiver<View>,
     ringable: bool,
     /// `None` where one account runs alone: on Windows and with an explicit DevTools endpoint.
     browsers: Option<Arc<dyn AccountBrowsers>>,
@@ -43,7 +43,7 @@ impl Backends {
         stores: Arc<StoreSet>,
         settings: Arc<Store>,
         activity: watch::Receiver<bool>,
-        shown: watch::Receiver<ScopeKey>,
+        view: watch::Receiver<View>,
         ringable: bool,
         browsers: Option<Arc<dyn AccountBrowsers>>,
     ) -> Backends {
@@ -52,7 +52,7 @@ impl Backends {
             stores,
             settings,
             activity,
-            shown,
+            view,
             ringable,
             browsers,
             running: HashMap::new(),
@@ -71,7 +71,7 @@ impl Backends {
                 transport,
                 ringable: self.ringable,
                 activity: self.activity.clone(),
-                shown: self.shown.clone(),
+                view: self.view.clone(),
             },
             self.events.clone(),
         );
@@ -192,7 +192,16 @@ impl AppState {
         let Some(account) = self.accounts.get(id).cloned() else {
             return;
         };
-        if self.shown.account == id {
+        if self.view.is_all() {
+            if self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.scope.account == id)
+            {
+                self.selection = None;
+                cx.emit(AppEvent::Selection);
+            }
+        } else if self.shown.account == id {
             self.show_scope(&ScopeKey::home(AccountId::PRIMARY), cx);
         }
         self.accounts.remove(id);
@@ -201,6 +210,7 @@ impl AppState {
             backends.remove(&account);
         }
         self.scopes.retain(|scope| scope.key.account != id);
+        self.follow_selection(cx);
         if let Err(error) = self.stores.remove_account(id) {
             crate::diagnostics::record(format!(
                 "accounts: data of an account not removed: {error}"
@@ -363,14 +373,14 @@ mod tests {
         let settings = Arc::new(Store::open_in_memory().unwrap());
         let (events, _) = mpsc::unbounded_channel();
         let (_, activity) = watch::channel(true);
-        let (shown_to_backend, shown) = watch::channel(primary());
+        let (view_to_backend, view) = watch::channel(View::Scope(primary()));
         let browsers: Arc<dyn AccountBrowsers> = browsers;
         let mut backends = Backends::new(
             events,
             stores.clone(),
             settings.clone(),
             activity,
-            shown,
+            view,
             false,
             Some(browsers),
         );
@@ -386,7 +396,7 @@ mod tests {
                 );
                 state.stores = stores;
                 state.accounts_file = Some(accounts_file);
-                state.shown_to_backend = Some(shown_to_backend);
+                state.view_to_backend = Some(view_to_backend);
                 state.backends = Some(backends);
                 state
             })

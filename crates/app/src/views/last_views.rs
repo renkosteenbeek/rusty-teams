@@ -1,6 +1,5 @@
 use super::sidebar::SidebarTab;
 use crate::app_state::Selection;
-use crate::scope::ScopeKey;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LastViews {
@@ -17,25 +16,19 @@ impl LastViews {
         }
     }
 
-    /// `first_chat_id` and `first_channel_id` are the top rows of the list `scope` shows.
+    /// `first_chat` and `first_channel` are the top rows of the lists the window shows.
     pub fn restore(
         &self,
         tab: SidebarTab,
         current: Option<&Selection>,
-        scope: &ScopeKey,
-        first_chat_id: Option<&str>,
-        first_channel_id: Option<&str>,
+        first_chat: Option<Selection>,
+        first_channel: Option<Selection>,
     ) -> Option<Selection> {
         match (tab, current) {
             (SidebarTab::Chats, Some(current)) if current.is_chat() => None,
             (SidebarTab::Channels, Some(current)) if current.is_channel() => None,
-            (SidebarTab::Chats, _) => self
-                .chat
-                .clone()
-                .or_else(|| first_chat_id.map(|chat_id| Selection::chat(scope.clone(), chat_id))),
-            (SidebarTab::Channels, _) => self.channel.clone().or_else(|| {
-                first_channel_id.map(|channel_id| Selection::channel(scope.clone(), channel_id))
-            }),
+            (SidebarTab::Chats, _) => self.chat.clone().or(first_chat),
+            (SidebarTab::Channels, _) => self.channel.clone().or(first_channel),
             _ => None,
         }
     }
@@ -44,7 +37,7 @@ impl LastViews {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scope::AccountId;
+    use crate::scope::{AccountId, ScopeKey};
 
     fn home() -> ScopeKey {
         ScopeKey::home(AccountId::PRIMARY)
@@ -61,8 +54,7 @@ mod tests {
             last.restore(
                 SidebarTab::Chats,
                 Some(&channel),
-                &home(),
-                Some("19:first"),
+                Some(Selection::chat(home(), "19:first")),
                 None
             ),
             Some(chat.clone())
@@ -71,18 +63,17 @@ mod tests {
             last.restore(
                 SidebarTab::Channels,
                 Some(&chat),
-                &home(),
                 None,
-                Some("19:general")
+                Some(Selection::channel(home(), "19:general"))
             ),
             Some(channel.clone())
         );
         assert_eq!(
-            last.restore(SidebarTab::Chats, Some(&chat), &home(), None, None),
+            last.restore(SidebarTab::Chats, Some(&chat), None, None),
             None
         );
         assert_eq!(
-            last.restore(SidebarTab::Calendar, Some(&channel), &home(), None, None),
+            last.restore(SidebarTab::Calendar, Some(&channel), None, None),
             None
         );
     }
@@ -95,8 +86,7 @@ mod tests {
             last.restore(
                 SidebarTab::Chats,
                 Some(&channel),
-                &home(),
-                Some("19:first"),
+                Some(Selection::chat(home(), "19:first")),
                 None
             ),
             Some(Selection::chat(home(), "19:first"))
@@ -106,14 +96,13 @@ mod tests {
             last.restore(
                 SidebarTab::Channels,
                 Some(&chat),
-                &home(),
                 None,
-                Some("19:general")
+                Some(Selection::channel(home(), "19:general"))
             ),
             Some(Selection::channel(home(), "19:general"))
         );
         assert_eq!(
-            last.restore(SidebarTab::Channels, Some(&chat), &home(), None, None),
+            last.restore(SidebarTab::Channels, Some(&chat), None, None),
             None
         );
     }
@@ -124,7 +113,12 @@ mod tests {
         let guest = ScopeKey::guest(AccountId::PRIMARY, "tenant");
         let chat = Selection::chat(guest.clone(), "19:chat");
         last.remember(&chat);
-        let restored = last.restore(SidebarTab::Chats, None, &home(), Some("19:first"), None);
+        let restored = last.restore(
+            SidebarTab::Chats,
+            None,
+            Some(Selection::chat(home(), "19:first")),
+            None,
+        );
         assert_eq!(restored.map(|selection| selection.scope), Some(guest));
     }
 }

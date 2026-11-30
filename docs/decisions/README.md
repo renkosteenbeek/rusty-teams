@@ -43,5 +43,6 @@ Statuses: `proposed`, `accepted`, `superseded`.
 | [0025](0025-app-settings-in-their-own-store.md) | App settings in their own store |
 | [0026](0026-every-org-live-switch-in-place.md) | Every org runs live, the window switches in place |
 | [0027](0027-several-accounts-side-by-side.md) | Several accounts side by side, one browser profile and port each |
+| [0028](0028-all-accounts-view.md) | An All accounts view beside the per-org view |
 
 Records `0001` to `0021` are the decisions already shipped. `0024` is proposed. `0001` follows Daniel's call-window note in `GUARDRAILS.md`.

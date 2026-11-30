@@ -18,6 +18,7 @@ use store::Sidebar;
 use crate::app_state::{AppState, QuickView, target_for, target_title};
 use crate::format;
 use crate::local_previews::LocalPreview;
+use crate::scope::ScopeKey;
 use crate::theme;
 
 const QUICK_VIEW_SCROLL_DIVIDER: &str = "shell/islands/main/quick-view-divider-scroll";
@@ -31,6 +32,7 @@ const UNKNOWN_AUTHOR: &str = "Unknown";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickRow {
+    pub scope: ScopeKey,
     pub conversation_id: String,
     pub message_id: Option<String>,
     pub author_id: Option<String>,
@@ -39,10 +41,19 @@ pub struct QuickRow {
     pub time: String,
     pub preview: String,
     pub saved: Option<SavedMessage>,
+    pub at: Option<DateTime<Utc>>,
 }
 
 fn place_of(sidebar: &Sidebar, conversation_id: &str) -> Option<String> {
     target_for(sidebar, conversation_id).map(|target| target_title(sidebar, &target))
+}
+
+fn with_org(place: &str, org: &str) -> String {
+    if place.is_empty() {
+        org.to_owned()
+    } else {
+        format!("{place} · {org}")
+    }
 }
 
 fn time_label(time: DateTime<Utc>, today: NaiveDate, offset: Zone) -> String {
@@ -65,6 +76,7 @@ pub fn mention_rows(
         .map(|entry| {
             let actor = entry.actors.first();
             QuickRow {
+                scope: entry.scope.clone(),
                 conversation_id: entry.conversation_id.clone(),
                 message_id: Some(entry.message_id.clone()).filter(|id| !id.is_empty()),
                 author_id: actor.and_then(|actor| actor.user_id.clone()),
@@ -77,12 +89,17 @@ pub fn mention_rows(
                 time: time_label(entry.updated_at, today, offset),
                 preview: entry.preview.clone(),
                 saved: None,
+                at: Some(entry.updated_at),
             }
         })
         .collect()
 }
 
-pub fn draft_rows(previews: &HashMap<String, LocalPreview>, sidebar: &Sidebar) -> Vec<QuickRow> {
+pub fn draft_rows(
+    scope: &ScopeKey,
+    previews: &HashMap<String, LocalPreview>,
+    sidebar: &Sidebar,
+) -> Vec<QuickRow> {
     let mut rows: Vec<QuickRow> = previews
         .iter()
         .filter_map(|(conversation_id, preview)| {
@@ -91,6 +108,7 @@ pub fn draft_rows(previews: &HashMap<String, LocalPreview>, sidebar: &Sidebar) -
             };
             let place = place_of(sidebar, conversation_id)?;
             Some(QuickRow {
+                scope: scope.clone(),
                 conversation_id: conversation_id.clone(),
                 message_id: None,
                 author_id: None,
@@ -99,6 +117,7 @@ pub fn draft_rows(previews: &HashMap<String, LocalPreview>, sidebar: &Sidebar) -
                 time: String::new(),
                 preview: text.clone(),
                 saved: None,
+                at: None,
             })
         })
         .collect();
@@ -107,6 +126,7 @@ pub fn draft_rows(previews: &HashMap<String, LocalPreview>, sidebar: &Sidebar) -
 }
 
 pub fn saved_rows(
+    scope: &ScopeKey,
     items: &[SavedMessage],
     sidebar: &Sidebar,
     today: NaiveDate,
@@ -115,6 +135,7 @@ pub fn saved_rows(
     items
         .iter()
         .map(|item| QuickRow {
+            scope: scope.clone(),
             conversation_id: item.conversation_id.clone(),
             message_id: Some(item.message_id.clone()),
             author_id: item.author_id.clone(),
@@ -128,12 +149,14 @@ pub fn saved_rows(
             time: time_label(item.saved_at, today, offset),
             preview: item.preview.clone(),
             saved: Some(item.clone()),
+            at: Some(item.saved_at),
         })
         .collect()
 }
 
 pub enum QuickViewEvent {
     Open {
+        scope: ScopeKey,
         conversation_id: String,
         message_id: Option<String>,
     },
@@ -166,25 +189,50 @@ impl QuickViewPane {
         }
     }
 
+    /// The rows of the scopes in view; in the All accounts view merged and named with their org.
     fn rows(&self, view: QuickView, cx: &App) -> Vec<QuickRow> {
         let state = self.app.read(cx);
         let offset = Zone::Local;
         let today = Local::now().date_naive();
-        match view {
-            QuickView::Mentions => mention_rows(
-                self.activity.read(cx).feed().entries(),
-                &state.shown().sidebar,
-                today,
-                offset,
-            ),
-            QuickView::Drafts => draft_rows(&state.shown().local_previews, &state.shown().sidebar),
-            QuickView::Saved => saved_rows(
-                state.shown().saved.items(),
-                &state.shown().sidebar,
-                today,
-                offset,
-            ),
+        let entries = self.activity.read(cx).feed().entries();
+        let all = state.view.is_all();
+        let mut rows: Vec<QuickRow> = Vec::new();
+        for scope in state.scopes_in_view() {
+            let mut scoped = match view {
+                QuickView::Mentions => {
+                    let mentions: Vec<Entry> = entries
+                        .iter()
+                        .filter(|entry| entry.scope == scope.key)
+                        .cloned()
+                        .collect();
+                    mention_rows(&mentions, &scope.sidebar, today, offset)
+                }
+                QuickView::Drafts => draft_rows(&scope.key, &scope.local_previews, &scope.sidebar),
+                QuickView::Saved => saved_rows(
+                    &scope.key,
+                    scope.saved.items(),
+                    &scope.sidebar,
+                    today,
+                    offset,
+                ),
+            };
+            if all {
+                let org = state.org_label(&scope.key);
+                for row in &mut scoped {
+                    row.place = with_org(&row.place, &org);
+                }
+            }
+            rows.extend(scoped);
         }
+        if all {
+            match view {
+                QuickView::Drafts => rows.sort_by_key(|row| row.author.to_lowercase()),
+                QuickView::Mentions | QuickView::Saved => {
+                    rows.sort_by(|left, right| right.at.cmp(&left.at))
+                }
+            }
+        }
+        rows
     }
 
     fn header(&self, view: QuickView, count: usize) -> Div {
@@ -214,7 +262,12 @@ impl QuickViewPane {
     fn row(&self, row: &QuickRow, index: usize, cx: &Context<Self>) -> AnyElement {
         let app = self.app.clone();
         let group = SharedString::from(format!("quick-row-group-{index}"));
-        let (conversation_id, message_id) = (row.conversation_id.clone(), row.message_id.clone());
+        let (scope, conversation_id, message_id) = (
+            row.scope.clone(),
+            row.conversation_id.clone(),
+            row.message_id.clone(),
+        );
+        let unsave_scope = row.scope.clone();
         let unsave = row.saved.clone().map(|item| {
             div()
                 .id(ElementId::Name(format!("quick-unsave-{index}").into()))
@@ -235,13 +288,16 @@ impl QuickViewPane {
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     let entry = item.clone();
-                    let scope_key = app.read(cx).shown.clone();
                     app.update(cx, |state, cx| {
-                        state.set_saved(&scope_key, entry, false, cx)
+                        state.set_saved(&unsave_scope, entry, false, cx)
                     });
                 })
         });
-        let directory = &self.app.read(cx).shown().directory;
+        let state = self.app.read(cx);
+        let directory = &state
+            .scope(&row.scope)
+            .unwrap_or_else(|| state.shown())
+            .directory;
         h_flex()
             .id(ElementId::Name(format!("quick-row-{index}").into()))
             .group(group.clone())
@@ -307,6 +363,7 @@ impl QuickViewPane {
             .children(unsave)
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(QuickViewEvent::Open {
+                    scope: scope.clone(),
                     conversation_id: conversation_id.clone(),
                     message_id: message_id.clone(),
                 });
@@ -372,9 +429,10 @@ mod tests {
     use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
     use store::Sidebar;
 
-    use super::{draft_rows, mention_rows};
+    use super::{draft_rows, mention_rows, with_org};
     use crate::activity::{Actor, Entry, Kind};
     use crate::local_previews::LocalPreview;
+    use crate::scope::ScopeKey;
 
     fn entry(id: &str, kind: Kind, minute: u32) -> Entry {
         Entry {
@@ -411,11 +469,20 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_the_all_accounts_view_name_their_org() {
+        assert_eq!(
+            with_org("Release train", "Northwind"),
+            "Release train · Northwind"
+        );
+        assert_eq!(with_org("", "Fabrikam"), "Fabrikam");
+    }
+
+    #[test]
     fn drafts_skip_unsent_and_unknown_conversations() {
         let previews = HashMap::from([
             ("19:gone".to_owned(), LocalPreview::Draft("lost".to_owned())),
             ("19:chat".to_owned(), LocalPreview::NotSent),
         ]);
-        assert!(draft_rows(&previews, &Sidebar::default()).is_empty());
+        assert!(draft_rows(&ScopeKey::default(), &previews, &Sidebar::default()).is_empty());
     }
 }

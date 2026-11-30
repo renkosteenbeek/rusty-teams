@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use store::{Sidebar, Store};
 use teams_core::{ChatApp, PinnedMessage, PresenceStatus, ScheduledDraft};
 
-pub use app_base::scope::{AccountId, ScopeKey, Tenant};
+pub use app_base::scope::{AccountId, ScopeKey, Tenant, View};
 
 use crate::app_state::{Mode, Target};
 use crate::backend::{ConnectionState, Engine, LiveState};
@@ -257,6 +257,10 @@ impl Scope {
                 changed || activity_changed
             })
             .collect()
+    }
+
+    pub fn all_channels(&self) -> impl Iterator<Item = &store::ChannelRecord> {
+        self.sidebar.teams.iter().flat_map(|team| &team.channels)
     }
 
     pub fn channel_name(&self, channel_id: &str) -> Option<String> {

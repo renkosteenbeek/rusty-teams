@@ -1,20 +1,24 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use chrono::NaiveDate;
 use teams_core::substrate_search::{SearchMessage, SearchPerson, split_highlights};
 
-use super::switcher::MessageResult;
-use crate::app_state::Selection;
+use super::switcher::{Conversations, MessageResult};
 use crate::format;
+use crate::scope::ScopeKey;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonResult {
+    pub scope: ScopeKey,
     pub user_id: String,
     pub name: String,
     pub subtitle: String,
 }
 
+/// The people of one scope's search; `org` names the scope in the All accounts view.
 pub fn people_results(
+    scope: &ScopeKey,
+    org: Option<&str>,
     people: &[SearchPerson],
     shown_titles: &HashSet<String>,
     my_user_id: Option<&str>,
@@ -24,8 +28,13 @@ pub fn people_results(
         .iter()
         .filter_map(|person| {
             let user_id = person.user_id.clone()?;
-            let subtitle = person_subtitle(person);
+            let subtitle = match (person_subtitle(person), org) {
+                (subtitle, Some(org)) if subtitle.is_empty() => org.to_owned(),
+                (subtitle, Some(org)) => format!("{subtitle} · {org}"),
+                (subtitle, None) => subtitle,
+            };
             Some(PersonResult {
+                scope: scope.clone(),
                 user_id,
                 name: person.display_name.clone(),
                 subtitle,
@@ -67,15 +76,18 @@ fn person_subtitle(person: &SearchPerson) -> String {
 }
 
 pub fn server_message_results(
+    scope: &ScopeKey,
     messages: &[SearchMessage],
-    conversations: &HashMap<String, (String, Selection)>,
+    conversations: &Conversations,
     today: NaiveDate,
     offset: app_base::format::Zone,
 ) -> Vec<MessageResult> {
     messages
         .iter()
         .filter_map(|message| {
-            let (conversation, selection) = conversations.get(&message.conversation_id)?.clone();
+            let (conversation, selection) = conversations
+                .get(&(scope.clone(), message.conversation_id.clone()))?
+                .clone();
             let highlighted = split_highlights(
                 message
                     .highlighted_summary
@@ -106,20 +118,25 @@ pub fn merge_messages(
     server: Vec<MessageResult>,
     limit: usize,
 ) -> Vec<MessageResult> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<(ScopeKey, String)> = HashSet::new();
     local
         .iter()
         .cloned()
         .chain(server)
-        .filter(|message| seen.insert(message.message_id.clone()))
+        .filter(|message| {
+            seen.insert((message.selection.scope.clone(), message.message_id.clone()))
+        })
         .take(limit)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
-    use crate::scope::{AccountId, ScopeKey};
+    use crate::app_state::Selection;
+    use crate::scope::AccountId;
 
     fn person(user_id: &str, name: &str) -> SearchPerson {
         SearchPerson {
@@ -165,10 +182,12 @@ mod tests {
             nameless,
         ];
         let shown = HashSet::from(["Ada Lovelace".to_owned()]);
-        let results = people_results(&people, &shown, Some("me"), 5);
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let results = people_results(&home, None, &people, &shown, Some("me"), 5);
         assert_eq!(
             results,
             [PersonResult {
+                scope: home.clone(),
                 user_id: "b".to_owned(),
                 name: "Grace Hopper".to_owned(),
                 subtitle: "Engineer, AI".to_owned(),
@@ -183,18 +202,27 @@ mod tests {
         person.department = None;
         person.email_addresses = vec!["ada@other.example".into()];
         person.company_name = Some("Other AG".into());
-        let results = people_results(&[person], &HashSet::new(), None, 5);
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let results = people_results(&home, None, &[person.clone()], &HashSet::new(), None, 5);
         assert_eq!(results[0].subtitle, "ada@other.example, Other AG");
+        let named = people_results(
+            &home,
+            Some("Northwind"),
+            &[person],
+            &HashSet::new(),
+            None,
+            5,
+        );
+        assert_eq!(named[0].subtitle, "ada@other.example, Other AG · Northwind");
+        assert_eq!(named[0].scope, home);
     }
 
     #[test]
     fn server_messages_need_a_known_conversation_and_keep_highlights() {
-        let conversations = HashMap::from([(
-            "19:a".to_owned(),
-            (
-                "Ada".to_owned(),
-                Selection::chat(ScopeKey::home(AccountId::PRIMARY), "19:a"),
-            ),
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let conversations: Conversations = HashMap::from([(
+            (home.clone(), "19:a".to_owned()),
+            ("Ada".to_owned(), Selection::chat(home.clone(), "19:a")),
         )]);
         let hit = |conversation_id: &str| SearchMessage {
             conversation_id: conversation_id.to_owned(),
@@ -205,12 +233,24 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 11, 8).unwrap();
         let offset = chrono::FixedOffset::east_opt(0).unwrap().into();
         let results = server_message_results(
+            &home,
             &[hit("19:a"), hit("19:unknown")],
             &conversations,
             today,
             offset,
         );
         assert_eq!(results.len(), 1);
+        assert!(
+            server_message_results(
+                &ScopeKey::home(AccountId(2)),
+                &[hit("19:a")],
+                &conversations,
+                today,
+                offset,
+            )
+            .is_empty(),
+            "a hit belongs to the conversation of its own scope"
+        );
         assert_eq!(results[0].snippet, "the build is green");
         assert_eq!(results[0].matches, [4..9]);
     }

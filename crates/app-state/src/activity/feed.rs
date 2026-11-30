@@ -5,6 +5,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::reaction_model::UNKNOWN_REACTOR;
+use crate::scope::ScopeKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
@@ -142,9 +143,10 @@ impl Actor {
     }
 }
 
-/// One Activity row. `id` is the Teams activity message id in `48:notifications`.
+/// One Activity row. `id` is the Teams activity message id in `48:notifications` of `scope`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Entry {
+    pub scope: ScopeKey,
     pub id: String,
     pub conversation_id: String,
     pub kind: Kind,
@@ -197,8 +199,10 @@ impl Feed {
         Feed { entries }
     }
 
-    pub fn get(&self, id: &str) -> Option<&Entry> {
-        self.entries.iter().find(|entry| entry.id == id)
+    pub fn get(&self, scope: &ScopeKey, id: &str) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.scope == *scope && entry.id == id)
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -233,8 +237,13 @@ impl Feed {
             .iter()
             .filter(|entry| filter.admits(entry))
             .collect();
-        admitted
-            .sort_by(|left, right| (right.updated_at, &right.id).cmp(&(left.updated_at, &left.id)));
+        admitted.sort_by(|left, right| {
+            (right.updated_at, &right.id, &right.scope).cmp(&(
+                left.updated_at,
+                &left.id,
+                &left.scope,
+            ))
+        });
         let mut sections: Vec<Section<'_>> = Vec::new();
         for entry in admitted {
             let bucket = Bucket::of(entry.updated_at, today, offset);

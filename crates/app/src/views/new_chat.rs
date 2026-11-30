@@ -3,8 +3,10 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Backspace, Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,7 +21,9 @@ use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::backend::Engine;
 use crate::data::{self, Directory, Person};
+use crate::i18n::tr;
 use crate::runtime;
+use crate::scope::ScopeKey;
 use crate::theme::{self, ElevatedSurface as _};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -229,6 +233,7 @@ pub struct NewChatDraft {
     search_session: SearchSession,
     generation: u64,
     search: Option<Task<()>>,
+    scope: Option<ScopeKey>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -257,8 +262,27 @@ impl NewChatDraft {
             search_session: SearchSession::new(),
             generation: 0,
             search: None,
+            scope: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Follows the account and org the new chat is created in; people picked for another one
+    /// are dropped. True when the draft moved to another scope.
+    pub fn set_scope(
+        &mut self,
+        key: &ScopeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.scope.as_ref() == Some(key) {
+            return false;
+        }
+        let moved = self.scope.replace(key.clone()).is_some();
+        if moved {
+            self.reset(window, cx);
+        }
+        moved
     }
 
     pub fn compact(mut self) -> Self {
@@ -743,6 +767,38 @@ impl NewChatDraft {
             })
     }
 
+    /// The All accounts view creates a new chat in the account and org picked here.
+    fn render_from_row(&self, cx: &App) -> Option<impl IntoElement> {
+        let state = self.app.read(cx);
+        if self.form_field || !state.view.is_all() || !state.offers_all_view() {
+            return None;
+        }
+        let label = state.org_label(&state.shown);
+        let app = self.app.clone();
+        Some(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .px(px(20.))
+                .pt(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme::text_muted())
+                        .child(tr("accounts.new_chat_from")),
+                )
+                .child(
+                    Button::new("new-chat-from")
+                        .ghost()
+                        .label(label)
+                        .icon(IconName::ChevronDown)
+                        .dropdown_menu(move |menu, _, cx| from_menu(menu, &app, cx)),
+                ),
+        )
+    }
+
     fn render_name_row(&self, window: &Window, cx: &App) -> Option<impl IntoElement> {
         if self.chips.len() < 2 || self.form_field {
             return None;
@@ -867,6 +923,38 @@ impl NewChatDraft {
     }
 }
 
+/// Every org of every account, headed by the account when there are several.
+fn from_menu(menu: PopupMenu, app: &Entity<AppState>, cx: &App) -> PopupMenu {
+    let state = app.read(cx);
+    let shown = state.shown.clone();
+    let mut menu = menu;
+    for (index, section) in state.account_sections().into_iter().enumerate() {
+        if let Some(title) = section.title {
+            if index > 0 {
+                menu = menu.separator();
+            }
+            menu = menu.item(PopupMenuItem::label(title));
+        }
+        for row in section.orgs {
+            let app = app.clone();
+            let label = if row.guest {
+                tr("status_menu.guest_org").replace("%{name}", &row.name)
+            } else {
+                row.name.clone()
+            };
+            let key = row.key.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(row.key == shown)
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |state, cx| state.set_new_chat_scope(&key, cx));
+                    }),
+            );
+        }
+    }
+    menu
+}
+
 impl Render for NewChatDraft {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let faces: Vec<String> = self
@@ -906,6 +994,7 @@ impl Render for NewChatDraft {
                     cx.stop_propagation();
                 }
             }))
+            .children(self.render_from_row(cx))
             .child(self.render_bar(cx))
             .children(if self.form_field {
                 self.render_popup(cx)

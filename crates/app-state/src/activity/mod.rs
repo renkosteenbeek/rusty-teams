@@ -1,5 +1,6 @@
 mod actions;
 pub mod feed;
+pub mod feeds;
 pub mod server;
 pub mod service;
 

@@ -19,7 +19,7 @@ use crate::app_state::AppState;
 use crate::data::is_one_on_one;
 use crate::fuzzy;
 use crate::theme;
-use crate::views::switcher::{Candidate, candidate_avatar, candidates_from};
+use crate::views::switcher::{Candidate, candidate_avatar, candidates_of};
 use crate::views::widgets::icon;
 
 const COPIED_SHOWN: Duration = Duration::from_millis(1500);
@@ -768,7 +768,7 @@ impl McpView {
     ) -> Div {
         let query = self.search_input.read(cx).value().to_string();
         let state = self.app.read(cx);
-        let candidates: Vec<(String, Candidate)> = candidates_from(state)
+        let candidates: Vec<(String, Candidate)> = candidates_of(state.shown(), None)
             .into_iter()
             .filter(|(_, candidate)| scope.contains(candidate))
             .collect();
@@ -866,7 +866,7 @@ impl McpView {
 
     fn access_tab(&self, cx: &mut Context<Self>) -> Div {
         let policy = agent_api::policy(cx);
-        let titles: HashMap<String, String> = candidates_from(self.app.read(cx))
+        let titles: HashMap<String, String> = candidates_of(self.app.read(cx).shown(), None)
             .into_iter()
             .map(|(label, candidate)| (candidate.selection.conversation_id().to_owned(), label))
             .collect();

@@ -36,7 +36,7 @@ use super::sidebar::{SidebarEvent, SidebarTab, SidebarView};
 use super::splash::{self, Phase, Splash, StartupFacts};
 use super::status_menu::{own_status_button, settings_more_button};
 use super::status_message_dialog::{StatusMessageDialog, StatusMessageDialogEvent};
-use super::switcher::{Switcher, SwitcherEvent, candidates_from};
+use super::switcher::{Switcher, SwitcherEvent, candidates_in_view, candidates_of};
 use super::title_bar::{mode_label, render_title_bar, update_button};
 use super::window_zoom::{WindowZoom, change_zoom};
 use crate::activity::ActivityCenter;
@@ -46,6 +46,7 @@ use crate::call::{CallMedia, CallWindows, ZoomStep};
 use crate::chat_filter::ChatFilterPill;
 use crate::notice::NoticeAction;
 use crate::notify::NotificationCenter;
+use crate::scope::ScopeKey;
 use crate::settings::{SettingsDialog, SettingsDialogEvent};
 use crate::settings_section::SettingsSection;
 use crate::sidebar_model::Step;
@@ -307,7 +308,8 @@ impl AppShell {
                         conversation_id,
                         message_id,
                     } = event;
-                    this.open_message(conversation_id, message_id, cx);
+                    let scope = this.state.read(cx).primary().key.clone();
+                    this.open_message(&scope, conversation_id, message_id, cx);
                 },
             )
         });
@@ -319,11 +321,12 @@ impl AppShell {
                         state.open_settings(SettingsSection::Notifications, cx)
                     }),
                     ActivityPanelEvent::Open {
+                        scope,
                         conversation_id,
                         message_id,
                         link,
                     } => {
-                        if !this.open_message(conversation_id, message_id, cx)
+                        if !this.open_message(scope, conversation_id, message_id, cx)
                             && let Some(link) = link
                         {
                             app_base::open_link::open_url(cx, link);
@@ -333,12 +336,14 @@ impl AppShell {
             ),
             cx.subscribe(&quick_pane, |this, _, event: &QuickViewEvent, cx| {
                 let QuickViewEvent::Open {
+                    scope,
                     conversation_id,
                     message_id,
                 } = event;
                 this.state
                     .update(cx, |state, cx| state.close_quick_view(cx));
                 this.open_message(
+                    scope,
                     conversation_id,
                     message_id.as_deref().unwrap_or_default(),
                     cx,
@@ -665,7 +670,7 @@ impl AppShell {
             return;
         }
         self.close_image_viewer(window, cx);
-        let candidates = candidates_from(self.state.read(cx));
+        let candidates = candidates_in_view(self.state.read(cx));
         let app = self.state.clone();
         let switcher = cx.new(|cx| Switcher::new(app, candidates, initial_query, window, cx));
         cx.subscribe_in(
@@ -687,12 +692,10 @@ impl AppShell {
                             state.jump_to_message(selection, message_id, cx)
                         });
                     }
-                    SwitcherEvent::PickPerson { user_id } => {
-                        let user_id = user_id.clone();
-                        this.state.update(cx, |state, cx| {
-                            let shown = state.shown.clone();
-                            state.open_chat_with(&shown, &user_id, cx)
-                        });
+                    SwitcherEvent::PickPerson { scope, user_id } => {
+                        let (scope, user_id) = (scope.clone(), user_id.clone());
+                        this.state
+                            .update(cx, |state, cx| state.open_chat_with(&scope, &user_id, cx));
                     }
                     SwitcherEvent::Close => {}
                 }
@@ -708,11 +711,17 @@ impl AppShell {
 
     fn open_message(
         &mut self,
+        scope: &ScopeKey,
         conversation_id: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(selection) = selection_for(self.state.read(cx).shown(), conversation_id) else {
+        let Some(selection) = self
+            .state
+            .read(cx)
+            .scope(scope)
+            .and_then(|scope| selection_for(scope, conversation_id))
+        else {
             return false;
         };
         let message_id = message_id.to_owned();
@@ -967,7 +976,7 @@ impl AppShell {
             return;
         };
         self.switcher = None;
-        let candidates = candidates_from(self.state.read(cx));
+        let candidates = candidates_of(self.state.read(cx).shown(), None);
         let app = self.state.clone();
         let dialog = cx.new(|cx| ForwardDialog::new(app, source, candidates, window, cx));
         cx.subscribe_in(

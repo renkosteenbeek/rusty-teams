@@ -125,7 +125,7 @@ impl AppState {
         let next = selected
             .as_deref()
             .filter(|_| removed)
-            .and_then(|chat_id| self.next_chat_after(chat_id));
+            .and_then(|chat_id| self.next_chat_after(&Selection::chat(key.clone(), chat_id)));
         self.adopt_loaded_sidebar(key, loaded, cx);
         self.warm_recent_chats(key);
         if removed {

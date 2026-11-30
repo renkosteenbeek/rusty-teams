@@ -1907,6 +1907,12 @@ status_menu:
   other_user:
     en: Signed in as another user
     de: Mit einem anderen Benutzer angemeldet
+  all_accounts:
+    en: All accounts
+    de: Alle Konten
+  all_accounts_detail:
+    en: Chats and activity of every account together
+    de: Chats und Aktivitäten aller Konten zusammen
 accounts:
   remove_title:
     en: "Remove %{account}?"
@@ -1917,6 +1923,9 @@ accounts:
   already_added:
     en: This account is already added.
     de: Dieses Konto ist bereits hinzugefügt.
+  new_chat_from:
+    en: "From:"
+    de: "Von:"
 sidebar:
   pinned:
     en: Pinned

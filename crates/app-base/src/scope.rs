@@ -58,6 +58,34 @@ impl ScopeKey {
     }
 }
 
+/// The primary account's home org.
+impl Default for ScopeKey {
+    fn default() -> Self {
+        ScopeKey::home(AccountId::PRIMARY)
+    }
+}
+
+/// What the window shows: one org as Teams shows it, or every org of every account together.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum View {
+    All,
+    Scope(ScopeKey),
+}
+
+impl View {
+    pub fn is_all(&self) -> bool {
+        *self == View::All
+    }
+
+    /// True when the window shows the chats of `key`.
+    pub fn shows(&self, key: &ScopeKey) -> bool {
+        match self {
+            View::All => true,
+            View::Scope(shown) => shown == key,
+        }
+    }
+}
+
 /// `1` for the home org of account 1, `1/<tenant id>` for one of its guest orgs.
 impl std::fmt::Display for ScopeKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -111,6 +139,19 @@ mod tests {
         let key = ScopeKey::guest(AccountId(3), "tenant");
         let json = serde_json::to_string(&key).unwrap();
         assert_eq!(serde_json::from_str::<ScopeKey>(&json).unwrap(), key);
+    }
+
+    #[test]
+    fn the_all_view_shows_every_scope_and_a_scope_view_only_its_own() {
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let second = ScopeKey::home(AccountId(2));
+        assert!(View::All.is_all());
+        assert!(View::All.shows(&home) && View::All.shows(&second));
+        let one = View::Scope(home.clone());
+        assert!(!one.is_all());
+        assert!(one.shows(&home));
+        assert!(!one.shows(&second));
+        assert_eq!(ScopeKey::default(), home);
     }
 
     #[test]

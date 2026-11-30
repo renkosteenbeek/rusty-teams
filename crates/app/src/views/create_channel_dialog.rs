@@ -10,6 +10,7 @@ use teams_core::ChannelPrivacy;
 use super::new_meeting_dialog::labeled;
 use crate::app_state::AppState;
 use crate::i18n::tr;
+use crate::scope::ScopeKey;
 use crate::team_admin::{can_create_channel, channel_name_problem};
 use crate::theme;
 
@@ -20,6 +21,7 @@ const ERROR_SIZE: f32 = 12.;
 
 struct CreateChannelForm {
     state: Entity<AppState>,
+    scope: ScopeKey,
     team_id: String,
     name: Entity<InputState>,
     description: Entity<InputState>,
@@ -31,6 +33,7 @@ struct CreateChannelForm {
 impl CreateChannelForm {
     fn new(
         state: Entity<AppState>,
+        scope: ScopeKey,
         team_id: String,
         private_allowed: bool,
         window: &mut Window,
@@ -49,6 +52,7 @@ impl CreateChannelForm {
         ];
         CreateChannelForm {
             state,
+            scope,
             team_id,
             name,
             description,
@@ -81,9 +85,9 @@ impl CreateChannelForm {
         }
         let name = self.name.read(cx).value().to_string();
         let description = self.description.read(cx).value().to_string();
-        let (team_id, privacy) = (self.team_id.clone(), self.privacy);
+        let (scope, team_id, privacy) = (self.scope.clone(), self.team_id.clone(), self.privacy);
         self.state.update(cx, |state, cx| {
-            state.create_channel(&team_id, &name, &description, privacy, cx)
+            state.create_channel(&scope, &team_id, &name, &description, privacy, cx)
         });
         true
     }
@@ -145,6 +149,7 @@ impl Render for CreateChannelForm {
 
 pub fn open_create_channel_dialog(
     state: Entity<AppState>,
+    scope: &ScopeKey,
     team_id: &str,
     window: &mut Window,
     cx: &mut App,
@@ -152,14 +157,22 @@ pub fn open_create_channel_dialog(
     let (team_name, rights) = {
         let app = state.read(cx);
         (
-            app.team_name(team_id).unwrap_or_default(),
-            app.team_rights(team_id),
+            app.team_name(scope, team_id).unwrap_or_default(),
+            app.team_rights(scope, team_id),
         )
     };
     let title = format!("Create a channel for \"{team_name}\" team");
-    let team_id = team_id.to_owned();
-    let form =
-        cx.new(|cx| CreateChannelForm::new(state, team_id, rights.add_private_channel, window, cx));
+    let (scope, team_id) = (scope.clone(), team_id.to_owned());
+    let form = cx.new(|cx| {
+        CreateChannelForm::new(
+            state,
+            scope,
+            team_id,
+            rights.add_private_channel,
+            window,
+            cx,
+        )
+    });
     let field = form.read(cx).name.clone();
     window.open_dialog(cx, move |dialog: Dialog, _, cx| {
         let submit_form = form.clone();

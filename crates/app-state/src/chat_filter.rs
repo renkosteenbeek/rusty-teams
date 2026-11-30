@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use store::ChatRecord;
 
 use crate::activity::{Entry, Kind};
-use crate::app_state::chat_title;
-use crate::sidebar_model::{MUTED_ID, OTHERS_ID, Section, SectionInput, build_sections};
+use crate::app_state::{Selection, chat_title};
+use crate::scope::ScopeKey;
+use crate::sidebar_model::{Section, SectionInput, build_sections, unpaged_lists};
 
 pub fn filter_placeholder() -> String {
     app_base::ui_locale::tr("sidebar.filter.placeholder")
@@ -147,11 +148,18 @@ impl ChatFilter {
     }
 }
 
-pub fn mentioned_conversations<'a>(entries: impl Iterator<Item = &'a Entry>) -> HashSet<String> {
-    entries
-        .filter(|entry| entry.kind == Kind::Mention)
-        .map(|entry| entry.conversation_id.clone())
-        .collect()
+/// The conversations with a mention in the feed, per scope.
+pub fn mentioned_conversations<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+) -> HashMap<ScopeKey, HashSet<String>> {
+    let mut mentioned: HashMap<ScopeKey, HashSet<String>> = HashMap::new();
+    for entry in entries.filter(|entry| entry.kind == Kind::Mention) {
+        mentioned
+            .entry(entry.scope.clone())
+            .or_default()
+            .insert(entry.conversation_id.clone());
+    }
+    mentioned
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -191,13 +199,7 @@ pub fn filtered_sections(
         .filter(|chat| Some(chat.id.as_str()) == selected_id || filter.admits(chat, mentioned))
         .cloned()
         .collect();
-    let every_list: HashSet<String> = input
-        .directory
-        .folders
-        .iter()
-        .map(|folder| folder.id.clone())
-        .chain([MUTED_ID.to_owned(), OTHERS_ID.to_owned()])
-        .collect();
+    let every_list = unpaged_lists(input.directory);
     let unpaged = SectionInput {
         chats: &chats,
         expanded_lists: &every_list,
@@ -215,11 +217,11 @@ pub fn filtered_sections(
         .collect()
 }
 
-pub fn has_no_matches(sections: &[Section], selected_id: Option<&str>) -> bool {
+pub fn has_no_matches(sections: &[Section], selected: Option<&Selection>) -> bool {
     sections
         .iter()
         .flat_map(|section| &section.items)
-        .all(|item| Some(item.id.as_str()) == selected_id)
+        .all(|item| Some(&item.selection()) == selected)
 }
 
 #[cfg(test)]
@@ -228,6 +230,7 @@ mod tests {
 
     use super::*;
     use crate::data::{Directory, FolderInfo, FolderKind};
+    use crate::sidebar_model::{MUTED_ID, OTHERS_ID};
     use crate::typing::TypingState;
     use teams_core::ChatSection;
 
@@ -362,7 +365,9 @@ mod tests {
         directory.section_settings.set(ChatSection::Muted, true);
         let collapsed = HashSet::new();
         let expanded = HashSet::new();
+        let home = ScopeKey::default();
         let input = SectionInput {
+            scope: &home,
             chats: &chats,
             directory: &directory,
             collapsed: &collapsed,

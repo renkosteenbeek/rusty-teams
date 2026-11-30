@@ -256,8 +256,8 @@ fn speed_dial_row(
         )
         .on_click(move |_, _, cx| {
             click_state.update(cx, |state, cx| {
-                let shown = state.shown.clone();
-                state.call_person(&shown, &user_id, false, cx)
+                let key = state.calls_scope();
+                state.call_person(&key, &user_id, false, cx)
             });
         })
         .context_menu(move |popup, _, _| {
@@ -271,8 +271,8 @@ fn speed_dial_row(
                         .icon(menu_icon(IconName::Video))
                         .on_click(move |_, _, cx| {
                             video_state.update(cx, |state, cx| {
-                                let shown = state.shown.clone();
-                                state.call_person(&shown, &video_user_id, true, cx)
+                                let key = state.calls_scope();
+                                state.call_person(&key, &video_user_id, true, cx)
                             });
                         }),
                 )
@@ -339,7 +339,7 @@ impl CallsPage {
             return;
         };
         let user_id = person.user_id.clone();
-        let scope_key = self.app.read(cx).shown.clone();
+        let scope_key = self.app.read(cx).calls_scope();
         self.app.update(cx, |state, cx| {
             state.call_person(&scope_key, &user_id, false, cx)
         });

@@ -209,37 +209,53 @@ pub fn post_pin_failure(pin: bool) -> &'static str {
 }
 
 impl AppState {
-    pub fn channel_menu_state(&self, channel_id: &str) -> ChannelMenuState {
+    pub fn channel_menu_state(&self, key: &ScopeKey, channel_id: &str) -> ChannelMenuState {
         ChannelMenuState {
-            pinned: self.channel_pinned(channel_id),
+            pinned: self.channel_pinned(key, channel_id),
             shown: self
-                .shown()
-                .sidebar
-                .teams
-                .iter()
-                .find(|team| team.channels.iter().any(|channel| channel.id == channel_id))
+                .scope(key)
+                .and_then(|scope| {
+                    scope
+                        .sidebar
+                        .teams
+                        .iter()
+                        .find(|team| team.channels.iter().any(|channel| channel.id == channel_id))
+                })
                 .is_none_or(|team| channel_shown(team, channel_id)),
-            admin: self.channel_admin(channel_id),
+            admin: self.channel_admin(key, channel_id),
         }
     }
 
-    pub fn channel_pinned(&self, channel_id: &str) -> bool {
-        self.shown()
-            .directory
-            .pinned_channels
-            .iter()
-            .any(|id| id == channel_id)
+    pub fn channel_pinned(&self, key: &ScopeKey, channel_id: &str) -> bool {
+        self.scope(key).is_some_and(|scope| {
+            scope
+                .directory
+                .pinned_channels
+                .iter()
+                .any(|id| id == channel_id)
+        })
     }
 
-    pub fn set_channel_pinned(&mut self, channel_id: &str, pinned: bool, cx: &mut Context<Self>) {
-        if self.channel_pinned(channel_id) == pinned {
+    pub fn set_channel_pinned(
+        &mut self,
+        key: &ScopeKey,
+        channel_id: &str,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.channel_pinned(key, channel_id) == pinned {
             return;
         }
-        let key = self.shown.clone();
+        let key = key.clone();
         let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let previous = self.shown().directory.pinned_channels.clone();
+        let Some(previous) = self
+            .scope(&key)
+            .map(|scope| scope.directory.pinned_channels.clone())
+        else {
+            return;
+        };
         let mut changed = previous.clone();
         changed.retain(|id| id != channel_id);
         if pinned {
@@ -274,16 +290,24 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_channel_shown(&mut self, channel_id: &str, shown: bool, cx: &mut Context<Self>) {
-        if !shown && self.channel_pinned(channel_id) {
+    pub fn set_channel_shown(
+        &mut self,
+        key: &ScopeKey,
+        channel_id: &str,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !shown && self.channel_pinned(key, channel_id) {
             self.raise_notice(PINNED_CHANNEL_CANNOT_HIDE.to_owned(), None, cx);
             return;
         }
-        let key = self.shown.clone();
+        let key = key.clone();
         let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let store = self.shown().store.clone();
+        let Some(store) = self.store_for(&key) else {
+            return;
+        };
         let _ = store.set_channel_hidden(channel_id, !shown);
         self.reload_sidebar(&key, cx);
         let Some(engine) = engine_or_demo else {
@@ -303,12 +327,20 @@ impl AppState {
         );
     }
 
-    pub fn set_team_shown(&mut self, team_id: &str, shown: bool, cx: &mut Context<Self>) {
-        let key = self.shown.clone();
+    pub fn set_team_shown(
+        &mut self,
+        key: &ScopeKey,
+        team_id: &str,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key.clone();
         let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let store = self.shown().store.clone();
+        let Some(store) = self.store_for(&key) else {
+            return;
+        };
         let _ = store.set_team_hidden(team_id, !shown);
         self.reload_sidebar(&key, cx);
         let Some(engine) = engine_or_demo else {
@@ -328,22 +360,36 @@ impl AppState {
         );
     }
 
-    pub fn copy_channel_link(&mut self, channel_id: &str, cx: &mut Context<Self>) {
-        self.with_channel_link(channel_id, LinkUse::Copy, cx);
+    pub fn copy_channel_link(&mut self, key: &ScopeKey, channel_id: &str, cx: &mut Context<Self>) {
+        self.with_channel_link(key, channel_id, LinkUse::Copy, cx);
     }
 
-    pub fn manage_channel_in_browser(&mut self, channel_id: &str, cx: &mut Context<Self>) {
-        self.with_channel_link(channel_id, LinkUse::OpenInBrowser, cx);
+    pub fn manage_channel_in_browser(
+        &mut self,
+        key: &ScopeKey,
+        channel_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_channel_link(key, channel_id, LinkUse::OpenInBrowser, cx);
     }
 
-    fn with_channel_link(&mut self, channel_id: &str, link_use: LinkUse, cx: &mut Context<Self>) {
-        let Some(engine) = self.shown().engine.clone() else {
+    fn with_channel_link(
+        &mut self,
+        key: &ScopeKey,
+        channel_id: &str,
+        link_use: LinkUse,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let Some(engine) = scope.engine.clone() else {
             if self.mode.demo {
                 let link = teams_core::channel_link(&teams_core::ChannelAddress {
                     tenant_id: crate::demo::DEMO_TENANT_ID.to_owned(),
-                    group_id: self.channel_team_id(channel_id).unwrap_or_default(),
+                    group_id: self.channel_team_id(key, channel_id).unwrap_or_default(),
                     channel_id: channel_id.to_owned(),
-                    channel_name: self.shown().channel_name(channel_id).unwrap_or_default(),
+                    channel_name: scope.channel_name(channel_id).unwrap_or_default(),
                     membership_type: None,
                 });
                 self.use_link(link, link_use, cx);
@@ -358,18 +404,32 @@ impl AppState {
         );
     }
 
-    pub fn copy_team_link(&mut self, team_id: &str, cx: &mut Context<Self>) {
-        self.with_team_link(team_id, LinkUse::Copy, cx);
+    pub fn copy_team_link(&mut self, key: &ScopeKey, team_id: &str, cx: &mut Context<Self>) {
+        self.with_team_link(key, team_id, LinkUse::Copy, cx);
     }
 
-    pub fn manage_team_in_browser(&mut self, team_id: &str, cx: &mut Context<Self>) {
-        self.with_team_link(team_id, LinkUse::OpenInBrowser, cx);
+    pub fn manage_team_in_browser(
+        &mut self,
+        key: &ScopeKey,
+        team_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_team_link(key, team_id, LinkUse::OpenInBrowser, cx);
     }
 
-    fn with_team_link(&mut self, team_id: &str, link_use: LinkUse, cx: &mut Context<Self>) {
-        let Some(engine) = self.shown().engine.clone() else {
+    fn with_team_link(
+        &mut self,
+        key: &ScopeKey,
+        team_id: &str,
+        link_use: LinkUse,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.scope(key) else {
+            return;
+        };
+        let Some(engine) = scope.engine.clone() else {
             if self.mode.demo {
-                let team_thread_id = self.shown().store.team_thread_id(team_id).ok().flatten();
+                let team_thread_id = scope.store.team_thread_id(team_id).ok().flatten();
                 let link = teams_core::team_link(
                     team_thread_id.as_deref().unwrap_or(team_id),
                     team_id,
@@ -387,8 +447,8 @@ impl AppState {
         );
     }
 
-    pub fn channel_team_id(&self, channel_id: &str) -> Option<String> {
-        self.shown().sidebar.teams.iter().find_map(|team| {
+    pub fn channel_team_id(&self, key: &ScopeKey, channel_id: &str) -> Option<String> {
+        self.scope(key)?.sidebar.teams.iter().find_map(|team| {
             team.channels
                 .iter()
                 .any(|channel| channel.id == channel_id)

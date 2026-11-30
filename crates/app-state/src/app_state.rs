@@ -17,10 +17,11 @@ use crate::image_view_gallery::ViewerRequest;
 use crate::message_actions::ForwardSource;
 use crate::notice::Notice;
 use crate::profile_state::ProfileRequest;
-use crate::scope::{AccountId, Scope, ScopeKey};
+use crate::scope::{AccountId, Scope, ScopeKey, View};
 use crate::store_set::StoreSet;
 
 const RECENT_MESSAGES_FOR_TYPING: usize = 5;
+const ALL_COLLAPSED_META_KEY: &str = "ui.all_accounts_collapsed_sections";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickView {
@@ -156,10 +157,15 @@ pub struct Mode {
 pub struct AppState {
     /// Every open scope, in display order.
     pub scopes: Vec<Scope>,
-    /// The scope the window shows.
+    /// The scope the window chrome belongs to. In the All accounts view: the scope of the open
+    /// chat or of the new chat, else the primary account's home.
     pub shown: ScopeKey,
-    /// Tells the backend which scope the window shows, for the presence of guest orgs.
-    pub shown_to_backend: Option<tokio::sync::watch::Sender<ScopeKey>>,
+    /// One org as Teams shows it, or every org of every account together.
+    pub view: View,
+    /// Tells the backends what the window shows, for the presence of guest orgs.
+    pub view_to_backend: Option<tokio::sync::watch::Sender<View>>,
+    /// Collapsed sections of the All accounts chat list.
+    pub all_collapsed: HashSet<String>,
     pub stores: Arc<StoreSet>,
     pub settings: Arc<Store>,
     pub selection: Option<Selection>,
@@ -250,6 +256,21 @@ impl Global for AppHandle {}
 
 impl EventEmitter<AppEvent> for AppState {}
 
+fn load_all_collapsed(settings: &Store) -> HashSet<String> {
+    settings
+        .meta(ALL_COLLAPSED_META_KEY)
+        .ok()
+        .flatten()
+        .map(|value| {
+            value
+                .lines()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn target_for(sidebar: &Sidebar, conversation_id: &str) -> Option<Target> {
     if sidebar.chats.iter().any(|chat| chat.id == conversation_id) {
         return Some(Target::Chat(conversation_id.to_owned()));
@@ -304,9 +325,12 @@ impl AppState {
         let notifications_paused_until = crate::notify::pause::load(&settings);
         let calendar_prefs = crate::call::calendar_prefs::load_calendar_prefs(&settings);
         let regional_prefs = crate::regional_format::load_regional_prefs(&settings);
+        let all_collapsed = load_all_collapsed(&settings);
         let mut state = AppState {
             shown: scope.key.clone(),
-            shown_to_backend: None,
+            view: View::Scope(scope.key.clone()),
+            view_to_backend: None,
+            all_collapsed,
             stores: Arc::new(StoreSet::in_memory()),
             scopes: vec![scope],
             settings,
@@ -451,75 +475,132 @@ impl AppState {
         self.scope(key).map(|scope| scope.store.clone())
     }
 
-    pub fn toggle_collapsed(&mut self, section_id: &str, cx: &mut Context<Self>) {
+    /// Collapses or opens a section: one of `scope`, or with `None` a section of the All accounts
+    /// list that merges every scope.
+    pub fn toggle_collapsed(
+        &mut self,
+        scope: Option<&ScopeKey>,
+        section_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if data::is_pending_folder(section_id) {
             return;
         }
-        let scope = self.shown_mut();
-        let now_collapsed = scope.collapsed.insert(section_id.to_owned());
-        if !now_collapsed {
-            scope.collapsed.remove(section_id);
+        match scope {
+            None => {
+                if !self.all_collapsed.insert(section_id.to_owned()) {
+                    self.all_collapsed.remove(section_id);
+                }
+                self.save_all_collapsed();
+            }
+            Some(key) => {
+                let Some(scope) = self.scope_mut(key) else {
+                    return;
+                };
+                let now_collapsed = scope.collapsed.insert(section_id.to_owned());
+                if !now_collapsed {
+                    scope.collapsed.remove(section_id);
+                }
+                scope.save_collapsed();
+                self.sync_folder_expanded(key, section_id, !now_collapsed);
+            }
         }
-        scope.save_collapsed();
-        self.sync_folder_expanded(section_id, !now_collapsed);
         cx.emit(AppEvent::Sidebar);
         cx.notify();
     }
 
-    pub fn collapse_sections(&mut self, section_ids: &[String], cx: &mut Context<Self>) {
-        let newly_collapsed: Vec<String> = section_ids
-            .iter()
-            .filter(|id| !data::is_pending_folder(id) && !self.shown().collapsed.contains(*id))
-            .cloned()
-            .collect();
-        if newly_collapsed.is_empty() {
-            return;
+    pub fn collapse_sections(
+        &mut self,
+        sections: &[(Option<ScopeKey>, String)],
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for (scope, id) in sections {
+            if data::is_pending_folder(id) {
+                continue;
+            }
+            match scope {
+                None => {
+                    if self.all_collapsed.insert(id.clone()) {
+                        self.save_all_collapsed();
+                        changed = true;
+                    }
+                }
+                Some(key) => {
+                    let Some(scope) = self.scope_mut(key) else {
+                        continue;
+                    };
+                    if scope.collapsed.insert(id.clone()) {
+                        scope.save_collapsed();
+                        self.sync_folder_expanded(key, id, false);
+                        changed = true;
+                    }
+                }
+            }
         }
-        for id in &newly_collapsed {
-            self.shown_mut().collapsed.insert(id.clone());
-            self.sync_folder_expanded(id, false);
+        if changed {
+            cx.emit(AppEvent::Sidebar);
+            cx.notify();
         }
-        self.shown().save_collapsed();
-        cx.emit(AppEvent::Sidebar);
-        cx.notify();
+    }
+
+    /// The collapsed sections of `scope`, or of the All accounts list for `None`.
+    pub fn collapsed_in(&self, scope: Option<&ScopeKey>) -> Option<&HashSet<String>> {
+        match scope {
+            None => Some(&self.all_collapsed),
+            Some(key) => self.scope(key).map(|scope| &scope.collapsed),
+        }
+    }
+
+    fn save_all_collapsed(&self) {
+        let mut ids: Vec<&str> = self.all_collapsed.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        let _ = self
+            .settings
+            .set_meta(ALL_COLLAPSED_META_KEY, &ids.join("\n"));
     }
 
     pub fn mark_all_chats_read(&mut self, cx: &mut Context<Self>) {
-        let key = self.shown.clone();
-        let unread: Vec<String> = self
-            .shown()
-            .sidebar
-            .chats
-            .iter()
-            .filter(|chat| chat.unread)
-            .map(|chat| chat.id.clone())
+        let unread: Vec<(ScopeKey, String)> = self
+            .scopes_in_view()
+            .flat_map(|scope| {
+                scope
+                    .sidebar
+                    .chats
+                    .iter()
+                    .filter(|chat| chat.unread)
+                    .map(|chat| (scope.key.clone(), chat.id.clone()))
+            })
             .collect();
-        for conversation_id in unread {
+        for (key, conversation_id) in unread {
             self.mark_chat_read(&key, &conversation_id, cx);
         }
     }
 
+    /// Whether a scope in view has older chats to load, and whether one is loading them.
     pub fn older_chats(&self) -> (bool, bool) {
-        self.shown()
-            .engine
-            .as_ref()
-            .map_or((false, false), |engine| {
-                (engine.has_older_chats(), engine.is_loading_older_chats())
+        self.scopes_in_view()
+            .filter_map(|scope| scope.engine.as_ref())
+            .fold((false, false), |(more, loading), engine| {
+                (
+                    more || engine.has_older_chats(),
+                    loading || engine.is_loading_older_chats(),
+                )
             })
     }
 
     pub fn request_older_chats(&self) {
-        let Some(engine) = self.shown().engine.clone() else {
-            return;
-        };
-        if !engine.has_older_chats() || engine.is_loading_older_chats() {
-            return;
+        for engine in self
+            .scopes_in_view()
+            .filter_map(|scope| scope.engine.clone())
+            .filter(|engine| engine.has_older_chats() && !engine.is_loading_older_chats())
+        {
+            drop(crate::runtime::spawn(async move {
+                if let Err(error) = engine.load_older_chats().await {
+                    crate::diagnostics::record(format!("sync: older chats not loaded: {error}"));
+                }
+            }));
         }
-        drop(crate::runtime::spawn(async move {
-            if let Err(error) = engine.load_older_chats().await {
-                crate::diagnostics::record(format!("sync: older chats not loaded: {error}"));
-            }
-        }));
     }
 
     pub fn toggle_list_expanded(&mut self, section_id: &str, cx: &mut Context<Self>) {
@@ -530,9 +611,11 @@ impl AppState {
         cx.notify();
     }
 
-    fn sync_folder_expanded(&mut self, folder_id: &str, expanded: bool) {
+    fn sync_folder_expanded(&mut self, key: &ScopeKey, folder_id: &str, expanded: bool) {
         let read_only = self.mode.read_only;
-        let scope = self.shown_mut();
+        let Some(scope) = self.scope_mut(key) else {
+            return;
+        };
         let Some(folder) = scope
             .directory
             .folders
@@ -785,15 +868,17 @@ impl AppState {
 
     pub fn move_chat(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         folder_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        self.place_chat(conversation_id, folder_id, None, cx);
+        self.place_chat(key, conversation_id, folder_id, None, cx);
     }
 
     pub fn drop_chat_on(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         target_conversation_id: &str,
         folder_id: &str,
@@ -803,17 +888,28 @@ impl AppState {
             return;
         }
         let Some(slot) = self
-            .shown()
-            .directory
-            .slot_of(folder_id, target_conversation_id)
+            .scope(key)
+            .and_then(|scope| scope.directory.slot_of(folder_id, target_conversation_id))
         else {
             return;
         };
-        self.place_chat(conversation_id, Some(folder_id), Some(slot), cx);
+        self.place_chat(key, conversation_id, Some(folder_id), Some(slot), cx);
+    }
+
+    /// The Favorites folder of `key`, where a chat dropped on the merged Favorites goes.
+    pub fn favorites_folder(&self, key: &ScopeKey) -> Option<String> {
+        self.scope(key)?
+            .directory
+            .folders
+            .iter()
+            .find(|folder| folder.kind == data::FolderKind::Favorites)
+            .map(|folder| folder.id.clone())
+            .filter(|id| !data::is_pending_folder(id))
     }
 
     pub fn place_chat(
         &mut self,
+        key: &ScopeKey,
         conversation_id: &str,
         folder_id: Option<&str>,
         index: Option<usize>,
@@ -822,8 +918,10 @@ impl AppState {
         if self.mode.read_only {
             return;
         }
-        let key = self.shown.clone();
-        let scope = self.shown_mut();
+        let key = key.clone();
+        let Some(scope) = self.scope_mut(&key) else {
+            return;
+        };
         let previous_folder = scope
             .directory
             .folder_of(conversation_id)
@@ -922,11 +1020,22 @@ impl AppState {
     }
 
     pub fn mark_all_channels_read(&mut self, cx: &mut Context<Self>) {
-        let key = self.shown.clone();
+        let keys: Vec<ScopeKey> = self
+            .scopes_in_view()
+            .map(|scope| scope.key.clone())
+            .collect();
+        for key in keys {
+            self.mark_all_channels_read_in(key, cx);
+        }
+    }
+
+    fn mark_all_channels_read_in(&mut self, key: ScopeKey, cx: &mut Context<Self>) {
         let Some(engine_or_demo) = self.chat_action_engine(&key, cx) else {
             return;
         };
-        let scope = self.shown();
+        let Some(scope) = self.scope(&key) else {
+            return;
+        };
         let previous_unread: Vec<store::ChannelReadState> = scope
             .sidebar
             .teams
@@ -968,10 +1077,16 @@ impl AppState {
     pub fn open_quick_view(&mut self, view: QuickView, cx: &mut Context<Self>) {
         self.cancel_prejoin(cx);
         self.new_chat = false;
+        self.follow_selection(cx);
         self.quick_view = Some(view);
         if view == QuickView::Saved {
-            let key = self.shown.clone();
-            self.refresh_saved(&key, cx);
+            let keys: Vec<ScopeKey> = self
+                .scopes_in_view()
+                .map(|scope| scope.key.clone())
+                .collect();
+            for key in keys {
+                self.refresh_saved(&key, cx);
+            }
         }
         cx.emit(AppEvent::Sidebar);
         cx.notify();
@@ -984,9 +1099,30 @@ impl AppState {
         }
     }
 
+    /// Opens a new chat. In the All accounts view it starts from the primary account's home;
+    /// [`AppState::set_new_chat_scope`] picks another account or org.
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
+        let primary = self.primary().key.clone();
+        self.start_new_chat_in(primary, cx);
+    }
+
+    pub(crate) fn start_new_chat_in(&mut self, key: ScopeKey, cx: &mut Context<Self>) {
         self.quick_view = None;
         self.new_chat = true;
+        if self.view.is_all() {
+            self.follow(key, cx);
+        }
+        cx.emit(AppEvent::Selection);
+        cx.notify();
+    }
+
+    /// The account and org a new chat of the All accounts view is created in.
+    pub fn set_new_chat_scope(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        if !self.new_chat || !self.view.is_all() || self.scope(key).is_none() {
+            return;
+        }
+        self.new_chat_people.clear();
+        self.follow(key.clone(), cx);
         cx.emit(AppEvent::Selection);
         cx.notify();
     }
@@ -996,6 +1132,7 @@ impl AppState {
             return;
         }
         self.new_chat = false;
+        self.follow_selection(cx);
         cx.emit(AppEvent::Selection);
         cx.notify();
     }
@@ -1006,6 +1143,9 @@ impl AppState {
         let was_drafting = std::mem::take(&mut self.new_chat);
         let left_quick_view = self.quick_view.take().is_some();
         let left_manage_team = self.manage_team.take().is_some();
+        if self.view.is_all() {
+            self.follow(selection.scope.clone(), cx);
+        }
         if !was_drafting && self.selection.as_ref() == Some(&selection) {
             if left_quick_view || left_manage_team {
                 cx.emit(AppEvent::Sidebar);
@@ -1615,7 +1755,7 @@ mod tests {
         });
         cx.update(|cx| {
             app.update(cx, |state, cx| {
-                state.toggle_collapsed("pending-section:1", cx);
+                state.toggle_collapsed(Some(&home()), "pending-section:1", cx);
                 assert!(state.shown().collapsed.is_empty());
             })
         });

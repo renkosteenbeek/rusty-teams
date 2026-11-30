@@ -105,23 +105,22 @@ impl SidebarView {
                 ..
             })
         );
-        let team_id = match &app.selection {
+        let team = match &app.selection {
             Some(Selection {
+                scope,
                 target: Target::Channel(channel_id),
-                ..
             }) => app
-                .shown()
-                .sidebar
-                .teams
-                .iter()
-                .find(|entry| {
-                    entry
-                        .channels
-                        .iter()
-                        .any(|channel| &channel.id == channel_id)
+                .scope(scope)
+                .and_then(|found| {
+                    found.sidebar.teams.iter().find(|entry| {
+                        entry
+                            .channels
+                            .iter()
+                            .any(|channel| &channel.id == channel_id)
+                    })
                 })
                 .filter(|entry| entry.rights.add_channel && !app.mode.read_only)
-                .map(|entry| entry.team.id.clone()),
+                .map(|entry| (scope.clone(), entry.team.id.clone())),
             _ => None,
         };
         Button::new("channel-list-new")
@@ -131,7 +130,7 @@ impl SidebarView {
             .rounded(px(8.))
             .tooltip(tr("sidebar.new_items"))
             .dropdown_menu(move |menu, _, _| {
-                let (state, team_id, sidebar) = (state.clone(), team_id.clone(), sidebar.clone());
+                let (state, team, sidebar) = (state.clone(), team.clone(), sidebar.clone());
                 menu.item(
                     PopupMenuItem::new(tr("sidebar.new_message"))
                         .icon(menu_icon(IconName::MessageSquare))
@@ -145,10 +144,16 @@ impl SidebarView {
                 .item(
                     PopupMenuItem::new(tr("sidebar.new_channel"))
                         .icon(menu_icon(IconName::Hash))
-                        .disabled(team_id.is_none())
+                        .disabled(team.is_none())
                         .on_click(move |_, window, cx| {
-                            if let Some(team_id) = &team_id {
-                                open_create_channel_dialog(state.clone(), team_id, window, cx);
+                            if let Some((scope, team_id)) = &team {
+                                open_create_channel_dialog(
+                                    state.clone(),
+                                    scope,
+                                    team_id,
+                                    window,
+                                    cx,
+                                );
                             }
                         }),
                 )

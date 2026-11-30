@@ -5,8 +5,8 @@ use url::Url;
 use crate::account_actions::account_title;
 use crate::app_state::{AppEvent, AppState, Selection, selection_for};
 use crate::backend::ConnectionState;
-use crate::scope::{AccountId, Scope, ScopeKey};
-use crate::sidebar_model::unread_chat_count;
+use crate::scope::{AccountId, Scope, ScopeKey, View};
+use crate::sidebar_model::{any_unread_channel, unread_chat_count};
 
 const LINK_HOSTS: [&str; 2] = ["teams.microsoft.com", "teams.cloud.microsoft"];
 const LINK_KINDS: [&str; 3] = ["chat", "message", "channel"];
@@ -115,13 +115,122 @@ impl AppState {
     /// shown org are there before the backends list them again.
     pub fn adopt_accounts(&mut self, accounts: Accounts) {
         let shown = accounts.shown();
+        let all = accounts.view().is_all();
         for account in &accounts.list {
             self.open_scopes(&account.scope_keys());
         }
         self.accounts = accounts;
-        if self.scope(&shown).is_some() {
-            self.shown = shown;
+        if all {
+            self.view = View::All;
+            self.shown = self.primary().key.clone();
+        } else if self.scope(&shown).is_some() {
+            self.shown = shown.clone();
+            self.view = View::Scope(shown);
         }
+    }
+
+    /// The account menu offers the All accounts view while the window holds more than one org.
+    pub fn offers_all_view(&self) -> bool {
+        self.scopes.len() > 1
+    }
+
+    /// The scopes the window shows, in account and org order.
+    pub fn scopes_in_view(&self) -> impl Iterator<Item = &Scope> {
+        self.scopes
+            .iter()
+            .filter(move |scope| self.view.shows(&scope.key))
+    }
+
+    /// Shows every org of every account together. Teams has no such view; it only adds to the
+    /// per-org view, which stays as Teams shows it.
+    pub fn show_all(&mut self, cx: &mut Context<Self>) {
+        if self.view.is_all() {
+            return;
+        }
+        self.view = View::All;
+        self.accounts.show_all();
+        self.save_accounts();
+        self.send_view();
+        if std::mem::take(&mut self.new_chat) {
+            cx.emit(AppEvent::Selection);
+        }
+        self.follow_selection(cx);
+        self.refresh_connection_banner(cx);
+        for event in [
+            AppEvent::Sidebar,
+            AppEvent::Directory,
+            AppEvent::Activity,
+            AppEvent::ChatSettings,
+            AppEvent::Status,
+        ] {
+            cx.emit(event);
+        }
+        cx.notify();
+    }
+
+    /// In the All accounts view, makes `key` the scope of the window chrome.
+    pub(crate) fn follow(&mut self, key: ScopeKey, cx: &mut Context<Self>) {
+        if self.shown == key || self.scope(&key).is_none() {
+            return;
+        }
+        self.shown = key;
+        self.refresh_connection_banner(cx);
+        for event in [
+            AppEvent::Directory,
+            AppEvent::ChatSettings,
+            AppEvent::Status,
+        ] {
+            cx.emit(event);
+        }
+    }
+
+    /// In the All accounts view, gives the window chrome to the primary account, whose calls and
+    /// calendar the Calls and Calendar pages show.
+    pub fn follow_primary(&mut self, cx: &mut Context<Self>) {
+        if self.view.is_all() {
+            let primary = self.primary().key.clone();
+            self.follow(primary, cx);
+        }
+    }
+
+    /// In the All accounts view, gives the window chrome the scope of the open conversation, or
+    /// the primary account's home while none is open.
+    pub(crate) fn follow_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.view.is_all() {
+            return;
+        }
+        let key = self
+            .selection
+            .as_ref()
+            .map(|selection| selection.scope.clone())
+            .unwrap_or_else(|| self.primary().key.clone());
+        self.follow(key, cx);
+    }
+
+    fn send_view(&self) {
+        if let Some(backend) = &self.view_to_backend {
+            let _ = backend.send(self.view.clone());
+        }
+    }
+
+    /// The rail's Chat badge: chats with unread messages in the scopes the window shows.
+    pub fn unread_chats_in_view(&self) -> usize {
+        self.scopes_in_view()
+            .map(|scope| unread_chat_count(&scope.sidebar.chats) as usize)
+            .sum()
+    }
+
+    /// The rail's Teams dot: an unread channel in a scope the window shows.
+    pub fn unread_channel_in_view(&self) -> bool {
+        self.scopes_in_view()
+            .any(|scope| any_unread_channel(&scope.sidebar))
+    }
+
+    /// The org of `key` as rows of the All accounts view name it.
+    pub fn org_label(&self, key: &ScopeKey) -> String {
+        self.org_name(key)
+            .or_else(|| self.accounts.get(key.account).map(account_title))
+            .unwrap_or_default()
     }
 
     /// Opens a scope for each of `keys` not open yet, from its cache, and keeps the scopes of an
@@ -150,18 +259,17 @@ impl AppState {
 
     /// Shows `key` in the window in place: its chat list, its last open chat and its connection.
     pub fn show_scope(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
-        if self.shown == *key {
+        if self.view == View::Scope(key.clone()) {
             return;
         }
         let Some(last_target) = self.scope(key).map(|scope| scope.last_target.clone()) else {
             return;
         };
         self.shown = key.clone();
+        self.view = View::Scope(key.clone());
         self.accounts.show(key);
         self.save_accounts();
-        if let Some(backend) = &self.shown_to_backend {
-            let _ = backend.send(key.clone());
-        }
+        self.send_view();
         self.quick_view = None;
         self.manage_team = None;
         self.new_chat = false;
@@ -192,9 +300,15 @@ impl AppState {
     }
 
     /// The calendar is the primary account's Outlook, so it shows in that account's home org
-    /// only; a guest org has no calendar for the account, like in Teams.
+    /// only; a guest org has no calendar for the account, like in Teams. The All accounts view
+    /// holds the primary home, so it has the calendar too.
     pub fn calendar_available(&self) -> bool {
-        self.shown == ScopeKey::home(AccountId::PRIMARY)
+        self.view.is_all() || self.shown == ScopeKey::home(AccountId::PRIMARY)
+    }
+
+    /// Calls go through the primary account; the All accounts view holds it.
+    pub fn calls_tab_available(&self) -> bool {
+        self.view.is_all() || self.calls_available(&self.shown)
     }
 
     /// The orgs of `account` in the account menu. A single org of a single account needs no
@@ -219,10 +333,10 @@ impl AppState {
 
     fn org_row(&self, key: ScopeKey, name: String, guest: bool) -> OrgRow {
         let scope = self.scope(&key);
-        let shown = key == self.shown;
+        let shown = self.view == View::Scope(key.clone());
         OrgRow {
             unread: scope
-                .filter(|_| !shown)
+                .filter(|_| !self.view.shows(&key))
                 .map_or(0, |scope| unread_chat_count(&scope.sidebar.chats) as usize),
             needs_sign_in: scope
                 .is_some_and(|scope| scope.connection == ConnectionState::LoginRequired),
@@ -282,7 +396,9 @@ impl AppState {
         else {
             return false;
         };
-        self.show_scope(key, cx);
+        if !self.view.is_all() {
+            self.show_scope(key, cx);
+        }
         match message_id {
             Some(message_id) => self.jump_to_message(selection, message_id, cx),
             None => self.select(selection, cx),
@@ -502,6 +618,158 @@ mod tests {
                 assert_eq!(state.scope_for_tenant("AAAA-0001"), home());
                 assert!(state.open_teams_link(&elsewhere, cx));
                 assert_eq!(state.shown, guest());
+            })
+        });
+    }
+
+    fn notes_rows(state: &AppState) -> Vec<Selection> {
+        crate::sidebar_model::visible_chats(&state.chat_sections())
+            .into_iter()
+            .filter(|row| row.conversation_id() == "48:notes")
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn the_all_accounts_view_lists_every_org_and_rows_open_in_their_own(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                assert!(state.offers_all_view());
+                assert_eq!(notes_rows(state), vec![Selection::chat(home(), "48:notes")]);
+                state.select(Selection::chat(home(), "home-chat"), cx);
+                state.show_all(cx);
+                assert_eq!(state.view, View::All);
+                assert_eq!(state.shown, home(), "the open chat keeps its scope");
+                assert_eq!(
+                    state.selection,
+                    Some(Selection::chat(home(), "home-chat")),
+                    "the open chat stays open"
+                );
+                let notes = notes_rows(state);
+                assert_eq!(notes.len(), 2);
+                assert!(notes.contains(&Selection::chat(home(), "48:notes")));
+                assert!(notes.contains(&Selection::chat(guest(), "48:notes")));
+                let guest_notes = Selection::chat(guest(), "48:notes");
+                state.select(guest_notes.clone(), cx);
+                assert_eq!(state.selection, Some(guest_notes));
+                assert_eq!(state.shown, guest(), "the chrome follows the open chat");
+                assert_eq!(state.view, View::All, "a row does not leave the view");
+                assert!(state.calendar_available() && state.calls_tab_available());
+                let rows = state.org_rows(&state.accounts.list[0].clone(), false);
+                assert!(rows.iter().all(|row| !row.shown && row.unread == 0));
+                state.show_scope(&home(), cx);
+                assert_eq!(state.view, View::Scope(home()));
+                assert_eq!(state.shown, home());
+                assert_eq!(state.selection, Some(Selection::chat(home(), "home-chat")));
+                assert_eq!(notes_rows(state), vec![Selection::chat(home(), "48:notes")]);
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_all_accounts_view_is_saved_and_picking_an_org_ends_it(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        let directory = tempfile::tempdir().unwrap();
+        let accounts_file = directory.path().join(app_base::accounts::ACCOUNTS_FILE);
+        let (view_to_backend, view) = tokio::sync::watch::channel(View::Scope(home()));
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.accounts_file = Some(accounts_file.clone());
+                state.view_to_backend = Some(view_to_backend);
+                state.show_all(cx);
+            })
+        });
+        assert_eq!(*view.borrow(), View::All, "guest orgs report presence");
+        let saved = Accounts::load(&accounts_file);
+        assert_eq!(saved.view(), View::All);
+        let restored = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(
+                    Scope::open(
+                        home(),
+                        Arc::new(Store::open_in_memory().unwrap()),
+                        Mode::default(),
+                    ),
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    Mode::default(),
+                );
+                state.stores = Arc::new(StoreSet::in_memory());
+                state.adopt_accounts(saved);
+                state
+            })
+        });
+        cx.update(|cx| {
+            let state = restored.read(cx);
+            assert_eq!(state.view, View::All, "a restart keeps the view");
+            assert_eq!(state.shown, home());
+            assert_eq!(state.scopes.len(), 2);
+        });
+        cx.update(|cx| app.update(cx, |state, cx| state.show_scope(&guest(), cx)));
+        assert_eq!(*view.borrow(), View::Scope(guest()));
+        assert_eq!(
+            Accounts::load(&accounts_file).view(),
+            View::Scope(guest()),
+            "picking an org returns to the per-org view"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_counts_the_orgs_in_view(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                let store = state.store_for(&home()).unwrap();
+                store.upsert_chats(&[chat("home-unread", true)]).unwrap();
+                state.reload_sidebar(&home(), cx);
+                assert_eq!(state.unread_chats_in_view(), 1);
+                state.show_scope(&guest(), cx);
+                assert_eq!(state.unread_chats_in_view(), 2);
+                state.show_all(cx);
+                assert_eq!(state.unread_chats_in_view(), 3);
+                assert!(!state.unread_channel_in_view());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn filters_and_keyboard_steps_cross_orgs_in_the_all_accounts_view(cx: &mut TestAppContext) {
+        let app = app(cx);
+        take_list(&app, cx);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.show_all(cx);
+                let unread = crate::chat_filter::ChatFilter {
+                    text: String::new(),
+                    pills: vec![crate::chat_filter::ChatFilterPill::Unread],
+                };
+                let rows = crate::sidebar_model::visible_chats(&state.filtered_chat_sections(
+                    &unread,
+                    &Default::default(),
+                    None,
+                ));
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().all(|row| row.scope == guest()));
+                let named = crate::chat_filter::ChatFilter {
+                    text: "notes".into(),
+                    pills: Vec::new(),
+                };
+                let notes = state.filtered_chat_sections(&named, &Default::default(), None);
+                assert_eq!(crate::sidebar_model::visible_chats(&notes).len(), 2);
+                let first = state
+                    .adjacent_chat(crate::sidebar_model::Step::Next)
+                    .unwrap();
+                state.select(first.clone(), cx);
+                let second = state
+                    .adjacent_chat(crate::sidebar_model::Step::Next)
+                    .unwrap();
+                assert_ne!(first, second);
+                let unread_step = state
+                    .adjacent_unread_chat(crate::sidebar_model::Step::Next)
+                    .unwrap();
+                assert_eq!(unread_step.scope, guest());
             })
         });
     }

@@ -285,7 +285,7 @@ fn main() {
     let stores = Arc::new(stores);
     let home_key = ScopeKey::home(AccountId::PRIMARY);
     let store = stores.open(&home_key).expect("cache database");
-    let (shown_to_backend, shown) = tokio::sync::watch::channel(accounts.shown());
+    let (view_to_backend, view) = tokio::sync::watch::channel(accounts.view());
     let stored_diag = settings
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()
@@ -318,7 +318,7 @@ fn main() {
                 stores.clone(),
                 settings.clone(),
                 activity,
-                shown,
+                view,
                 !arguments.read_only,
                 account_browsers(arguments.endpoint.as_deref()),
             );
@@ -366,7 +366,7 @@ fn main() {
                 let scope = Scope::open(home_key, store.clone(), mode);
                 let mut state = AppState::new(scope, settings.clone(), mode);
                 state.stores = stores;
-                state.shown_to_backend = Some(shown_to_backend);
+                state.view_to_backend = Some(view_to_backend);
                 state.accounts_file = (!arguments.demo).then_some(accounts_file);
                 state.backends = backends;
                 state.start_on_channels = arguments.channels_tab;

@@ -9,12 +9,13 @@ use store::{
 };
 use teams_core::{ChatSection, is_event_preview};
 
-use crate::app_state::chat_title;
+use crate::app_state::{Selection, chat_title};
 use crate::data::{
     Directory, FolderKind, Person, face_members, is_one_on_one, one_on_one_bot, others,
     unread_count, unread_importance_of,
 };
 use crate::format;
+use crate::scope::ScopeKey;
 use crate::typing::{TypingState, preview_label};
 
 pub const FAVORITES_FALLBACK_NAME: &str = "Favorites";
@@ -22,6 +23,9 @@ pub const OTHERS_NAME: &str = "Other chats";
 pub const OTHERS_ID: &str = "others";
 pub const MUTED_NAME: &str = "Muted";
 pub const MUTED_ID: &str = "muted_chats";
+pub const ALL_FAVORITES_ID: &str = "all-accounts/favorites";
+pub const ALL_OTHERS_ID: &str = "all-accounts/others";
+pub const ALL_MUTED_ID: &str = "all-accounts/muted";
 pub const SECTION_PAGE_SIZE: usize = 5;
 pub const EMPTY_FOLDER_HINT: &str = "Empty. Drag chats here.";
 pub const DELETED_PREVIEW: &str = "Message deleted";
@@ -58,6 +62,9 @@ pub enum AvatarSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatItem {
+    pub scope: ScopeKey,
+    /// The org the row names in the All accounts view; `None` in the per-org view.
+    pub org: Option<String>,
     pub id: String,
     pub title: String,
     pub time_label: String,
@@ -70,6 +77,13 @@ pub struct ChatItem {
     pub avatar: AvatarSpec,
     pub presence_user: Option<String>,
     pub folder_id: Option<String>,
+    pub last_activity: Option<DateTime<Utc>>,
+}
+
+impl ChatItem {
+    pub fn selection(&self) -> Selection {
+        Selection::chat(self.scope.clone(), self.id.clone())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +96,9 @@ pub enum SectionKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
+    /// The scope whose folder this is; `None` for a section of the All accounts view that merges
+    /// every scope.
+    pub scope: Option<ScopeKey>,
     pub id: String,
     pub name: String,
     pub kind: SectionKind,
@@ -95,6 +112,7 @@ pub struct Section {
 }
 
 pub struct SectionInput<'a> {
+    pub scope: &'a ScopeKey,
     pub chats: &'a [ChatRecord],
     pub directory: &'a Directory,
     pub collapsed: &'a HashSet<String>,
@@ -195,12 +213,13 @@ pub fn chat_item(chat: &ChatRecord, input: &SectionInput<'_>, folder_id: Option<
     } else {
         Preview::Typing(preview_label(&typing_names, is_one_on_one(chat)))
     };
+    let last_activity = chat.preview_at.or(chat.last_message_at);
     ChatItem {
+        scope: input.scope.clone(),
+        org: None,
         id: chat.id.clone(),
         title: chat_title(chat),
-        time_label: chat
-            .preview_at
-            .or(chat.last_message_at)
+        time_label: last_activity
             .map(|time| {
                 format::list_time_label(time, input.offset.at(input.now).date_naive(), input.offset)
             })
@@ -222,6 +241,7 @@ pub fn chat_item(chat: &ChatRecord, input: &SectionInput<'_>, folder_id: Option<
         },
         presence_user,
         folder_id: folder_id.map(str::to_owned),
+        last_activity,
     }
 }
 
@@ -408,7 +428,7 @@ pub fn build_sections(input: &SectionInput<'_>) -> Vec<Section> {
                 .filter(|chat| placed.insert(chat.id.as_str()))
                 .map(|chat| chat_item(chat, input, Some(&folder.id)))
                 .collect();
-            Some(section(folder.id.clone(), name, kind, items, input))
+            Some(scope_section(folder.id.clone(), name, kind, items, input))
         })
         .collect();
     let settings = &input.directory.section_settings;
@@ -434,7 +454,7 @@ pub fn build_sections(input: &SectionInput<'_>) -> Vec<Section> {
             .find(|folder| folder.kind == kind)
             .map_or_else(|| fallback.to_owned(), |folder| folder.id.clone())
     };
-    let mut others = Some(section(
+    let mut others = Some(scope_section(
         folder_id(FolderKind::Recent, OTHERS_ID),
         OTHERS_NAME.to_owned(),
         SectionKind::Others,
@@ -442,7 +462,7 @@ pub fn build_sections(input: &SectionInput<'_>) -> Vec<Section> {
         input,
     ));
     let mut muted = (!muted.is_empty()).then(|| {
-        section(
+        scope_section(
             folder_id(FolderKind::Muted, MUTED_ID),
             MUTED_NAME.to_owned(),
             SectionKind::Muted,
@@ -464,6 +484,95 @@ pub fn build_sections(input: &SectionInput<'_>) -> Vec<Section> {
     sections
 }
 
+/// Every list of a scope that pages its rows, so its sections come out whole for merging.
+pub fn unpaged_lists(directory: &Directory) -> HashSet<String> {
+    directory
+        .folders
+        .iter()
+        .map(|folder| folder.id.clone())
+        .chain([MUTED_ID.to_owned(), OTHERS_ID.to_owned()])
+        .collect()
+}
+
+/// The sections of one scope for the All accounts view, built with [`unpaged_lists`], and the
+/// name of its org.
+pub struct ScopeSections {
+    pub key: ScopeKey,
+    pub org: String,
+    pub sections: Vec<Section>,
+}
+
+/// The chat list of the All accounts view: one Favorites with each scope's favorites in their
+/// own order, each scope's own folders titled with their org, then Other chats and Muted merged
+/// across scopes by last activity. Scopes come in account and org order; every row names its org.
+pub fn merge_sections(
+    scopes: Vec<ScopeSections>,
+    collapsed: &HashSet<String>,
+    expanded_lists: &HashSet<String>,
+) -> Vec<Section> {
+    let mut favorites: Option<(String, Vec<ChatItem>)> = None;
+    let mut folders = Vec::new();
+    let mut others = Vec::new();
+    let mut muted = Vec::new();
+    for scope in scopes {
+        for section in scope.sections {
+            let mut items = section.items;
+            for item in &mut items {
+                item.org = Some(scope.org.clone());
+            }
+            match section.kind {
+                SectionKind::Favorites => {
+                    let (_, merged) = favorites.get_or_insert_with(|| (section.name, Vec::new()));
+                    merged.extend(items);
+                }
+                SectionKind::Folder => folders.push(Section {
+                    name: format!("{} · {}", section.name, scope.org),
+                    items,
+                    ..section
+                }),
+                SectionKind::Others => others.extend(items),
+                SectionKind::Muted => muted.extend(items),
+            }
+        }
+    }
+    let newest_first = |items: &mut Vec<ChatItem>| {
+        items.sort_by(|left, right| right.last_activity.cmp(&left.last_activity))
+    };
+    newest_first(&mut others);
+    newest_first(&mut muted);
+    let merged = |id: &str, name: String, kind: SectionKind, items: Vec<ChatItem>| {
+        section(
+            None,
+            id.to_owned(),
+            name,
+            kind,
+            items,
+            collapsed,
+            expanded_lists,
+        )
+    };
+    let mut sections: Vec<Section> = favorites
+        .map(|(name, items)| merged(ALL_FAVORITES_ID, name, SectionKind::Favorites, items))
+        .into_iter()
+        .collect();
+    sections.extend(folders);
+    sections.push(merged(
+        ALL_OTHERS_ID,
+        OTHERS_NAME.to_owned(),
+        SectionKind::Others,
+        others,
+    ));
+    if !muted.is_empty() {
+        sections.push(merged(
+            ALL_MUTED_ID,
+            MUTED_NAME.to_owned(),
+            SectionKind::Muted,
+            muted,
+        ));
+    }
+    sections
+}
+
 pub fn wants_older_chats(
     others_end: Option<f32>,
     viewport_bottom: f32,
@@ -481,17 +590,17 @@ pub fn older_chats_trigger_resets(previous: (bool, bool), current: (bool, bool))
     (was_loading && !is_loading) || (!had_more && has_more)
 }
 
-pub fn visible_chat_ids(sections: &[Section]) -> Vec<&str> {
+pub fn visible_chats(sections: &[Section]) -> Vec<Selection> {
     sections
         .iter()
         .filter(|section| !section.collapsed)
-        .flat_map(|section| section.items.iter().map(|item| item.id.as_str()))
+        .flat_map(|section| section.items.iter().map(ChatItem::selection))
         .collect()
 }
 
-pub fn next_chat_id(sections: &[Section], removed_id: &str) -> Option<String> {
-    let visible = visible_chat_ids(sections);
-    let position = visible.iter().position(|id| *id == removed_id)?;
+pub fn next_chat(sections: &[Section], removed: &Selection) -> Option<Selection> {
+    let visible = visible_chats(sections);
+    let position = visible.iter().position(|chat| chat == removed)?;
     visible
         .get(position + 1)
         .or_else(|| {
@@ -499,7 +608,7 @@ pub fn next_chat_id(sections: &[Section], removed_id: &str) -> Option<String> {
                 .checked_sub(1)
                 .and_then(|previous| visible.get(previous))
         })
-        .map(|id| (*id).to_owned())
+        .cloned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,24 +617,32 @@ pub enum Step {
     Next,
 }
 
-pub fn step_id(ids: &[&str], current: Option<&str>, step: Step) -> Option<String> {
-    let position = current.and_then(|current| ids.iter().position(|id| *id == current));
+pub fn step_id<Id: PartialEq + Clone>(ids: &[Id], current: Option<&Id>, step: Step) -> Option<Id> {
+    let position = current.and_then(|current| ids.iter().position(|id| id == current));
     let target = match (position, step) {
         (Some(position), Step::Next) => position + 1,
         (Some(position), Step::Previous) => position.checked_sub(1)?,
         (None, Step::Next) => 0,
         (None, Step::Previous) => ids.len().checked_sub(1)?,
     };
-    ids.get(target).map(|id| (*id).to_owned())
+    ids.get(target).cloned()
 }
 
-pub fn step_unread_id(sections: &[Section], current: Option<&str>, step: Step) -> Option<String> {
+pub fn step_unread(
+    sections: &[Section],
+    current: Option<&Selection>,
+    step: Step,
+) -> Option<Selection> {
     let items: Vec<&ChatItem> = sections
         .iter()
         .filter(|section| !section.collapsed)
         .flat_map(|section| section.items.iter())
         .collect();
-    let position = current.and_then(|current| items.iter().position(|item| item.id == current));
+    let position = current.and_then(|current| {
+        items.iter().position(|item| {
+            item.scope == current.scope && Some(item.id.as_str()) == current.chat_id()
+        })
+    });
     let unread = |item: &&&ChatItem| item.unread.is_unread();
     let found = match (position, step) {
         (Some(position), Step::Next) => items[position + 1..].iter().find(unread),
@@ -533,7 +650,7 @@ pub fn step_unread_id(sections: &[Section], current: Option<&str>, step: Step) -
         (None, Step::Next) => items.iter().find(unread),
         (None, Step::Previous) => items.iter().rev().find(unread),
     };
-    found.map(|item| item.id.clone())
+    found.map(|item| item.selection())
 }
 
 pub struct ChannelOrderInput<'a> {
@@ -656,21 +773,41 @@ pub fn team_channel_rows<'a>(
     }
 }
 
+fn scope_section(
+    id: String,
+    name: String,
+    kind: SectionKind,
+    items: Vec<ChatItem>,
+    input: &SectionInput<'_>,
+) -> Section {
+    section(
+        Some(input.scope.clone()),
+        id,
+        name,
+        kind,
+        items,
+        input.collapsed,
+        input.expanded_lists,
+    )
+}
+
 fn section(
+    scope: Option<ScopeKey>,
     id: String,
     name: String,
     kind: SectionKind,
     mut items: Vec<ChatItem>,
-    input: &SectionInput<'_>,
+    collapsed: &HashSet<String>,
+    expanded_lists: &HashSet<String>,
 ) -> Section {
-    let collapsed = input.collapsed.contains(&id);
+    let collapsed = collapsed.contains(&id);
     let count = items.len();
     let unread_chats = items
         .iter()
         .filter(|item| item.unread.is_unread() && !item.muted)
         .count() as u32;
     let paged = kind == SectionKind::Muted;
-    let list_expanded = paged && count > SECTION_PAGE_SIZE && input.expanded_lists.contains(&id);
+    let list_expanded = paged && count > SECTION_PAGE_SIZE && expanded_lists.contains(&id);
     let hidden_count = if paged && !list_expanded {
         count.saturating_sub(SECTION_PAGE_SIZE)
     } else {
@@ -683,6 +820,7 @@ fn section(
         }
     }
     Section {
+        scope,
         collapsed,
         count,
         unread_chats,
@@ -790,6 +928,8 @@ mod tests {
     static NO_TYPING: std::sync::LazyLock<TypingState> =
         std::sync::LazyLock::new(TypingState::default);
 
+    static HOME: std::sync::LazyLock<ScopeKey> = std::sync::LazyLock::new(ScopeKey::default);
+
     fn typing_input<'a>(
         chats: &'a [ChatRecord],
         directory: &'a Directory,
@@ -797,6 +937,7 @@ mod tests {
         typing: &'a TypingState,
     ) -> SectionInput<'a> {
         SectionInput {
+            scope: &HOME,
             chats,
             directory,
             collapsed,
@@ -805,6 +946,185 @@ mod tests {
             now: Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap(),
             offset: chrono::FixedOffset::east_opt(0).unwrap().into(),
         }
+    }
+
+    fn guest() -> ScopeKey {
+        ScopeKey::guest(crate::scope::AccountId::PRIMARY, "ab-12")
+    }
+
+    fn at_day(id: &str, day: u32) -> ChatRecord {
+        ChatRecord {
+            last_message_at: Some(Utc.with_ymd_and_hms(2026, 10, day, 9, 0, 0).unwrap()),
+            ..chat(id, "group", false)
+        }
+    }
+
+    fn scope_sections(
+        key: &ScopeKey,
+        org: &str,
+        chats: &[ChatRecord],
+        directory: &Directory,
+    ) -> ScopeSections {
+        let collapsed = HashSet::new();
+        let unpaged = unpaged_lists(directory);
+        let mut context = input(chats, directory, &collapsed);
+        context.scope = key;
+        context.expanded_lists = &unpaged;
+        ScopeSections {
+            key: key.clone(),
+            org: org.to_owned(),
+            sections: build_sections(&context),
+        }
+    }
+
+    #[test]
+    fn the_all_view_merges_favorites_per_scope_folders_per_org_and_recent_by_time() {
+        let home_chats = [
+            at_day("a-fav1", 5),
+            at_day("a-fav2", 1),
+            at_day("a-work", 4),
+            at_day("a-old", 2),
+            at_day("a-new", 7),
+        ];
+        let home_directory = sectioned_directory(
+            true,
+            vec![
+                folder("a-favorites", FolderKind::Favorites, &["a-fav2", "a-fav1"]),
+                folder("a-work-folder", FolderKind::UserCreated, &["a-work"]),
+            ],
+        );
+        let guest_chats = [
+            at_day("b-fav", 3),
+            at_day("b-work", 3),
+            at_day("b-mid", 6),
+            ChatRecord {
+                muted: true,
+                ..at_day("b-quiet", 6)
+            },
+        ];
+        let guest_directory = sectioned_directory(
+            true,
+            vec![
+                folder("b-favorites", FolderKind::Favorites, &["b-fav"]),
+                folder("b-work-folder", FolderKind::UserCreated, &["b-work"]),
+            ],
+        );
+        let merged = merge_sections(
+            vec![
+                scope_sections(&HOME, "Contoso", &home_chats, &home_directory),
+                scope_sections(&guest(), "Northwind", &guest_chats, &guest_directory),
+            ],
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            section_ids(&merged),
+            vec![
+                ALL_FAVORITES_ID,
+                "a-work-folder",
+                "b-work-folder",
+                ALL_OTHERS_ID,
+                ALL_MUTED_ID
+            ]
+        );
+        let names: Vec<&str> = merged.iter().map(|section| section.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "name-a-favorites",
+                "name-a-work-folder · Contoso",
+                "name-b-work-folder · Northwind",
+                OTHERS_NAME,
+                MUTED_NAME
+            ]
+        );
+        assert_eq!(item_ids(&merged[0]), vec!["a-fav2", "a-fav1", "b-fav"]);
+        assert_eq!(item_ids(&merged[3]), vec!["a-new", "b-mid", "a-old"]);
+        assert_eq!(item_ids(&merged[4]), vec!["b-quiet"]);
+        let scopes: Vec<Option<ScopeKey>> =
+            merged.iter().map(|section| section.scope.clone()).collect();
+        assert_eq!(
+            scopes,
+            vec![None, Some(HOME.clone()), Some(guest()), None, None]
+        );
+        let org_of = |section: &Section, id: &str| {
+            let item = section.items.iter().find(|item| item.id == id).unwrap();
+            (item.scope.clone(), item.org.clone())
+        };
+        assert_eq!(
+            org_of(&merged[0], "b-fav"),
+            (guest(), Some("Northwind".to_owned()))
+        );
+        assert_eq!(
+            org_of(&merged[3], "a-new"),
+            (HOME.clone(), Some("Contoso".to_owned()))
+        );
+        assert_eq!(merged[0].items[2].folder_id.as_deref(), Some("b-favorites"));
+    }
+
+    #[test]
+    fn two_notes_chats_stay_two_rows_of_their_own_scope() {
+        let notes = |day| at_day(teams_core::NOTES_CHAT_ID, day);
+        let directory = Directory::default();
+        let merged = merge_sections(
+            vec![
+                scope_sections(&HOME, "Contoso", &[notes(2)], &directory),
+                scope_sections(&guest(), "Northwind", &[notes(3)], &directory),
+            ],
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let rows = visible_chats(&merged);
+        assert_eq!(
+            rows,
+            vec![
+                Selection::chat(guest(), teams_core::NOTES_CHAT_ID),
+                Selection::chat(HOME.clone(), teams_core::NOTES_CHAT_ID),
+            ]
+        );
+        assert_eq!(next_chat(&merged, &rows[0]), Some(rows[1].clone()));
+        assert_eq!(merged[0].items[0].org.as_deref(), Some("Northwind"));
+        assert_eq!(merged[0].items[1].org.as_deref(), Some("Contoso"));
+    }
+
+    #[test]
+    fn merged_sections_collapse_and_page_on_their_own() {
+        let muted: Vec<ChatRecord> = (0..4)
+            .map(|index| ChatRecord {
+                muted: true,
+                ..at_day(&format!("m{index}"), index + 1)
+            })
+            .collect();
+        let more_muted: Vec<ChatRecord> = (4..7)
+            .map(|index| ChatRecord {
+                muted: true,
+                ..at_day(&format!("m{index}"), index + 1)
+            })
+            .collect();
+        let directory = sectioned_directory(true, Vec::new());
+        let scopes = || {
+            vec![
+                scope_sections(&HOME, "Contoso", &muted, &directory),
+                scope_sections(&guest(), "Northwind", &more_muted, &directory),
+            ]
+        };
+        let merged = merge_sections(scopes(), &HashSet::new(), &HashSet::new());
+        let muted_section = merged
+            .iter()
+            .find(|section| section.id == ALL_MUTED_ID)
+            .unwrap();
+        assert_eq!(muted_section.count, 7);
+        assert_eq!(muted_section.hidden_count, 2);
+        let collapsed: HashSet<String> = [ALL_OTHERS_ID.to_owned()].into();
+        let expanded: HashSet<String> = [ALL_MUTED_ID.to_owned()].into();
+        let merged = merge_sections(scopes(), &collapsed, &expanded);
+        assert!(merged[0].collapsed);
+        let muted_section = merged
+            .iter()
+            .find(|section| section.id == ALL_MUTED_ID)
+            .unwrap();
+        assert_eq!(muted_section.items.len(), 7);
+        assert!(muted_section.list_expanded);
     }
 
     #[test]
@@ -817,30 +1137,32 @@ mod tests {
         let directory = Directory::default();
         let collapsed = HashSet::new();
         let sections = build_sections(&input(&chats, &directory, &collapsed));
-        assert_eq!(next_chat_id(&sections, "a"), Some("b".to_owned()));
-        assert_eq!(next_chat_id(&sections, "c"), Some("b".to_owned()));
-        assert_eq!(next_chat_id(&sections, "zzz"), None);
+        let at = |id: &str| Selection::chat(HOME.clone(), id);
+        assert_eq!(next_chat(&sections, &at("a")), Some(at("b")));
+        assert_eq!(next_chat(&sections, &at("c")), Some(at("b")));
+        assert_eq!(next_chat(&sections, &at("zzz")), None);
+        assert_eq!(
+            next_chat(
+                &sections,
+                &Selection::chat(ScopeKey::home(crate::scope::AccountId(2)), "a")
+            ),
+            None
+        );
         let single = [chat("a", "group", false)];
         let sections = build_sections(&input(&single, &directory, &collapsed));
-        assert_eq!(next_chat_id(&sections, "a"), None);
+        assert_eq!(next_chat(&sections, &at("a")), None);
     }
 
     #[test]
     fn stepping_follows_the_visible_order_without_wrapping() {
         let ids = ["a", "b", "c"];
-        assert_eq!(step_id(&ids, Some("a"), Step::Next), Some("b".to_owned()));
-        assert_eq!(
-            step_id(&ids, Some("b"), Step::Previous),
-            Some("a".to_owned())
-        );
-        assert_eq!(step_id(&ids, Some("c"), Step::Next), None);
-        assert_eq!(step_id(&ids, Some("a"), Step::Previous), None);
-        assert_eq!(step_id(&ids, None, Step::Next), Some("a".to_owned()));
-        assert_eq!(
-            step_id(&ids, Some("gone"), Step::Previous),
-            Some("c".to_owned())
-        );
-        assert_eq!(step_id(&[], None, Step::Next), None);
+        assert_eq!(step_id(&ids, Some(&"a"), Step::Next), Some("b"));
+        assert_eq!(step_id(&ids, Some(&"b"), Step::Previous), Some("a"));
+        assert_eq!(step_id(&ids, Some(&"c"), Step::Next), None);
+        assert_eq!(step_id(&ids, Some(&"a"), Step::Previous), None);
+        assert_eq!(step_id(&ids, None, Step::Next), Some("a"));
+        assert_eq!(step_id(&ids, Some(&"gone"), Step::Previous), Some("c"));
+        assert_eq!(step_id::<&str>(&[], None, Step::Next), None);
     }
 
     #[test]
@@ -854,25 +1176,22 @@ mod tests {
             chat("d", "group", false),
         ];
         let sections = build_sections(&input(&chats, &directory, &collapsed));
-        let unread: Vec<&str> = visible_chat_ids(&sections)
+        let unread: Vec<Selection> = visible_chats(&sections)
             .into_iter()
-            .filter(|id| *id == "a" || *id == "c")
+            .filter(|chat| matches!(chat.chat_id(), Some("a" | "c")))
             .collect();
-        let (first_unread, last_unread) = (unread[0], unread[1]);
+        let (first_unread, last_unread) = (&unread[0], &unread[1]);
         assert_eq!(
-            step_unread_id(&sections, None, Step::Next).as_deref(),
+            step_unread(&sections, None, Step::Next).as_ref(),
+            Some(first_unread)
+        );
+        assert_eq!(step_unread(&sections, Some(last_unread), Step::Next), None);
+        assert_eq!(
+            step_unread(&sections, Some(last_unread), Step::Previous).as_ref(),
             Some(first_unread)
         );
         assert_eq!(
-            step_unread_id(&sections, Some(last_unread), Step::Next),
-            None
-        );
-        assert_eq!(
-            step_unread_id(&sections, Some(last_unread), Step::Previous).as_deref(),
-            Some(first_unread)
-        );
-        assert_eq!(
-            step_unread_id(&sections, None, Step::Previous).as_deref(),
+            step_unread(&sections, None, Step::Previous).as_ref(),
             Some(last_unread)
         );
     }
@@ -892,15 +1211,21 @@ mod tests {
             ],
         );
         let mut collapsed = HashSet::new();
+        let ids = |sections: &[Section]| {
+            visible_chats(sections)
+                .into_iter()
+                .map(|chat| chat.conversation_id().to_owned())
+                .collect::<Vec<_>>()
+        };
         let sections = build_sections(&input(&chats, &directory, &collapsed));
         assert_eq!(
-            visible_chat_ids(&sections),
+            ids(&sections),
             vec!["fav", "hid", "other", "m0", "m1", "m2", "m3", "m4"]
         );
         collapsed.insert("work".to_owned());
         collapsed.insert("muted-folder".to_owned());
         let sections = build_sections(&input(&chats, &directory, &collapsed));
-        assert_eq!(visible_chat_ids(&sections), vec!["fav", "other"]);
+        assert_eq!(ids(&sections), vec!["fav", "other"]);
     }
 
     fn team(

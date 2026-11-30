@@ -10,6 +10,7 @@ use crate::app_state::{AppEvent, AppState, Selection, chat_title};
 use crate::format;
 use crate::notice::short_error;
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 const ORGID_PREFIX: &str = "8:orgid:";
 const UNKNOWN_NAME: &str = "Unknown";
@@ -215,15 +216,26 @@ pub fn demo_call_log(now: DateTime<Utc>) -> Vec<CallLogEntry> {
 }
 
 impl AppState {
+    /// The scope of the Calls page: the shown one, the primary home in the All accounts view.
+    pub fn calls_scope(&self) -> ScopeKey {
+        if self.view.is_all() {
+            self.primary().key.clone()
+        } else {
+            self.shown.clone()
+        }
+    }
+
     pub fn refresh_call_history(&mut self, cx: &mut Context<Self>) {
+        let key = self.calls_scope();
         if self.mode.demo {
-            self.shown_mut().call_history = demo_call_log(Utc::now());
+            if let Some(scope) = self.scope_mut(&key) {
+                scope.call_history = demo_call_log(Utc::now());
+            }
             self.calls_list.invalidate();
             cx.emit(AppEvent::CallHistory);
             cx.notify();
             return;
         }
-        let key = self.shown.clone();
         let Some(engine) = self.engine_for(&key) else {
             return;
         };
@@ -261,13 +273,14 @@ impl AppState {
     }
 
     pub fn one_on_one_chat_with(&self, user_id: &str) -> Option<String> {
-        self.shown().one_on_one_chat_with(user_id)
+        self.scope(&self.calls_scope())?
+            .one_on_one_chat_with(user_id)
     }
 
     fn chat_of_call_row(&self, row: &CallRow) -> Option<String> {
         match (&row.thread_id, &row.user_id) {
             (Some(thread_id), _) => self
-                .shown()
+                .scope(&self.calls_scope())?
                 .sidebar
                 .chats
                 .iter()
@@ -295,7 +308,7 @@ impl AppState {
             NO_CHAT_NOTICE
         };
         match self.chat_of_call_row(row) {
-            Some(chat_id) => self.select(Selection::chat(self.shown.clone(), chat_id), cx),
+            Some(chat_id) => self.select(Selection::chat(self.calls_scope(), chat_id), cx),
             None => self.raise_notice(notice.to_owned(), None, cx),
         }
     }

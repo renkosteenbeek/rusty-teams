@@ -133,10 +133,12 @@ impl ManageTeamPage {
                     .child("Open in browser")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |state, cx| {
-                            if let Some(team_id) =
-                                state.manage_team.as_ref().map(|open| open.team_id.clone())
+                            if let Some((scope, team_id)) = state
+                                .manage_team
+                                .as_ref()
+                                .map(|open| (open.scope.clone(), open.team_id.clone()))
                             {
-                                state.manage_team_in_browser(&team_id, cx);
+                                state.manage_team_in_browser(&scope, &team_id, cx);
                             }
                         });
                     })),
@@ -272,7 +274,10 @@ impl Render for ManageTeamPage {
         let Some(manage_team) = state.manage_team.as_ref() else {
             return div().into_any_element();
         };
-        let directory = &state.shown().directory;
+        let directory = &state
+            .scope(&manage_team.scope)
+            .unwrap_or_else(|| state.shown())
+            .directory;
         let body: Vec<AnyElement> = match &manage_team.members {
             MembersLoad::Loading => {
                 vec![notice("Loading members...".to_owned()).into_any_element()]

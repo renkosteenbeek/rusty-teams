@@ -3,6 +3,7 @@ use store::TeamRights;
 use teams_core::{ChannelPrivacy, MAX_CHANNEL_NAME_LENGTH};
 
 use crate::app_state::{AppState, Selection};
+use crate::scope::{Scope, ScopeKey};
 
 pub const CREATE_CHANNEL_FAILURE: &str = "We couldn't create the channel.";
 pub const EDIT_CHANNEL_FAILURE: &str = "Channel wasn't renamed.";
@@ -82,18 +83,21 @@ pub fn channel_admin(rights: TeamRights, kind: ChannelKind) -> ChannelAdmin {
 }
 
 impl AppState {
-    pub fn team_rights(&self, team_id: &str) -> TeamRights {
-        self.shown()
-            .sidebar
-            .teams
-            .iter()
-            .find(|team| team.team.id == team_id)
+    pub fn team_rights(&self, key: &ScopeKey, team_id: &str) -> TeamRights {
+        self.scope(key)
+            .and_then(|scope| {
+                scope
+                    .sidebar
+                    .teams
+                    .iter()
+                    .find(|team| team.team.id == team_id)
+            })
             .map(|team| team.rights)
             .unwrap_or_default()
     }
 
-    pub fn team_name(&self, team_id: &str) -> Option<String> {
-        self.shown()
+    pub fn team_name(&self, key: &ScopeKey, team_id: &str) -> Option<String> {
+        self.scope(key)?
             .sidebar
             .teams
             .iter()
@@ -101,8 +105,11 @@ impl AppState {
             .map(|team| team.team.name.clone())
     }
 
-    pub fn channel_admin(&self, channel_id: &str) -> ChannelAdmin {
-        let Some((team, channel)) = self.shown().sidebar.teams.iter().find_map(|team| {
+    pub fn channel_admin(&self, key: &ScopeKey, channel_id: &str) -> ChannelAdmin {
+        let Some(scope) = self.scope(key) else {
+            return ChannelAdmin::default();
+        };
+        let Some((team, channel)) = scope.sidebar.teams.iter().find_map(|team| {
             team.channels
                 .iter()
                 .find(|channel| channel.id == channel_id)
@@ -110,8 +117,7 @@ impl AppState {
         }) else {
             return ChannelAdmin::default();
         };
-        let general = self
-            .shown()
+        let general = scope
             .store
             .team_thread_id(&team.team.id)
             .ok()
@@ -121,12 +127,11 @@ impl AppState {
         channel_admin(team.rights, kind)
     }
 
-    pub fn channel_is_private(&self, channel_id: &str) -> bool {
-        self.shown()
-            .sidebar
-            .teams
-            .iter()
-            .flat_map(|team| &team.channels)
+    pub fn channel_is_private(&self, key: &ScopeKey, channel_id: &str) -> bool {
+        self.scope(key)
+            .map(Scope::all_channels)
+            .into_iter()
+            .flatten()
             .find(|channel| channel.id == channel_id)
             .is_some_and(|channel| {
                 ChannelKind::of(false, channel.membership_type.as_deref()) == ChannelKind::Private
@@ -135,10 +140,11 @@ impl AppState {
 
     pub fn load_channel_description(
         &self,
+        key: &ScopeKey,
         channel_id: &str,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
-        let Some(engine) = self.shown().engine.clone() else {
+        let Some(engine) = self.engine_for(key) else {
             return Task::ready(None);
         };
         let channel_id = channel_id.to_owned();
@@ -149,13 +155,13 @@ impl AppState {
 
     pub fn edit_channel(
         &mut self,
+        key: &ScopeKey,
         channel_id: &str,
         name: &str,
         description: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.shown.clone();
-        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
+        let Some(Some(engine)) = self.chat_action_engine(key, cx) else {
             return;
         };
         let (channel_id, name, description) = (
@@ -176,15 +182,18 @@ impl AppState {
         );
     }
 
-    pub fn delete_channel(&mut self, channel_id: &str, cx: &mut Context<Self>) {
-        let shown = self.shown.clone();
+    pub fn delete_channel(&mut self, key: &ScopeKey, channel_id: &str, cx: &mut Context<Self>) {
+        let shown = key.clone();
         let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
             return;
         };
-        let channel_name = self.shown().channel_name(channel_id).unwrap_or_default();
+        let Some(scope) = self.scope(&shown) else {
+            return;
+        };
+        let channel_name = scope.channel_name(channel_id).unwrap_or_default();
         let general_id = self
-            .channel_team_id(channel_id)
-            .and_then(|team_id| self.shown().store.team_thread_id(&team_id).ok().flatten());
+            .channel_team_id(&shown, channel_id)
+            .and_then(|team_id| scope.store.team_thread_id(&team_id).ok().flatten());
         let owned_id = channel_id.to_owned();
         let receiver = crate::runtime::spawn(async move { engine.delete_channel(&owned_id).await });
         let channel_id = channel_id.to_owned();
@@ -210,14 +219,14 @@ impl AppState {
 
     pub fn create_channel(
         &mut self,
+        key: &ScopeKey,
         team_id: &str,
         name: &str,
         description: &str,
         privacy: ChannelPrivacy,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.shown.clone();
-        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
+        let Some(Some(engine)) = self.chat_action_engine(key, cx) else {
             return;
         };
         let (team_id, name, description) =

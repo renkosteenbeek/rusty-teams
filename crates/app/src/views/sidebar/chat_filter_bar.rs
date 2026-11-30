@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -7,12 +7,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{NEW_CHAT_BUTTON_SIZE, SidebarEvent, SidebarTab, SidebarView};
-use crate::app_state::{Selection, Target};
+use crate::app_state::Selection;
 use crate::chat_filter::{
     ChatFilterPill, filter_clear_all, filter_clear_text, filter_close_box, filter_no_matches,
     filter_placeholder, filter_show_box, mentioned_conversations,
 };
 use crate::i18n::tr_args;
+use crate::scope::ScopeKey;
 use crate::theme;
 use crate::views::widgets::icon;
 
@@ -55,22 +56,20 @@ impl SidebarView {
         cx.notify();
     }
 
-    pub(super) fn mentioned_chats(&self, cx: &App) -> HashSet<String> {
+    pub(super) fn mentioned_chats(&self, cx: &App) -> HashMap<ScopeKey, HashSet<String>> {
         if !self.chat_filter.has(ChatFilterPill::Mentions) {
-            return HashSet::new();
+            return HashMap::new();
         }
         let activity = self.activity_panel.read(cx).activity();
         mentioned_conversations(activity.read(cx).feed().unread_entries())
     }
 
-    pub(super) fn selected_chat_id(&self, cx: &App) -> Option<String> {
-        match &self.state.read(cx).selection {
-            Some(Selection {
-                target: Target::Chat(chat_id),
-                ..
-            }) => Some(chat_id.clone()),
-            _ => None,
-        }
+    pub(super) fn selected_chat(&self, cx: &App) -> Option<Selection> {
+        self.state
+            .read(cx)
+            .selection
+            .clone()
+            .filter(Selection::is_chat)
     }
 
     fn close_filter_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {

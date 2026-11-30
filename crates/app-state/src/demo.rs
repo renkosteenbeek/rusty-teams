@@ -977,17 +977,60 @@ pub fn first_selection(scope: &Scope) -> Selection {
     Selection::chat(scope.key.clone(), RELEASE_CHAT)
 }
 
-pub fn activity_snapshot() -> ActivitySnapshot {
-    let item = |message_id: &str,
-                activity_type: &str,
-                subtype: &str,
-                conversation_id: &str,
-                thread_type: &str,
-                source_message_id: &str,
-                actor: (&str, &str),
-                preview: &str,
-                time: DateTime<Utc>,
-                read: bool| ActivityItem {
+/// The Activity feed of a demo scope: Contoso's full feed, a mention in Northwind and a reply in
+/// Fabrikam.
+pub fn activity_snapshot(key: &ScopeKey) -> ActivitySnapshot {
+    let items = if *key == guest_key() {
+        vec![demo_activity_item(
+            "demo-northwind-activity-1",
+            "mentionInChat",
+            "person",
+            GUEST_KICKOFF_CHAT,
+            "chat",
+            "nw3",
+            (AIKO_ID, "Aiko Tanaka"),
+            "@Dana the agenda for Monday is in the channel.",
+            at(0, 9, 40),
+            false,
+        )]
+    } else if *key == second_key() {
+        vec![demo_activity_item(
+            "demo-fabrikam-activity-1",
+            "replyInChat",
+            "",
+            SECOND_WELCOME_CHAT,
+            "chat",
+            "fb1",
+            (LENA_ID, "Lena Fischer"),
+            "Can you review the Fabrikam rollout plan?",
+            at(0, 11, 20),
+            false,
+        )]
+    } else if key.is_home() && key.account == AccountId::PRIMARY {
+        home_activity_items()
+    } else {
+        Vec::new()
+    };
+    ActivitySnapshot {
+        items,
+        horizons: ActivityHorizons::default(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_activity_item(
+    message_id: &str,
+    activity_type: &str,
+    subtype: &str,
+    conversation_id: &str,
+    thread_type: &str,
+    source_message_id: &str,
+    actor: (&str, &str),
+    preview: &str,
+    time: DateTime<Utc>,
+    read: bool,
+) -> ActivityItem {
+    ActivityItem {
         message_id: message_id.to_owned(),
         activity_id: message_id.to_owned(),
         activity_type: activity_type.to_owned(),
@@ -1006,8 +1049,34 @@ pub fn activity_snapshot() -> ActivitySnapshot {
         version_ms: time.timestamp_millis(),
         read_flag: read,
         ..ActivityItem::default()
+    }
+}
+
+fn home_activity_items() -> Vec<ActivityItem> {
+    let item = |message_id: &str,
+                activity_type: &str,
+                subtype: &str,
+                conversation_id: &str,
+                thread_type: &str,
+                source_message_id: &str,
+                actor: (&str, &str),
+                preview: &str,
+                time: DateTime<Utc>,
+                read: bool| {
+        demo_activity_item(
+            message_id,
+            activity_type,
+            subtype,
+            conversation_id,
+            thread_type,
+            source_message_id,
+            actor,
+            preview,
+            time,
+            read,
+        )
     };
-    let items = vec![
+    vec![
         item(
             "demo-activity-1",
             "replyInChat",
@@ -1107,11 +1176,7 @@ pub fn activity_snapshot() -> ActivitySnapshot {
                 true,
             )
         },
-    ];
-    ActivitySnapshot {
-        items,
-        horizons: ActivityHorizons::default(),
-    }
+    ]
 }
 
 pub fn seed(store: &Store) {
@@ -2821,6 +2886,66 @@ pub fn team_members() -> Vec<crate::manage_team::TeamMember> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn the_all_accounts_view_of_the_demo_lists_every_org_and_its_own_notes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use gpui_kit::AppContext as _;
+
+        cx.update(gpui_kit::init);
+        let mode = crate::app_state::Mode {
+            demo: true,
+            read_only: false,
+            demo_sync: None,
+        };
+        let stores = Arc::new(StoreSet::in_memory());
+        seed_stores(&stores).unwrap();
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let home_store = stores.open(&home).unwrap();
+        let settings = Store::open_in_memory().unwrap();
+        seed_settings(&settings);
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(
+                    Scope::open(home.clone(), home_store, mode),
+                    Arc::new(settings),
+                    mode,
+                );
+                state.stores = stores;
+                state.adopt_accounts(accounts());
+                state
+            })
+        });
+        cx.update(|cx| start_session(&app, cx));
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                assert!(state.offers_all_view());
+                state.show_all(cx);
+                let sections = state.chat_sections();
+                let rows: Vec<&crate::sidebar_model::ChatItem> =
+                    sections.iter().flat_map(|section| &section.items).collect();
+                let mut orgs: Vec<&str> =
+                    rows.iter().filter_map(|row| row.org.as_deref()).collect();
+                orgs.sort_unstable();
+                orgs.dedup();
+                assert_eq!(orgs, vec![HOME_ORG_NAME, SECOND_ORG_NAME, GUEST_ORG_NAME]);
+                let notes: Vec<ScopeKey> = rows
+                    .iter()
+                    .filter(|row| row.id == NOTES_CHAT_ID)
+                    .map(|row| row.scope.clone())
+                    .collect();
+                assert_eq!(notes.len(), 3);
+                assert!(notes.contains(&home));
+                assert!(notes.contains(&guest_key()));
+                assert!(notes.contains(&second_key()));
+                assert!(rows.iter().any(|row| row.id == GUEST_WELCOME_CHAT));
+                assert!(rows.iter().any(|row| row.id == SECOND_WELCOME_CHAT));
+            })
+        });
+    }
 
     #[test]
     fn the_demo_has_one_important_and_one_urgent_message() {

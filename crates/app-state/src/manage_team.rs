@@ -4,6 +4,7 @@ use gpui_kit::*;
 
 use crate::app_state::{AppEvent, AppState};
 use crate::runtime;
+use crate::scope::ScopeKey;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamMember {
@@ -22,6 +23,7 @@ pub enum MembersLoad {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManageTeam {
+    pub scope: ScopeKey,
     pub team_id: String,
     pub team_name: String,
     pub members: MembersLoad,
@@ -67,19 +69,13 @@ fn team_member(member: graph::Member) -> TeamMember {
 }
 
 impl AppState {
-    pub fn open_manage_team(&mut self, team_id: &str, cx: &mut Context<Self>) {
-        let Some(team_name) = self
-            .shown()
-            .sidebar
-            .teams
-            .iter()
-            .find(|team| team.team.id == team_id)
-            .map(|team| team.team.name.clone())
-        else {
+    pub fn open_manage_team(&mut self, key: &ScopeKey, team_id: &str, cx: &mut Context<Self>) {
+        let Some(team_name) = self.team_name(key, team_id) else {
             return;
         };
         self.quick_view = None;
         self.manage_team = Some(ManageTeam {
+            scope: key.clone(),
             team_id: team_id.to_owned(),
             team_name,
             members: MembersLoad::Loading,
@@ -90,7 +86,7 @@ impl AppState {
             self.finish_member_load(team_id, Ok(crate::demo::team_members()), cx);
             return;
         }
-        let Some(engine) = self.shown().engine.clone() else {
+        let Some(engine) = self.engine_for(key) else {
             self.finish_member_load(team_id, Err("Not connected yet".to_owned()), cx);
             return;
         };
@@ -138,8 +134,8 @@ impl AppState {
                 MembersLoad::Failed("Couldn't load the members. Try again later.".to_owned())
             }
         };
-        let shown = self.shown.clone();
-        self.request_avatars(&shown, user_ids, cx);
+        let key = manage_team.scope.clone();
+        self.request_avatars(&key, user_ids, cx);
         cx.notify();
     }
 

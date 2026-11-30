@@ -1,13 +1,17 @@
-use std::sync::Arc;
-
 use gpui_kit::*;
 
 use crate::app_state::{AppEvent, AppState};
-use crate::backend::Engine;
+use crate::scope::ScopeKey;
 
 impl AppState {
-    pub fn mark_activity_read(&mut self, message_ids: Vec<String>, cx: &mut Context<Self>) {
-        let Some(engine) = self.activity_engine() else {
+    /// Marks the Activity rows `message_ids` of `key` read through that scope's engine.
+    pub fn mark_activity_read(
+        &mut self,
+        key: &ScopeKey,
+        message_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.engine_for(key).filter(|_| !self.mode.read_only) else {
             return;
         };
         let receiver = crate::runtime::spawn(async move {
@@ -24,9 +28,8 @@ impl AppState {
         .detach();
     }
 
-    pub fn mark_all_activity_read(&mut self, cx: &mut Context<Self>) {
-        let shown = self.shown.clone();
-        let Some(Some(engine)) = self.chat_action_engine(&shown, cx) else {
+    pub fn mark_all_activity_read(&mut self, key: &ScopeKey, cx: &mut Context<Self>) {
+        let Some(Some(engine)) = self.chat_action_engine(key, cx) else {
             return;
         };
         self.run_chat_action(
@@ -36,9 +39,5 @@ impl AppState {
             |_, _| {},
             cx,
         );
-    }
-
-    fn activity_engine(&self) -> Option<Arc<Engine>> {
-        self.shown().engine.clone().filter(|_| !self.mode.read_only)
     }
 }

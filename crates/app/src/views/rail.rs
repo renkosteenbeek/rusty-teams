@@ -10,7 +10,6 @@ use crate::activity::ActivityCenter;
 use crate::agents::{AgentRuns, runs_handle};
 use crate::app_state::AppState;
 use crate::i18n::tr;
-use crate::sidebar_model::{any_unread_channel, unread_chat_count};
 use crate::theme;
 use app_ui_kit::layout::{RAIL_ITEM_WIDTH, RAIL_WIDTH};
 
@@ -234,15 +233,15 @@ impl Render for RailView {
         let (unread_chats, channel_dot, calendar, calls) = {
             let state = self.state.read(cx);
             (
-                unread_chat_count(&state.shown().sidebar.chats),
-                any_unread_channel(&state.shown().sidebar),
+                state.unread_chats_in_view(),
+                state.unread_channel_in_view(),
                 state.calendar_available(),
-                state.calls_available(&state.shown),
+                state.calls_tab_available(),
             )
         };
         let items = rail_items(
             activity_unread,
-            unread_chats as usize,
+            unread_chats,
             channel_dot,
             calendar,
             calls,
@@ -262,11 +261,79 @@ impl Render for RailView {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use app_base::ui_locale::apply_locale;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use store::Store;
 
     use super::{RailBadge, count_badge_for, rail_items, tooltip_text};
+    use crate::activity::ActivityCenter;
+    use crate::app_state::{AppState, Mode};
+    use crate::backend::BackendEvent;
     use crate::i18n::tr;
+    use crate::scope::{AccountId, Scope, ScopeKey};
+    use crate::store_set::StoreSet;
+    use crate::views::activity_panel::ActivityPanel;
     use crate::views::sidebar::SidebarTab;
+
+    #[gpui_kit::test]
+    fn the_activity_badge_follows_the_shown_org_and_sums_in_all_accounts(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mode = Mode {
+            demo: true,
+            read_only: false,
+            demo_sync: None,
+        };
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let guest = crate::demo::guest_key();
+        let stores = Arc::new(StoreSet::in_memory());
+        let home_store = stores.open(&home).unwrap();
+        let app = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(
+                    Scope::open(home.clone(), home_store, mode),
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    mode,
+                );
+                state.stores = stores;
+                state
+            })
+        });
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.apply(
+                    BackendEvent::Orgs(AccountId::PRIMARY, crate::demo::orgs()),
+                    cx,
+                )
+            })
+        });
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            let activity = cx.new(|cx| ActivityCenter::new(app.clone(), window, cx));
+            ActivityPanel::new(app.clone(), activity, cx)
+        });
+        let activity = cx.update(|_, cx| panel.read(cx).activity());
+        let bell = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| activity.read(cx).feed().bell_count())
+        };
+        assert_eq!(bell(cx), 4, "Contoso's own feed");
+        cx.update(|_, cx| app.update(cx, |state, cx| state.show_scope(&guest, cx)));
+        assert_eq!(bell(cx), 1, "the badge follows the shown org");
+        cx.update(|_, cx| app.update(cx, |state, cx| state.show_all(cx)));
+        assert_eq!(bell(cx), 5, "the All accounts view sums every org");
+        cx.update(|_, cx| {
+            activity.update(cx, |activity, cx| {
+                activity.mark_read(&guest, "demo-northwind-activity-1", cx)
+            })
+        });
+        assert_eq!(bell(cx), 4);
+        cx.update(|_, cx| app.update(cx, |state, cx| state.show_scope(&home, cx)));
+        assert_eq!(bell(cx), 4, "marking a Northwind row read leaves Contoso's");
+        cx.update(|_, cx| activity.update(cx, |activity, cx| activity.mark_seen(cx)));
+        assert_eq!(bell(cx), 0);
+        cx.update(|_, cx| app.update(cx, |state, cx| state.show_all(cx)));
+        assert_eq!(bell(cx), 0);
+    }
 
     #[test]
     fn items_follow_the_spec_order() {

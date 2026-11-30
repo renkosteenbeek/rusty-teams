@@ -53,8 +53,8 @@ impl ConversationView {
 
     pub(super) fn channel_more_button(&self, cx: &App) -> Option<AnyElement> {
         let Selection {
+            scope,
             target: Target::Channel(channel_id),
-            ..
         } = &self.current.as_ref()?.selection
         else {
             return None;
@@ -74,7 +74,7 @@ impl ConversationView {
                     .any(|channel| &channel.id == channel_id)
             })?
             .channel_notifications(channel_id);
-        let (state, channel_id) = (self.app.clone(), channel_id.clone());
+        let (state, scope, channel_id) = (self.app.clone(), scope.clone(), channel_id.clone());
         Some(
             Button::new(CHANNEL_HEADER_MORE_TAG)
                 .icon(IconName::Ellipsis)
@@ -84,7 +84,15 @@ impl ConversationView {
                 .tooltip("More channel options")
                 .debug_selector(|| CHANNEL_HEADER_MORE_TAG.into())
                 .dropdown_menu(move |popup, window, cx| {
-                    channel_menu(popup, window, cx, state.clone(), &channel_id, notifications)
+                    channel_menu(
+                        popup,
+                        window,
+                        cx,
+                        state.clone(),
+                        &scope,
+                        &channel_id,
+                        notifications,
+                    )
                 })
                 .into_any_element(),
         )

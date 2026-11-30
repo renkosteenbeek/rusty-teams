@@ -1,57 +1,58 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use gpui_kit::*;
-use teams_core::{ActivitySnapshot, stored_activity_feed};
+use teams_core::stored_activity_feed;
 
 use super::feed::{Entry, Feed};
-use super::server::feed_of;
+use super::feeds::ActivityFeeds;
 use crate::agent_api;
 use crate::app_state::{AppEvent, AppState};
 use crate::demo;
+use crate::scope::{Scope, ScopeKey, View};
 
 const SEEN_KEY: &str = "activity_seen_ms";
 
+/// The Activity feed of every scope. [`ActivityCenter::feed`] is the feed of the scopes the window
+/// shows: the shown org's own, or in the All accounts view every org's merged by time.
 pub struct ActivityCenter {
     app: Entity<AppState>,
     main_window: AnyWindowHandle,
-    snapshot: ActivitySnapshot,
-    seen_locally_ms: i64,
+    feeds: ActivityFeeds,
+    view: View,
     feed: Feed,
     _subscription: Subscription,
     _proposal_observation: Option<Subscription>,
 }
 
+fn seen_of(scope: &Scope) -> i64 {
+    scope
+        .store
+        .meta(SEEN_KEY)
+        .ok()
+        .flatten()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0)
+}
+
 impl ActivityCenter {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = app.read(cx);
-        let snapshot = if state.mode.demo {
-            demo::activity_snapshot()
-        } else {
-            stored_activity_feed(&state.shown().store).unwrap_or_default()
-        };
-        let seen_locally_ms = state
-            .shown()
-            .store
-            .meta(SEEN_KEY)
-            .ok()
-            .flatten()
-            .and_then(|text| text.parse().ok())
-            .unwrap_or(0);
         let subscription = cx.subscribe(&app, |this, _, event: &AppEvent, cx| {
             this.on_app_event(event, cx);
         });
         let proposal_observation =
             agent_api::handle(cx).map(|api| cx.observe(&api, |this, _, cx| this.on_proposals(cx)));
-        let feed = feed_of(&snapshot, seen_locally_ms);
-        let center = ActivityCenter {
+        let view = app.read(cx).view.clone();
+        let mut center = ActivityCenter {
             app,
             main_window: window.window_handle(),
-            snapshot,
-            seen_locally_ms,
-            feed,
+            feeds: ActivityFeeds::default(),
+            view,
+            feed: Feed::default(),
             _subscription: subscription,
             _proposal_observation: proposal_observation,
         };
-        center.request_avatars(cx);
+        center.load(true, cx);
         center
     }
 
@@ -59,8 +60,8 @@ impl ActivityCenter {
         &self.feed
     }
 
-    pub fn mark_read(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.mark_read_where(|entry| entry.id == id, cx);
+    pub fn mark_read(&mut self, scope: &ScopeKey, id: &str, cx: &mut Context<Self>) {
+        self.mark_read_where(|entry| entry.scope == *scope && entry.id == id, cx);
     }
 
     pub fn mark_all_read(&mut self, cx: &mut Context<Self>) {
@@ -68,10 +69,15 @@ impl ActivityCenter {
         if self.feed.unread_count() == 0 {
             return;
         }
-        self.snapshot.mark_all_read(Utc::now().timestamp_millis());
+        let marked = self
+            .feeds
+            .mark_all_read(&self.view, Utc::now().timestamp_millis());
         self.rebuild(cx);
-        self.app
-            .update(cx, |state, cx| state.mark_all_activity_read(cx));
+        self.app.update(cx, |state, cx| {
+            for key in &marked {
+                state.mark_all_activity_read(key, cx);
+            }
+        });
     }
 
     /// Teams resets the bell when the feed is opened.
@@ -79,84 +85,123 @@ impl ActivityCenter {
         if self.feed.bell_count() == 0 {
             return;
         }
-        self.seen_locally_ms = Utc::now().timestamp_millis();
-        let _ = self
-            .app
-            .read(cx)
-            .shown()
-            .store
-            .set_meta(SEEN_KEY, &self.seen_locally_ms.to_string());
+        let now_ms = Utc::now().timestamp_millis();
+        let seen = self.feeds.mark_seen(&self.view, now_ms);
+        let state = self.app.read(cx);
+        for key in &seen {
+            if let Some(scope) = state.scope(key) {
+                let _ = scope.store.set_meta(SEEN_KEY, &now_ms.to_string());
+            }
+        }
         self.rebuild(cx);
     }
 
     fn mark_read_where(&mut self, matches: impl Fn(&Entry) -> bool, cx: &mut Context<Self>) {
-        let message_ids: Vec<String> = self
-            .feed
-            .unread_entries()
-            .filter(|entry| matches(entry))
-            .map(|entry| entry.id.clone())
-            .collect();
+        let mut message_ids: HashMap<ScopeKey, Vec<String>> = HashMap::new();
+        for entry in self.feed.unread_entries().filter(|entry| matches(entry)) {
+            message_ids
+                .entry(entry.scope.clone())
+                .or_default()
+                .push(entry.id.clone());
+        }
         if message_ids.is_empty() {
             return;
         }
-        for message_id in &message_ids {
-            self.snapshot.mark_read(message_id);
+        for (key, ids) in &message_ids {
+            self.feeds.mark_read(key, ids);
         }
         self.rebuild(cx);
-        self.app
-            .update(cx, |state, cx| state.mark_activity_read(message_ids, cx));
+        self.app.update(cx, |state, cx| {
+            for (key, ids) in message_ids {
+                state.mark_activity_read(&key, ids, cx);
+            }
+        });
     }
 
     fn on_app_event(&mut self, event: &AppEvent, cx: &mut Context<Self>) {
         match event {
-            AppEvent::Activity => self.reload(cx),
+            AppEvent::Activity => self.load(true, cx),
+            AppEvent::Sidebar => self.load(false, cx),
             AppEvent::Selection => self.on_selection(cx),
             AppEvent::Messages(key, conversation_id)
-                if *key == self.app.read(cx).shown && self.in_foreground(conversation_id, cx) =>
+                if self.in_foreground(key, conversation_id, cx) =>
             {
-                let conversation_id = conversation_id.clone();
-                self.mark_read_where(|entry| entry.conversation_id == conversation_id, cx);
+                let (key, conversation_id) = (key.clone(), conversation_id.clone());
+                self.mark_read_where(
+                    |entry| entry.scope == key && entry.conversation_id == conversation_id,
+                    cx,
+                );
             }
             _ => {}
         }
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    /// Reads the stored feed of every open scope, or with `again` false only of scopes opened
+    /// since, and follows the window to another view.
+    fn load(&mut self, again: bool, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        if state.mode.demo {
-            return;
+        let demo = state.mode.demo;
+        let mut changed = self.view != state.view;
+        self.view = state.view.clone();
+        for scope in &state.scopes {
+            let known = self.feeds.contains(&scope.key);
+            if known && (demo || !again) {
+                continue;
+            }
+            let snapshot = if demo {
+                demo::activity_snapshot(&scope.key)
+            } else {
+                match stored_activity_feed(&scope.store) {
+                    Some(snapshot) => snapshot,
+                    None if known => continue,
+                    None => Default::default(),
+                }
+            };
+            let seen = self
+                .feeds
+                .seen_locally_ms(&scope.key)
+                .unwrap_or_else(|| seen_of(scope));
+            self.feeds.set(scope.key.clone(), snapshot, seen);
+            changed = true;
         }
-        let Some(snapshot) = stored_activity_feed(&state.shown().store) else {
-            return;
-        };
-        self.snapshot = snapshot;
-        self.rebuild(cx);
-        self.request_avatars(cx);
+        let open: Vec<ScopeKey> = state.scopes.iter().map(|scope| scope.key.clone()).collect();
+        if self.feeds.keys().any(|key| !open.contains(key)) {
+            self.feeds.retain(|key| open.contains(key));
+            changed = true;
+        }
+        if changed {
+            self.rebuild(cx);
+            self.request_avatars(cx);
+        }
     }
 
     fn on_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(conversation_id) = self.selected_conversation(cx) else {
+        let Some((key, conversation_id)) = self.selected_conversation(cx) else {
             return;
         };
         agent_api::mark_conversation_proposals_seen(&conversation_id, cx);
-        self.mark_read_where(|entry| entry.conversation_id == conversation_id, cx);
+        self.mark_read_where(
+            |entry| entry.scope == key && entry.conversation_id == conversation_id,
+            cx,
+        );
     }
 
     fn on_proposals(&mut self, cx: &mut Context<Self>) {
-        if let Some(conversation_id) = self.selected_conversation(cx)
-            && self.in_foreground(&conversation_id, cx)
+        if let Some((key, conversation_id)) = self.selected_conversation(cx)
+            && self.in_foreground(&key, &conversation_id, cx)
         {
             agent_api::mark_conversation_proposals_seen(&conversation_id, cx);
         }
         cx.notify();
     }
 
-    fn selected_conversation(&self, cx: &App) -> Option<String> {
-        self.app
-            .read(cx)
-            .selection
-            .as_ref()
-            .map(|selection| selection.conversation_id().to_owned())
+    fn selected_conversation(&self, cx: &App) -> Option<(ScopeKey, String)> {
+        self.app.read(cx).selection.as_ref().map(|selection| {
+            (
+                selection.scope.clone(),
+                selection.conversation_id().to_owned(),
+            )
+        })
     }
 
     /// Points at a main window reopened from the tray.
@@ -164,8 +209,9 @@ impl ActivityCenter {
         self.main_window = window.window_handle();
     }
 
-    fn in_foreground(&self, conversation_id: &str, cx: &mut Context<Self>) -> bool {
-        self.selected_conversation(cx).as_deref() == Some(conversation_id)
+    fn in_foreground(&self, key: &ScopeKey, conversation_id: &str, cx: &mut Context<Self>) -> bool {
+        self.selected_conversation(cx)
+            .is_some_and(|(selected, id)| selected == *key && id == conversation_id)
             && self
                 .main_window
                 .update(cx, |_, window, _| window.is_window_active())
@@ -173,25 +219,29 @@ impl ActivityCenter {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.feed = feed_of(&self.snapshot, self.seen_locally_ms);
+        self.feed = self.feeds.feed(&self.view);
         cx.notify();
     }
 
     fn request_avatars(&self, cx: &mut Context<Self>) {
-        let mut user_ids: Vec<String> = self
-            .feed
-            .entries()
-            .iter()
-            .filter_map(|entry| entry.latest_actor()?.user_id.clone())
-            .collect();
-        user_ids.sort();
-        user_ids.dedup();
+        let mut user_ids: HashMap<ScopeKey, Vec<String>> = HashMap::new();
+        for entry in self.feed.entries() {
+            if let Some(user_id) = entry.latest_actor().and_then(|actor| actor.user_id.clone()) {
+                user_ids
+                    .entry(entry.scope.clone())
+                    .or_default()
+                    .push(user_id);
+            }
+        }
         if user_ids.is_empty() {
             return;
         }
         self.app.update(cx, |state, cx| {
-            let shown = state.shown.clone();
-            state.request_avatars(&shown, user_ids, cx)
+            for (key, mut ids) in user_ids {
+                ids.sort();
+                ids.dedup();
+                state.request_avatars(&key, ids, cx);
+            }
         });
     }
 }

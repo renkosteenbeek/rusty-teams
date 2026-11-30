@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use teams_core::{ActivityItem, ActivitySnapshot};
 
-use super::feed::{Actor, Entry, Feed, Kind};
+use super::feed::{Actor, Entry, Kind};
 use crate::rows::reaction_glyph;
+use crate::scope::ScopeKey;
 
 const ORG_USER_PREFIX: &str = "8:orgid:";
 const CHANNEL_THREAD_TYPES: [&str; 2] = ["topic", "space"];
@@ -16,22 +17,18 @@ const APP_TEMPLATES: [(&str, &str); 4] = [
     ),
 ];
 
-pub fn feed_of(snapshot: &ActivitySnapshot, seen_locally_ms: i64) -> Feed {
-    Feed::new(
-        snapshot
-            .items
-            .iter()
-            .map(|item| {
-                let read = snapshot.is_read(item);
-                Entry {
-                    read,
-                    counts_for_bell: snapshot.counts_for_bell(item)
-                        && item.timestamp_ms > seen_locally_ms,
-                    ..entry_of(item)
-                }
-            })
-            .collect(),
-    )
+/// The rows of one scope's feed; the bell counts rows newer than `seen_locally_ms`.
+pub fn entries_of(
+    scope: &ScopeKey,
+    snapshot: &ActivitySnapshot,
+    seen_locally_ms: i64,
+) -> impl Iterator<Item = Entry> {
+    snapshot.items.iter().map(move |item| Entry {
+        scope: scope.clone(),
+        read: snapshot.is_read(item),
+        counts_for_bell: snapshot.counts_for_bell(item) && item.timestamp_ms > seen_locally_ms,
+        ..entry_of(item)
+    })
 }
 
 fn entry_of(item: &ActivityItem) -> Entry {
@@ -41,6 +38,7 @@ fn entry_of(item: &ActivityItem) -> Entry {
         _ => item.source_thread_id.clone(),
     };
     Entry {
+        scope: ScopeKey::default(),
         id: item.message_id.clone(),
         conversation_id,
         kind,
@@ -173,6 +171,7 @@ mod tests {
     use teams_core::ActivityHorizons;
 
     use super::*;
+    use crate::activity::feed::Feed;
 
     fn item(activity_type: &str, subtype: &str) -> ActivityItem {
         ActivityItem {
@@ -332,7 +331,8 @@ mod tests {
                 bookmark_ms: 150,
             },
         };
-        let feed = feed_of(&snapshot, 0);
+        let home = ScopeKey::default();
+        let feed = Feed::new(entries_of(&home, &snapshot, 0).collect());
         let read: Vec<(&str, bool, bool)> = feed
             .entries()
             .iter()
@@ -346,6 +346,9 @@ mod tests {
                 ("flagged", true, false)
             ]
         );
-        assert_eq!(feed_of(&snapshot, 300).bell_count(), 0);
+        assert_eq!(
+            Feed::new(entries_of(&home, &snapshot, 300).collect()).bell_count(),
+            0
+        );
     }
 }

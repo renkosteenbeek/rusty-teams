@@ -115,7 +115,7 @@ pub(crate) fn chat_menu(
         .cloned()
         .collect();
     if !folders.is_empty() {
-        let move_state = context.state.clone();
+        let (move_state, move_scope) = (context.state.clone(), context.scope.clone());
         let move_id = target.id.clone();
         popup = popup.submenu_with_icon(
             Some(menu_icon(IconName::Folder)),
@@ -124,11 +124,15 @@ pub(crate) fn chat_menu(
             cx,
             move |submenu, _, _| {
                 folders.iter().fold(submenu, |submenu, (folder_id, name)| {
-                    let (state, chat_id, folder_id) =
-                        (move_state.clone(), move_id.clone(), folder_id.clone());
+                    let (state, scope, chat_id, folder_id) = (
+                        move_state.clone(),
+                        move_scope.clone(),
+                        move_id.clone(),
+                        folder_id.clone(),
+                    );
                     submenu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
                         state.update(cx, |state, cx| {
-                            state.move_chat(&chat_id, Some(&folder_id), cx)
+                            state.move_chat(&scope, &chat_id, Some(&folder_id), cx)
                         });
                     }))
                 })
@@ -136,13 +140,15 @@ pub(crate) fn chat_menu(
         );
     }
     if current.is_some() {
-        let remove_state = context.state.clone();
+        let (remove_state, remove_scope) = (context.state.clone(), context.scope.clone());
         let remove_id = target.id.clone();
         popup = popup.item(
             PopupMenuItem::new("Remove from section")
                 .icon(menu_icon(IconName::FolderMinus))
                 .on_click(move |_, _, cx| {
-                    remove_state.update(cx, |state, cx| state.move_chat(&remove_id, None, cx));
+                    remove_state.update(cx, |state, cx| {
+                        state.move_chat(&remove_scope, &remove_id, None, cx)
+                    });
                 }),
         );
     }

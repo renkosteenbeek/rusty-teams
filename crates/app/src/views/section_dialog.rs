@@ -6,26 +6,33 @@ use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::i18n::tr;
+use crate::scope::ScopeKey;
 
 const DIALOG_WIDTH: f32 = 380.;
 
 #[derive(Clone)]
 pub enum SectionNameTarget {
-    New,
-    Rename { folder_id: String, name: String },
+    New {
+        scope: ScopeKey,
+    },
+    Rename {
+        scope: ScopeKey,
+        folder_id: String,
+        name: String,
+    },
 }
 
 impl SectionNameTarget {
     fn title(&self) -> &'static str {
         match self {
-            SectionNameTarget::New => "New section",
+            SectionNameTarget::New { .. } => "New section",
             SectionNameTarget::Rename { .. } => "Rename section",
         }
     }
 
     fn confirm_label(&self) -> &'static str {
         match self {
-            SectionNameTarget::New => "Create",
+            SectionNameTarget::New { .. } => "Create",
             SectionNameTarget::Rename { .. } => "Rename",
         }
     }
@@ -51,7 +58,7 @@ impl SectionNameForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let current = match &target {
-            SectionNameTarget::New => String::new(),
+            SectionNameTarget::New { .. } => String::new(),
             SectionNameTarget::Rename { name, .. } => name.clone(),
         };
         let name = cx.new(|cx| {
@@ -86,10 +93,10 @@ impl SectionNameForm {
         };
         let target = self.target.clone();
         self.state.update(cx, |state, cx| match target {
-            SectionNameTarget::New => state.create_section(&name, cx),
-            SectionNameTarget::Rename { folder_id, .. } => {
-                state.rename_section(&folder_id, &name, cx)
-            }
+            SectionNameTarget::New { scope } => state.create_section(&scope, &name, cx),
+            SectionNameTarget::Rename {
+                scope, folder_id, ..
+            } => state.rename_section(&scope, &folder_id, &name, cx),
         });
         true
     }

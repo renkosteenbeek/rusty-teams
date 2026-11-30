@@ -8,6 +8,7 @@ use gpui_kit::*;
 use super::new_meeting_dialog::labeled;
 use crate::app_state::AppState;
 use crate::i18n::tr;
+use crate::scope::ScopeKey;
 use crate::team_admin::{can_create_channel, channel_name_problem};
 use crate::theme;
 
@@ -17,6 +18,7 @@ const ERROR_SIZE: f32 = 12.;
 
 struct EditChannelForm {
     state: Entity<AppState>,
+    scope: ScopeKey,
     channel_id: String,
     name: Entity<InputState>,
     description: Entity<InputState>,
@@ -27,6 +29,7 @@ struct EditChannelForm {
 impl EditChannelForm {
     fn new(
         state: Entity<AppState>,
+        scope: ScopeKey,
         channel_id: String,
         current_name: &str,
         window: &mut Window,
@@ -45,7 +48,9 @@ impl EditChannelForm {
             cx.subscribe_in(&name, window, Self::on_input),
             cx.subscribe_in(&description, window, Self::on_input),
         ];
-        let loading = state.update(cx, |app, cx| app.load_channel_description(&channel_id, cx));
+        let loading = state.update(cx, |app, cx| {
+            app.load_channel_description(&scope, &channel_id, cx)
+        });
         cx.spawn_in(window, async move |form, cx| {
             let loaded = loading.await;
             form.update_in(cx, |form, window, cx| {
@@ -56,6 +61,7 @@ impl EditChannelForm {
         .detach();
         EditChannelForm {
             state,
+            scope,
             channel_id,
             name,
             description,
@@ -105,9 +111,9 @@ impl EditChannelForm {
         let name = self.name.read(cx).value().to_string();
         let typed = self.description.read(cx).value().to_string();
         let description = (self.description_loaded || !typed.is_empty()).then_some(typed);
-        let channel_id = self.channel_id.clone();
+        let (scope, channel_id) = (self.scope.clone(), self.channel_id.clone());
         self.state.update(cx, |state, cx| {
-            state.edit_channel(&channel_id, &name, description.as_deref(), cx)
+            state.edit_channel(&scope, &channel_id, &name, description.as_deref(), cx)
         });
         true
     }
@@ -134,22 +140,27 @@ impl Render for EditChannelForm {
 
 pub fn open_edit_channel_dialog(
     state: Entity<AppState>,
+    scope: &ScopeKey,
     channel_id: &str,
     window: &mut Window,
     cx: &mut App,
 ) {
     let (channel_name, team_name) = {
         let app = state.read(cx);
-        let channel_name = app.shown().channel_name(channel_id).unwrap_or_default();
+        let channel_name = app
+            .scope(scope)
+            .and_then(|found| found.channel_name(channel_id))
+            .unwrap_or_default();
         let team_name = app
-            .channel_team_id(channel_id)
-            .and_then(|team_id| app.team_name(&team_id))
+            .channel_team_id(scope, channel_id)
+            .and_then(|team_id| app.team_name(scope, &team_id))
             .unwrap_or_default();
         (channel_name, team_name)
     };
     let title = format!("Edit \"{channel_name}\" channel in \"{team_name}\" team");
-    let channel_id = channel_id.to_owned();
-    let form = cx.new(|cx| EditChannelForm::new(state, channel_id, &channel_name, window, cx));
+    let (scope, channel_id) = (scope.clone(), channel_id.to_owned());
+    let form =
+        cx.new(|cx| EditChannelForm::new(state, scope, channel_id, &channel_name, window, cx));
     let field = form.read(cx).name.clone();
     window.open_dialog(cx, move |dialog: Dialog, _, cx| {
         let submit_form = form.clone();
@@ -184,6 +195,7 @@ pub fn open_edit_channel_dialog(
 
 pub fn confirm_delete_channel(
     state: Entity<AppState>,
+    scope: &ScopeKey,
     channel_id: &str,
     window: &mut Window,
     cx: &mut App,
@@ -191,8 +203,10 @@ pub fn confirm_delete_channel(
     let (channel_name, private) = {
         let app = state.read(cx);
         (
-            app.shown().channel_name(channel_id).unwrap_or_default(),
-            app.channel_is_private(channel_id),
+            app.scope(scope)
+                .and_then(|found| found.channel_name(channel_id))
+                .unwrap_or_default(),
+            app.channel_is_private(scope, channel_id),
         )
     };
     let description = if private {
@@ -204,9 +218,9 @@ pub fn confirm_delete_channel(
             "Are you sure you want to delete the {channel_name} channel? All conversations will be deleted."
         )
     };
-    let channel_id = channel_id.to_owned();
+    let (scope, channel_id) = (scope.clone(), channel_id.to_owned());
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let (state, channel_id) = (state.clone(), channel_id.clone());
+        let (state, scope, channel_id) = (state.clone(), scope.clone(), channel_id.clone());
         let cancel = Button::new("delete-channel-cancel")
             .label(tr("common.cancel"))
             .on_click(|_, window, cx| window.close_dialog(cx));
@@ -214,7 +228,9 @@ pub fn confirm_delete_channel(
             .label(tr("common.delete"))
             .danger()
             .on_click(move |_, window, cx| {
-                state.update(cx, |state, cx| state.delete_channel(&channel_id, cx));
+                state.update(cx, |state, cx| {
+                    state.delete_channel(&scope, &channel_id, cx)
+                });
                 window.close_dialog(cx);
             });
         alert

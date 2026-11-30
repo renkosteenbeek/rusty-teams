@@ -235,10 +235,11 @@ fn status_menu(
         )
 }
 
-/// One section per account, headed by its email when there are several, with a row per org:
-/// the shown one checked, the others with their count of chats with unread messages or the
-/// sign-in they wait for. Picking one shows it in place. "Add account" ends the list where every
-/// account can get a browser of its own.
+/// "All accounts" first while the window holds more than one org, then one section per account,
+/// headed by its email when there are several, with a row per org: the shown one checked, the
+/// others with their count of chats with unread messages or the sign-in they wait for. Picking one
+/// shows it in place. "Add account" ends the list where every account can get a browser of its
+/// own.
 fn account_items(
     popup: PopupMenu,
     app: &Entity<AppState>,
@@ -247,7 +248,11 @@ fn account_items(
     let state = app.read(cx);
     let sections = state.account_sections();
     let can_add = state.can_add_account();
+    let all = state.offers_all_view().then(|| state.view.is_all());
     let mut popup = popup;
+    if let Some(shown) = all {
+        popup = popup.item(all_accounts_item(app, shown)).separator();
+    }
     let mut listed = false;
     for section in sections {
         if listed && section.title.is_some() {
@@ -318,6 +323,28 @@ fn other_user_item(account: AccountId) -> PopupMenuItem {
         let _ = account;
         item.disabled(true)
     }
+}
+
+/// Every org of every account in one window: an extra of Rusty Teams beside the per-org view.
+fn all_accounts_item(app: &Entity<AppState>, shown: bool) -> PopupMenuItem {
+    let app = app.clone();
+    PopupMenuItem::element(|_, _| {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .child(div().truncate().child(tr("status_menu.all_accounts")))
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(tr("status_menu.all_accounts_detail")),
+            )
+    })
+    .checked(shown)
+    .on_click(move |_, _, cx| {
+        app.update(cx, |state, cx| state.show_all(cx));
+    })
 }
 
 fn org_item(app: &Entity<AppState>, row: OrgRow) -> PopupMenuItem {

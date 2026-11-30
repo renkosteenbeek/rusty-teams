@@ -25,6 +25,7 @@ use crate::chat_filter::{FEWER_FILTERS, MORE_FILTERS};
 use crate::data::is_one_on_one;
 use crate::format;
 use crate::people::resolve_names;
+use crate::scope::{Scope, ScopeKey};
 use crate::theme;
 
 const AVATAR_SIZE: f32 = 32.;
@@ -48,6 +49,7 @@ pub const ACTIVITY_PROPOSALS_TAG: &str = "shell/islands/sidebar/activity-proposa
 pub enum ActivityPanelEvent {
     OpenSettings,
     Open {
+        scope: ScopeKey,
         conversation_id: String,
         message_id: String,
         link: Option<String>,
@@ -101,25 +103,26 @@ impl ActivityPanel {
         }
     }
 
-    fn open(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(entry) = self.activity.read(cx).feed().get(id) else {
+    fn open(&mut self, scope: &ScopeKey, id: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.activity.read(cx).feed().get(scope, id) else {
             return;
         };
         let stored_reply = entry.reply_id.clone().filter(|reply_id| {
-            self.app
-                .read(cx)
-                .shown()
-                .store
-                .messages_by_id(&entry.conversation_id, std::slice::from_ref(reply_id))
-                .is_ok_and(|found| !found.is_empty())
+            self.app.read(cx).scope(scope).is_some_and(|found| {
+                found
+                    .store
+                    .messages_by_id(&entry.conversation_id, std::slice::from_ref(reply_id))
+                    .is_ok_and(|found| !found.is_empty())
+            })
         });
         let event = ActivityPanelEvent::Open {
+            scope: scope.clone(),
             conversation_id: entry.conversation_id.clone(),
             message_id: stored_reply.unwrap_or_else(|| entry.message_id.clone()),
             link: entry.link.clone(),
         };
         self.activity
-            .update(cx, |activity, cx| activity.mark_read(id, cx));
+            .update(cx, |activity, cx| activity.mark_read(scope, id, cx));
         cx.emit(event);
     }
 
@@ -276,7 +279,7 @@ impl ActivityPanel {
         panel: Entity<ActivityPanel>,
     ) -> AnyElement {
         let activity = self.activity.clone();
-        let id = entry.id.clone();
+        let (scope, id) = (entry.scope.clone(), entry.id.clone());
         let actor = entry.latest_actor();
         let avatar = if is_recap(entry) {
             recap_tile().into_any_element()
@@ -288,9 +291,9 @@ impl ActivityPanel {
                 AVATAR_SIZE,
             )
         };
-        let group = SharedString::from(format!("activity-row-group-{id}"));
+        let group = SharedString::from(format!("activity-row-group-{scope}-{id}"));
         row_frame(RowParts {
-            element_id: format!("activity-row-{id}"),
+            element_id: format!("activity-row-{scope}-{id}"),
             avatar: avatar.into_any_element(),
             marker: kind_marker(entry, group.clone()),
             group,
@@ -301,11 +304,13 @@ impl ActivityPanel {
             unread: !entry.read,
             time: format::list_time_label(entry.updated_at, today, offset),
             mark_read: Rc::new({
-                let id = id.clone();
-                move |cx: &mut App| activity.update(cx, |activity, cx| activity.mark_read(&id, cx))
+                let (scope, id) = (scope.clone(), id.clone());
+                move |cx: &mut App| {
+                    activity.update(cx, |activity, cx| activity.mark_read(&scope, &id, cx))
+                }
             }),
         })
-        .on_click(move |_, _, cx| panel.update(cx, |this, cx| this.open(&id, cx)))
+        .on_click(move |_, _, cx| panel.update(cx, |this, cx| this.open(&scope, &id, cx)))
         .into_any_element()
     }
 
@@ -340,7 +345,9 @@ impl ActivityPanel {
 
     fn open_proposal(&mut self, pending: &PendingProposal, cx: &mut Context<Self>) {
         agent_api::mark_proposal_seen(&pending.id, cx);
+        let scope = self.app.read(cx).primary().key.clone();
         cx.emit(ActivityPanelEvent::Open {
+            scope,
             conversation_id: pending.conversation_id.clone(),
             message_id: pending.jump_message_id().to_owned(),
             link: None,
@@ -707,12 +714,17 @@ struct RowText {
 }
 
 impl RowText {
-    fn new(entry: &Entry, sidebar: &Sidebar, headline_wraps: bool) -> Self {
+    /// `org` names the entry's org in the All accounts view, after its location.
+    fn new(entry: &Entry, sidebar: &Sidebar, headline_wraps: bool, org: Option<&str>) -> Self {
+        let location = match (location_line(entry, sidebar), org) {
+            (Some(location), Some(org)) => Some(format!("{location} · {org}")),
+            (location, org) => location.or_else(|| org.map(str::to_owned)),
+        };
         let lines = entry
             .event_range
             .map(|(start, end)| event_line(start, end, &Local))
             .into_iter()
-            .chain(location_line(entry, sidebar))
+            .chain(location)
             .collect();
         Self {
             headline_wraps,
@@ -834,6 +846,15 @@ impl Render for ActivityPanel {
         let app = self.app.clone();
         let activity = self.activity.clone();
         let state = app.read(cx);
+        let all = state.view.is_all();
+        let scope_of = |entry: &Entry| -> &Scope {
+            state.scope(&entry.scope).unwrap_or_else(|| state.shown())
+        };
+        let orgs: HashMap<ScopeKey, String> = state
+            .scopes_in_view()
+            .filter(|_| all)
+            .map(|scope| (scope.key.clone(), state.org_label(&scope.key)))
+            .collect();
         let sections = activity
             .read(cx)
             .feed()
@@ -856,9 +877,11 @@ impl Render for ActivityPanel {
         for section in &sections {
             slots.push(Slot::Header(section.bucket.label()));
             slots.extend(section.entries.iter().map(|entry| {
-                let text = headline(entry, &state.shown().sidebar, &self.resolved_names);
+                let sidebar = &scope_of(entry).sidebar;
+                let text = headline(entry, sidebar, &self.resolved_names);
                 let wraps = headline_wraps(text, text_width, window);
-                Slot::Row(entry, RowText::new(entry, &state.shown().sidebar, wraps))
+                let org = orgs.get(&entry.scope).map(String::as_str);
+                Slot::Row(entry, RowText::new(entry, sidebar, wraps, org))
             }));
         }
         if slots.is_empty() {
@@ -878,20 +901,24 @@ impl Render for ActivityPanel {
             top + height + VIEWPORT_MARGIN,
         );
         let visible_slots = &slots[visible.range.clone()];
-        let unresolved: Vec<String> = visible_slots
-            .iter()
-            .filter_map(|slot| match slot {
-                Slot::Row(entry, _) => Some(entry.unresolved_user_ids()),
-                _ => None,
-            })
-            .flatten()
-            .filter(|user_id| !self.looked_up.contains(*user_id))
-            .cloned()
-            .collect();
-        if !unresolved.is_empty() {
-            self.looked_up.extend(unresolved.iter().cloned());
-            self.resolved_names
-                .extend(resolve_names(state.shown(), &unresolved));
+        let mut unresolved: HashMap<ScopeKey, Vec<String>> = HashMap::new();
+        for entry in visible_slots.iter().filter_map(|slot| match slot {
+            Slot::Row(entry, _) => Some(*entry),
+            _ => None,
+        }) {
+            for user_id in entry.unresolved_user_ids() {
+                if self.looked_up.insert(user_id.clone()) {
+                    unresolved
+                        .entry(entry.scope.clone())
+                        .or_default()
+                        .push(user_id.clone());
+                }
+            }
+        }
+        for (key, user_ids) in unresolved {
+            if let Some(scope) = state.scope(&key) {
+                self.resolved_names.extend(resolve_names(scope, &user_ids));
+            }
         }
         let mut rows: Vec<AnyElement> = Vec::new();
         if visible.before > 0. {
@@ -916,8 +943,8 @@ impl Render for ActivityPanel {
                 Slot::Row(entry, text) => self.row(
                     entry,
                     text,
-                    &state.shown().sidebar,
-                    &state.shown().directory,
+                    &scope_of(entry).sidebar,
+                    &scope_of(entry).directory,
                     today,
                     offset,
                     panel.clone(),
@@ -1204,12 +1231,15 @@ mod tests {
                 .id
                 .clone()
         });
-        let selector: &'static str = format!("activity-row-{first_unread}").leak();
+        let home = ScopeKey::home(AccountId::PRIMARY);
+        let selector: &'static str = format!("activity-row-{home}-{first_unread}").leak();
         let first_row = cx.debug_bounds(selector).unwrap();
         cx.simulate_mouse_move(first_row.center(), None, Modifiers::none());
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.update(|_, cx| {
-            activity.update(cx, |activity, cx| activity.mark_read(&first_unread, cx))
+            activity.update(cx, |activity, cx| {
+                activity.mark_read(&home, &first_unread, cx)
+            })
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }

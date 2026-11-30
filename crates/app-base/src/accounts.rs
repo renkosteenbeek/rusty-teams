@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::scope::{AccountId, ScopeKey};
+use crate::scope::{AccountId, ScopeKey, View};
 
 pub const ACCOUNTS_FILE: &str = "accounts.json";
 pub const PRIMARY_PORT: u16 = 9222;
@@ -147,7 +147,11 @@ pub enum IdentityVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Accounts {
     pub list: Vec<Account>,
+    /// The org shown on its own, and the one the menu returns to from the All accounts view.
     pub shown: ScopeKey,
+    /// The window shows every org of every account together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
 
 impl Default for Accounts {
@@ -155,6 +159,7 @@ impl Default for Accounts {
         Accounts {
             list: vec![Account::primary()],
             shown: ScopeKey::home(AccountId::PRIMARY),
+            all: false,
         }
     }
 }
@@ -204,6 +209,25 @@ impl Accounts {
 
     pub fn show(&mut self, key: &ScopeKey) {
         self.shown = key.clone();
+        self.all = false;
+    }
+
+    pub fn show_all(&mut self) {
+        self.all = true;
+    }
+
+    /// The view the window opens with.
+    pub fn view(&self) -> View {
+        if self.all {
+            View::All
+        } else {
+            View::Scope(self.shown())
+        }
+    }
+
+    /// Every listed scope, accounts in list order and each account's home before its guests.
+    pub fn scope_keys(&self) -> Vec<ScopeKey> {
+        self.list.iter().flat_map(Account::scope_keys).collect()
     }
 
     /// The listed org of `key`.
@@ -374,6 +398,41 @@ mod tests {
     }
 
     #[test]
+    fn the_all_accounts_view_is_saved_and_an_org_ends_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(ACCOUNTS_FILE);
+        let mut accounts = Accounts::default();
+        let second = accounts.add(FIRST_EXTRA_PORT, nothing_listens).unwrap();
+        accounts.show(&ScopeKey::home(second));
+        accounts.show_all();
+        assert_eq!(accounts.view(), View::All);
+        accounts.save(&path).unwrap();
+        let loaded = Accounts::load(&path);
+        assert_eq!(loaded.view(), View::All);
+        assert_eq!(loaded.shown, ScopeKey::home(second));
+        let mut loaded = loaded;
+        loaded.show(&ScopeKey::home(AccountId::PRIMARY));
+        assert_eq!(
+            loaded.view(),
+            View::Scope(ScopeKey::home(AccountId::PRIMARY))
+        );
+        loaded.save(&path).unwrap();
+        assert!(
+            !String::from_utf8(std::fs::read(&path).unwrap())
+                .unwrap()
+                .contains("\"all\"")
+        );
+        assert_eq!(
+            Accounts::load(&path).view(),
+            View::Scope(ScopeKey::home(AccountId::PRIMARY))
+        );
+        assert_eq!(
+            loaded.scope_keys(),
+            vec![ScopeKey::home(AccountId::PRIMARY), ScopeKey::home(second)]
+        );
+    }
+
+    #[test]
     fn an_unreadable_file_or_one_without_the_primary_still_has_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(ACCOUNTS_FILE);
@@ -382,6 +441,7 @@ mod tests {
         let only_second = Accounts {
             list: vec![Account::new(AccountId(2), 9223)],
             shown: ScopeKey::home(AccountId(2)),
+            all: false,
         };
         only_second.save(&path).unwrap();
         let loaded = Accounts::load(&path);

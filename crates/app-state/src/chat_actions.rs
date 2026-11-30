@@ -6,15 +6,35 @@ use gpui_kit::*;
 use store::{ChannelNotifications, ChatRecord, MemberRecord};
 use teams_core::roster_event::{RosterChange, RosterEvent, SharedHistory, merge_members};
 
+use std::collections::{HashMap, HashSet};
+
 use crate::app_state::{AppState, Selection, chat_title};
+use crate::chat_filter::{ChatFilter, filtered_sections};
 use crate::notice::{NoticeAction, short_error, truncated};
 use crate::scope::{Scope, ScopeKey};
 use crate::sidebar_model::{
-    Section, SectionInput, Step, build_sections, next_chat_id, step_id, step_unread_id,
-    visible_chat_ids,
+    ALL_MUTED_ID, ScopeSections, Section, SectionInput, Step, build_sections, merge_sections,
+    next_chat, step_id, step_unread, unpaged_lists, visible_chats,
 };
 
 pub const TITLE_LIMIT: usize = 40;
+
+fn section_input<'a>(
+    scope: &'a Scope,
+    collapsed: &'a HashSet<String>,
+    expanded_lists: &'a HashSet<String>,
+) -> SectionInput<'a> {
+    SectionInput {
+        scope: &scope.key,
+        chats: &scope.sidebar.chats,
+        directory: &scope.directory,
+        collapsed,
+        expanded_lists,
+        typing: &scope.typing,
+        now: Utc::now(),
+        offset: app_base::format::Zone::Local,
+    }
+}
 
 impl Scope {
     pub fn keeps_unread(&self, chat_id: &str) -> bool {
@@ -462,10 +482,12 @@ impl AppState {
         );
     }
 
-    /// Teams turns adding people to a 1:1 into a new group chat draft with everyone.
+    /// Teams turns adding people to a 1:1 into a new group chat draft with everyone, in the org
+    /// of that 1:1.
     pub fn start_group_chat_with(&mut self, people: Vec<MemberRecord>, cx: &mut Context<Self>) {
         self.new_chat_people = people;
-        self.start_new_chat(cx);
+        let key = self.shown.clone();
+        self.start_new_chat_in(key, cx);
     }
 
     pub(crate) fn chat_record(&self, key: &ScopeKey, chat_id: &str) -> Option<ChatRecord> {
@@ -490,9 +512,10 @@ impl AppState {
     }
 
     fn remove_chat_locally(&mut self, key: &ScopeKey, chat_id: &str, cx: &mut Context<Self>) {
-        let was_selected = self.selection.as_ref() == Some(&Selection::chat(key.clone(), chat_id));
+        let removed = Selection::chat(key.clone(), chat_id);
+        let was_selected = self.selection.as_ref() == Some(&removed);
         let next = was_selected
-            .then(|| self.next_chat_after(chat_id))
+            .then(|| self.next_chat_after(&removed))
             .flatten();
         let Some(store) = self.store_for(key) else {
             return;
@@ -507,11 +530,11 @@ impl AppState {
     pub(crate) fn leave_removed_selection(
         &mut self,
         key: &ScopeKey,
-        next: Option<String>,
+        next: Option<Selection>,
         cx: &mut Context<Self>,
     ) {
         match next {
-            Some(next_id) => self.select(Selection::chat(key.clone(), next_id), cx),
+            Some(next) => self.select(next, cx),
             None => {
                 self.selection = None;
                 if let Some(scope) = self.scope_mut(key) {
@@ -532,32 +555,90 @@ impl AppState {
         self.reload_sidebar(key, cx);
     }
 
-    pub(crate) fn next_chat_after(&self, chat_id: &str) -> Option<String> {
-        next_chat_id(&self.chat_sections(), chat_id)
+    pub(crate) fn next_chat_after(&self, removed: &Selection) -> Option<Selection> {
+        next_chat(&self.chat_sections(), removed)
     }
 
-    pub fn adjacent_chat_id(&self, step: Step) -> Option<String> {
-        let current = self.selection.as_ref().and_then(Selection::chat_id);
-        step_id(&visible_chat_ids(&self.chat_sections()), current, step)
+    pub fn adjacent_chat(&self, step: Step) -> Option<Selection> {
+        let current = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.is_chat());
+        step_id(&visible_chats(&self.chat_sections()), current, step)
     }
 
-    pub fn adjacent_unread_chat_id(&self, step: Step) -> Option<String> {
-        let current = self.selection.as_ref().and_then(Selection::chat_id);
-        step_unread_id(&self.chat_sections(), current, step)
+    pub fn adjacent_unread_chat(&self, step: Step) -> Option<Selection> {
+        let current = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.is_chat());
+        step_unread(&self.chat_sections(), current, step)
     }
 
-    fn chat_sections(&self) -> Vec<Section> {
-        let scope = self.shown();
-        let input = SectionInput {
-            chats: &scope.sidebar.chats,
-            directory: &scope.directory,
-            collapsed: &scope.collapsed,
-            expanded_lists: &self.expanded_lists,
-            typing: &scope.typing,
-            now: Utc::now(),
-            offset: app_base::format::Zone::Local,
+    /// The chat list the window shows: the shown scope's sections, or in the All accounts view
+    /// the sections of every scope merged.
+    pub fn chat_sections(&self) -> Vec<Section> {
+        if !self.view.is_all() {
+            let scope = self.shown();
+            return build_sections(&section_input(
+                scope,
+                &scope.collapsed,
+                &self.expanded_lists,
+            ));
+        }
+        let merged = self
+            .scopes_in_view()
+            .map(|scope| {
+                let unpaged = unpaged_lists(&scope.directory);
+                ScopeSections {
+                    key: scope.key.clone(),
+                    org: self.org_label(&scope.key),
+                    sections: build_sections(&section_input(scope, &scope.collapsed, &unpaged)),
+                }
+            })
+            .collect();
+        merge_sections(merged, &self.all_collapsed, &self.expanded_lists)
+    }
+
+    /// The chat list narrowed by `filter`, with `mentioned` per scope and the open chat kept.
+    pub fn filtered_chat_sections(
+        &self,
+        filter: &ChatFilter,
+        mentioned: &HashMap<ScopeKey, HashSet<String>>,
+        selected: Option<&Selection>,
+    ) -> Vec<Section> {
+        let no_mentions = HashSet::new();
+        let filtered = |scope: &Scope| {
+            let selected_id = selected
+                .filter(|selection| selection.scope == scope.key)
+                .and_then(Selection::chat_id);
+            filtered_sections(
+                &section_input(scope, &scope.collapsed, &self.expanded_lists),
+                filter,
+                mentioned.get(&scope.key).unwrap_or(&no_mentions),
+                selected_id,
+            )
         };
-        build_sections(&input)
+        if !self.view.is_all() {
+            return filtered(self.shown());
+        }
+        let merged = self
+            .scopes_in_view()
+            .map(|scope| ScopeSections {
+                key: scope.key.clone(),
+                org: self.org_label(&scope.key),
+                sections: filtered(scope),
+            })
+            .collect();
+        let unpaged: HashSet<String> = [ALL_MUTED_ID.to_owned()].into();
+        merge_sections(merged, &self.all_collapsed, &unpaged)
+            .into_iter()
+            .filter(|section| !section.items.is_empty())
+            .map(|section| Section {
+                show_empty_hint: false,
+                ..section
+            })
+            .collect()
     }
 
     pub fn run_chat_action(
